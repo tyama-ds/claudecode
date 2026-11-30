@@ -163,6 +163,7 @@ class LocalLLMClient(BaseLLMClient):
                 DEFAULT_ENDPOINTS.get(backend, "http://localhost:8000")
             )
 
+        self._warn_ollama_v1_settings()
         self.api_key = api_key or os.getenv("LOCAL_LLM_API_KEY", "")
         self.temperature = temperature
         self.max_tokens = max_tokens
@@ -502,6 +503,21 @@ class LocalLLMClient(BaseLLMClient):
         import re
         return bool(re.search(r"/v\d+$", self.base_url))
 
+    def _warn_ollama_v1_settings(self) -> None:
+        """think / num_ctx with an Ollama server reached through /v1: the
+        OpenAI-compatible route cannot carry num_ctx, and think goes out as
+        chat_template_kwargs (which Ollama's /v1 may ignore). Said once."""
+        if self.backend != LocalLLMBackend.OLLAMA or not self._base_has_version_segment():
+            return
+        if self.num_ctx is not None:
+            print("[LocalLLM] 注意: local_num_ctx は Ollama のネイティブ API にだけ送られます。"
+                  f"サーバーURL が {self.base_url} のように /v1 で終わるため送信されません"
+                  "（URL から /v1 を外すと有効になります）。")
+        if self.think is not None:
+            print("[LocalLLM] 注意: サーバーURL が /v1 で終わるため、local_think は OpenAI 互換の形式"
+                  "（chat_template_kwargs.enable_thinking）で送ります。Ollama で確実に切り替えるには"
+                  " URL から /v1 を外してください。")
+
     def _use_openai_routing(self) -> bool:
         """Whether to use the OpenAI-compatible /chat/completions endpoint.
 
@@ -593,28 +609,36 @@ class LocalLLMClient(BaseLLMClient):
         messages = [Message(role=MessageRole.USER, content=prompt)]
         return self.chat(messages, system_prompt=system_prompt, **kwargs)
 
-    _THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+    _THINK_LEAD = re.compile(r"\A\s*<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
     @classmethod
     def _strip_think(cls, content: str) -> str:
         """The reply without a thinking-model's <think>...</think> block
         (it would break the JSON parsing downstream).
 
-        Also covered: a reply that starts inside the block (the chat
-        template opened <think>, so only </think> is in the text) and a
-        block that never closes (generation stopped while thinking: the
-        answer was never written, so nothing is left)."""
+        Only a block at the START of the reply is the model's thinking;
+        an answer that merely mentions the tags further on is returned as
+        written. Also covered: a reply that starts inside the block (the
+        chat template opened <think>, so only </think> is in the text —
+        taken as thinking unless the text before it already looks like the
+        answer: JSON or a code fence) and a leading block that never
+        closes (generation stopped while thinking: the answer was never
+        written, so nothing is left)."""
         if not isinstance(content, str) or "think>" not in content.lower():
             return content
-        text = cls._THINK_BLOCK.sub("", content)
+        text, n, changed = content, 1, False
+        while n:                                   # several leading blocks
+            text, n = cls._THINK_LEAD.subn("", text, count=1)
+            changed = changed or bool(n)
         lower = text.lower()
+        if lower.lstrip().startswith("<think>"):
+            return ""                              # never closed: no answer
         close = lower.find("</think>")
-        if close != -1 and "<think>" not in lower[:close]:
-            text = text[close + len("</think>"):]
-            lower = text.lower()
-        opened = lower.find("<think>")
-        if opened != -1:
-            text = text[:opened]
+        if close != -1 and "<think>" not in lower[:close] \
+                and not lower.lstrip().startswith(("{", "[", "```")):
+            text, changed = text[close + len("</think>"):], True
+        if not changed:
+            return content                         # tags only inside the answer
         return text.strip()
 
     def _send_chat_request(

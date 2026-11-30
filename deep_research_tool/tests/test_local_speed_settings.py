@@ -363,21 +363,23 @@ class TestExtractionMaxTokens:
         _extract(ext, page="短いページ。炭素繊維の需要。")
         assert [kw.get("max_tokens") for kw in llm.calls] == [1500, 3000]
 
-    def test_json_cut_at_the_cap_is_not_a_success(self):
-        cut = GOOD[: len(GOOD) // 2]           # the reply stopped at max_tokens
+    def test_json_cut_at_the_cap_is_retried_once_without_the_cap(self):
+        cut = GOOD[: len(GOOD) // 2]           # every reply is cut, also the retry
         llm = FakeLLM(reply=cut)
         ext = ContentExtractor(llm, "ja", extraction_max_tokens=200)
         out = _extract(ext, page="短いページ。炭素繊維の需要。")
+        assert llm.calls == [{"max_tokens": 200}, {}]      # the retry has no cap
         assert out.metadata["extraction_complete"] is False
         assert out.metadata["source_spans"] == []
         assert "failed" in out.extraction_notes.lower()
         assert out.key_points == []
         # a failure is not cached: the next request tries again
         _extract(ext, page="短いページ。炭素繊維の需要。")
-        assert len(llm.calls) == 2
+        assert len(llm.calls) == 4
 
     def test_a_cut_chunk_of_a_long_page_counts_as_failed(self):
-        replies = iter([GOOD, GOOD[:40], GOOD])
+        # chunk 2 is cut with the cap AND on its retry without it
+        replies = iter([GOOD, GOOD[:40], GOOD[:40], GOOD])
 
         class Mixed(FakeLLM):
             def generate(self, prompt, **kwargs):
@@ -388,10 +390,11 @@ class TestExtractionMaxTokens:
         ext = ContentExtractor(llm, "ja", extraction_max_tokens=300, max_chunks=3,
                                max_parallel_workers=1)
         out = _extract(ext)
-        assert len(llm.calls) == 3
+        assert len(llm.calls) == 4
         assert out.metadata["extraction_complete"] is False
         assert len(out.metadata["failed_spans"]) == 1
         assert "Partial extraction" in out.extraction_notes
+
 
 
 # --------------------------------------------------------------------------

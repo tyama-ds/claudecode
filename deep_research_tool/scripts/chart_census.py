@@ -54,6 +54,25 @@ def _metric_of(series: Dict[str, Any]) -> str:
     return name.strip()
 
 
+_PERIOD_TAIL = re.compile(r"\s+((?:19|20)[0-9]{2}\S*)$")
+
+
+def _base_unit(unit: str) -> str:
+    """The unit without its display scale (億円 and 兆円 are both 円)."""
+    try:
+        from ..chartkit.data_layer import parse_unit
+        return str(parse_unit(unit)[0])
+    except Exception:
+        return str(unit or "")
+
+
+def _metric_period(series: Dict[str, Any]):
+    """(metric, period) of a comparison series named '<metric> <period>'."""
+    name = str(series.get("name") or "").strip()
+    m = _PERIOD_TAIL.search(name)
+    return (name[:m.start()].strip(), m.group(1)) if m else (name, "")
+
+
 def census_chapter(data: Dict[str, Any]) -> Dict[str, int]:
     """Candidate counts for one chapter's catalog (chart_data_*.json)."""
     counts = dict.fromkeys(SHAPES, 0)
@@ -63,14 +82,15 @@ def census_chapter(data: Dict[str, Any]) -> Dict[str, int]:
     comparisons = []
     for s in series.values():
         nums = _numbers(s.get("values"))
-        labs = labels.get(s.get("labels_ref"), [])
+        ref = s.get("labels_ref")
+        labs = labels.get(ref, []) if isinstance(ref, str) else []
         unit = str(s.get("unit") or "")
         if s.get("kind") == "time":
             if len(nums) == 2:
                 counts["slope"] += 1
             if any(_SUBYEAR.search(str(l)) for l in labs):
                 counts["quarterly"] += 1
-            key = (_metric_of(s), unit)
+            key = (_metric_of(s), _base_unit(unit))    # one metric, any display scale
             time_groups[key] = time_groups.get(key, 0) + 1
         else:
             comparisons.append((s, labs, nums, unit))
@@ -87,9 +107,12 @@ def census_chapter(data: Dict[str, Any]) -> Dict[str, int]:
             counts["heatmap"] += 1
     for i, (a, la, _na, ua) in enumerate(comparisons):
         for b, lb, _nb, ub in comparisons[i + 1:]:
-            if a.get("year") is None or a.get("year") != b.get("year"):
+            (ma, pa), (mb, pb) = _metric_period(a), _metric_period(b)
+            # two variables of ONE period: the same year is not enough
+            # (2024Q1 and 2024Q2 of one metric are no scatter)
+            if not pa or pa != pb:
                 continue
-            if a.get("name") == b.get("name") and ua == ub:
+            if ma == mb and _base_unit(ua) == _base_unit(ub):
                 continue
             if len(set(la) & set(lb)) >= 4:
                 counts["scatter"] += 1
@@ -100,18 +123,32 @@ def census_run(figures_dir: Path) -> Dict[str, Any]:
     """Counts for one run's figures folder."""
     shapes = dict.fromkeys(SHAPES, 0)
     chapters = 0
+    yld = None
+    try:
+        yld = json.loads((figures_dir / "chart_yield.json").read_text(encoding="utf-8"))
+        if not isinstance(yld, dict):
+            yld = None
+    except Exception:
+        pass
+    # a folder reused by several runs keeps older chart_data files: count
+    # only the chapters of the run chart_yield.json describes
+    current = set((yld.get("chapters") or {}).keys()) if yld else None
     for f in sorted(figures_dir.glob("chart_data_*.json")):
+        if current is not None and f.stem[len("chart_data_"):] not in current:
+            continue
         try:
             data = json.loads(f.read_text(encoding="utf-8"))
-        except Exception:
+            if not isinstance(data, dict):
+                continue
+            counted = census_chapter(data)
+        except Exception:                       # not a catalog: skip the file
             continue
         chapters += 1
-        for k, v in census_chapter(data).items():
+        for k, v in counted.items():
             shapes[k] += v
     drawn: Dict[str, int] = {}
     try:
-        yld = json.loads((figures_dir / "chart_yield.json").read_text(encoding="utf-8"))
-        for ch in (yld.get("chapters") or {}).values():
+        for ch in ((yld or {}).get("chapters") or {}).values():
             for p in ch.get("panels") or []:
                 if p.get("rendered"):
                     form = p.get("form_rendered") or p.get("form") or "?"

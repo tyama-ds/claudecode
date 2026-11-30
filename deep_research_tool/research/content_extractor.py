@@ -115,7 +115,11 @@ class ContentExtractor:
         # output cap of a chunk extraction call (None = client default)
         self.extraction_max_tokens = extraction_max_tokens
         if max_chunks is not None:
-            self.MAX_CHUNKS = int(max_chunks)     # instance override (1..8)
+            # instance override (1..8). 0 or less would switch the cap off
+            # (every chunk of a long page): refuse it here too
+            if isinstance(max_chunks, bool) or int(max_chunks) < 1:
+                raise ValueError(f"max_chunks must be a positive integer (got {max_chunks!r})")
+            self.MAX_CHUNKS = int(max_chunks)
         self.extraction_cache = SingleFlightCache()
         self.timings = None
 
@@ -123,6 +127,26 @@ class ContentExtractor:
         check = getattr(self, 'cancel_check', None)
         if check is not None:
             check()
+
+    def cache_shape(self, raw_content: str):
+        """(max_chunks, window) as far as they change THIS page's extraction
+        compared with the defaults (8 chunks of CHUNK_SIZE): None where the
+        setting cannot bind — a page with fewer chunks than the cap is
+        extracted the same under any cap, so its cached result stays valid
+        when the cap changes. Mirrors _select_chunks."""
+        import math
+        size = len(raw_content or "")
+        budget = int(self.max_selected_chars) if self.max_selected_chars else None
+        cap = self.MAX_CHUNKS or max(1, math.ceil(size / self.CHUNK_SIZE))
+        window = self.CHUNK_SIZE
+        if budget:
+            cap = min(cap, max(1, math.ceil(budget / self.CHUNK_SIZE)))
+            window = min(window, max(1, budget // cap))
+        if window != self.CHUNK_SIZE:
+            return cap, window                    # another chunking altogether
+        step = max(1, window - min(self.CHUNK_OVERLAP, window // 4))
+        n_chunks = max(1, math.ceil(size / step))
+        return (cap if n_chunks > cap else None), None
 
     def _select_chunks(self, raw_content, section_context, research_query):
         """Rank bounded windows across the entire source; keep exact offsets."""
@@ -251,6 +275,17 @@ Rate relevance from 0 (not relevant) to 1 (highly relevant)."""
                 return data
         except (json.JSONDecodeError, ValueError, TypeError):
             pass
+        if self.extraction_max_tokens:
+            # most likely cut at the cap (incomplete JSON): once more
+            # without it, so a too-small cap costs one extra call for this
+            # chunk instead of losing it (and the result can be cached)
+            try:
+                self._check_cancel()
+                data = extract_json_from_response(self.eval_llm.generate(prompt).content)
+                if data is not None:
+                    return data
+            except (json.JSONDecodeError, ValueError, TypeError):
+                pass
         return None
 
     @staticmethod

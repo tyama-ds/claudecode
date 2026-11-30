@@ -47,6 +47,10 @@ def panel_html(p: Dict[str, Any]) -> str:
     default_h = 80 if form == "stacked_hbar" else (
         max(260, len(p.get("series") or []) * len(p.get("labels") or []) * 40 + 80) if form == "hbar" else 260)
     h = _px(p.get("height"), default_h)
+    if form == "hbar" and p.get("form") != "hbar":
+        # a bar chart turned horizontal: a height written for vertical bars
+        # would squeeze the rows (labels vanish) — at least the hbar default
+        h = max(h, default_h)
     return (f'<section class="panel"><p class="lb">{e(str(p.get("title", "")))}</p>'
             f'<div class="lg" id="lg_{e(str(p["id"]))}"></div>'
             f'<div style="position:relative;width:100%;height:{h}px">'

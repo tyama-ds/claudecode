@@ -784,12 +784,29 @@ def test_one_provider_setting_for_both_modes(ui_server):
         page.click("#settingsSaveBtn")
         assert page.text_content("#providerNote") == "Anthropic"
         assert page.evaluate("collectParams().provider") == "anthropic"
-        # a form preset / 条件を複製 carrying a provider sets ⚙設定
+        # the pro summary by the start button names it
+        assert "AI: Anthropic" in page.inner_text("#summaryStrip").replace("\n", " ")
+        # a form preset / 条件を複製 carrying another provider never changes ⚙設定
         page.evaluate("applyParamsToForm({provider: 'local'}, 'q')")
-        assert page.evaluate("document.getElementById('set_provider').value") == "local"
+        assert page.evaluate("document.getElementById('set_provider').value") == "anthropic"
+        assert page.evaluate("collectParams().provider") == "anthropic"
+        page.evaluate("applySnapshot({text: {provider: 'local'}})")
+        assert page.evaluate("[document.getElementById('set_provider').value, provider.value]") == ["anthropic"] * 2
+        # the browser restoring the controls (Back) without a change event: re-synced
+        page.evaluate("provider.value = 'openai'; document.getElementById('providerNote').textContent = 'x';"
+                      "window.dispatchEvent(new Event('pageshow'))")
+        page.wait_for_timeout(100)
+        assert page.evaluate("[provider.value, document.getElementById('providerNote').textContent]") == ["anthropic", "Anthropic"]
+        # the switch undo keeps a provider changed in ⚙設定 since
+        page.click("#uiModeToggle [data-set-mode=simple]")
+        page.click("#uiModeToggle [data-set-mode=pro]")
+        page.evaluate("document.getElementById('set_provider').value = 'local';"
+                      "document.getElementById('set_provider').dispatchEvent(new Event('change'))")
+        if page.query_selector("#proSwitchNote button[data-act=undo]"):
+            page.click("#proSwitchNote button[data-act=undo]")
+        assert page.evaluate("collectParams().provider") == "local"
         # simple uses the same one; switching back to pro keeps it
         page.click("#uiModeToggle [data-set-mode=simple]")
-        assert page.evaluate("simpleParams ? true : false")
         assert "ローカルLLM" in page.inner_text("#summaryStrip")
         page.evaluate("document.getElementById('set_provider').value = 'openai';"
                       "document.getElementById('set_provider').dispatchEvent(new Event('change'))")
