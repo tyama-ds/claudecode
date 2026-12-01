@@ -151,14 +151,16 @@ class FetchCache:
                        research_query: str, model: str,
                        prompt_version: str = EXTRACTION_PROMPT_VERSION,
                        max_chunks: Optional[int] = None,
-                       max_tokens: Optional[int] = None) -> str:
+                       max_tokens: Optional[int] = None,
+                       window: Optional[int] = None) -> str:
         """Key of one page extraction.
 
         ``max_chunks`` (chunks read per page) and ``max_tokens`` (reply cap
         of each chunk call) change what an extraction contains, so a
         non-default value gets its own key. At the defaults (8 chunks or
         None, no max_tokens) nothing is appended and the key equals the one
-        older versions wrote.
+        older versions wrote. ``window`` is the chunk size when a content
+        budget made it smaller than the default (another chunking).
         """
         parts = ["extract", content_hash(text), section_context,
                  research_query, model, prompt_version]
@@ -167,6 +169,8 @@ class FetchCache:
             parts.append(f"max_chunks={int(max_chunks)}")
         if max_tokens is not None:
             parts.append(f"max_tokens={int(max_tokens)}")
+        if window is not None:
+            parts.append(f"window={int(window)}")
         return self._key(*parts)
 
     def get_extraction(self, key: str) -> Optional[Dict[str, Any]]:

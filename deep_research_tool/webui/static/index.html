@@ -838,7 +838,7 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
           <option value="anthropic">Anthropic</option>
           <option value="local">ローカルLLM</option>
         </select>
-        <p class="hint">調査はこのAIで行います（シンプル・プロとも）。モデルは、シンプルモードでは各プロバイダーの標準（ローカルLLMは下の「ローカルLLM → モデル名」、空欄ならバックエンドの既定）、プロモードでは「詳細設定 → AIモデルの設定」のモデル名です。</p>
+        <p class="hint">調査はこのAIで行います（シンプル・プロとも。フォームの保存や「条件を複製」では変わりません）。モデルは、シンプルモードでは各プロバイダーの標準（ローカルLLMは下の「ローカルLLM → モデル名」、空欄ならバックエンドの既定）、プロモードでは「詳細設定 → AIモデルの設定」のモデル名です。</p>
       </div>
 
       <div class="prov-block">
@@ -4438,6 +4438,7 @@ function updateSummaryStrip() {
   const d = DELIVERABLE_PRESETS[radioValue('deliverable')];
   const r = RESEARCH_PRESETS[radioValue('research_preset')];
   const items = [
+    ['AI', `${PROVIDER_LABELS[currentProvider()] || currentProvider()}（⚙ 設定）`],
     ['資料', LABELS.source_mode[source] || source],
     ['仕上がり', d ? d.label : '—'],
     ['言語', $('language').selectedOptions[0] ? $('language').selectedOptions[0].textContent : ''],
@@ -4862,7 +4863,10 @@ async function historyAction(act, row) {
         + '（ほかの条件も複製するには、プロモードで「条件を複製」を押してください。APIキーは含まれません）';
     } else {
       applyParamsToForm(rec.params_summary || {}, rec.query);
-      msg.textContent = '条件を「新規調査」タブに反映しました（APIキーは含まれません。確認して開始してください）';
+      const ranWith = (rec.params_summary || {}).provider;
+      msg.textContent = '条件を「新規調査」タブに反映しました（APIキーは含まれません。確認して開始してください）'
+        + (PROVIDER_LABELS[ranWith] && ranWith !== simpleProvider()
+          ? `。使用するAIは ⚙ 設定 の ${PROVIDER_LABELS[simpleProvider()]} のままです（この調査は ${PROVIDER_LABELS[ranWith]} で実行されました）` : '');
     }
     setView('new', {user: true});
     return;
@@ -5108,14 +5112,20 @@ function providerToForm() {
   $('provider').value = simpleProvider();
   if ($('providerNote')) $('providerNote').textContent = PROVIDER_LABELS[simpleProvider()];
 }
+// A form preset, 条件を複製 or the switch undo may carry another provider:
+// it never changes ⚙設定 (the one place the provider is chosen) — the
+// mirror is put back, and the difference is returned so the caller can say so.
 function providerFromForm() {
   const v = $('provider').value;
-  if (Object.prototype.hasOwnProperty.call(PROVIDER_LABELS, v) && v !== $('set_provider').value) {
-    $('set_provider').value = v;
-    updateSummaryStrip(); renderDelegationNotice();
-  }
+  const other = Object.prototype.hasOwnProperty.call(PROVIDER_LABELS, v) && v !== simpleProvider() ? v : null;
   providerToForm();
+  return other;
 }
+// the browser restores form controls (Back / reload) after this script ran,
+// without a change event: show and send what ⚙設定 really holds
+window.addEventListener('pageshow', () => setTimeout(() => {
+  try { providerToForm(); updateSummaryStrip(); renderDelegationNotice(); } catch (e) { /* page still starting */ }
+}, 0));
 $('providerSettingsLink').addEventListener('click', (e) => { e.preventDefault(); openSettingsTab('tabAI'); $('set_provider').focus(); });
 
 function presetsUnavailable() {

@@ -1241,6 +1241,19 @@ class JobManager:
             for job in sorted(finished, key=lambda j: j.started_at)[:excess]:
                 self.jobs.pop(job.job_id, None)
 
+    @staticmethod
+    def _fermi_local_settings(params: Dict[str, Any]) -> Dict[str, Any]:
+        """The local-LLM settings a research run honours, for the Fermi
+        job's client too (validated the same way; unset ones left out)."""
+        out = {}
+        for key in ("local_timeout", "local_concurrency", "local_think", "local_num_ctx"):
+            value = params.get(key)
+            if value is None or value == "":
+                continue
+            conv = _PARAM_CONVERTERS.get(key)
+            out[key] = conv(value, key) if conv else value
+        return out
+
     def _run_fermi(self, job: ResearchJob, params: Dict[str, Any],
                    job_warnings) -> None:
         """Fermi estimation as a lightweight job (one LLM call, no web):
@@ -1263,6 +1276,7 @@ class JobManager:
             verify_ssl=params.get("verify_ssl", True) is not False,
             base_url=params.get(base_url) or None if base_url else None,
             backend=params.get("local_backend") or None,
+            **self._fermi_local_settings(params),
         )
         estimator = FermiEstimator(llm_client=llm,
                                    language=spec.get("language") or "ja")

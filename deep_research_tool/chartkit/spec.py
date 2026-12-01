@@ -448,8 +448,11 @@ def validate_panels(panels: List[Dict[str, Any]], data: Dict[str, Any],
     for p in panels:
         try:
             r = resolve([p], data)
-            # the form the LLM asked for (chart_yield.json: requested vs drawn)
-            r[0].setdefault("form_requested", p.get("form"))
+            # the form the LLM asked for (chart_yield.json: requested vs
+            # drawn). Both keys are the pipeline's own: an LLM-written one
+            # is never kept (form_rendered is set by the renderer only)
+            r[0].pop("form_rendered", None)
+            r[0]["form_requested"] = p.get("form")
             validate(r, style=style)
             pid = str(r[0].get("id"))
             if pid in ids:          # two panels, one PNG path / canvas id

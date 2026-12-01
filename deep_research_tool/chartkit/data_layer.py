@@ -1214,12 +1214,34 @@ def build_section_catalog(points: Iterable[Any], section_id: str,
                 st["comparison_too_few"] += 1
                 continue
             chosen = {e: _choose(pts, primary_domains) for e, pts in by_entity2.items()}
-            if drop_mixed_periods and tl is None:
-                periods = {str(getattr(c, "date_context", "") or "").strip() for c in chosen.values()}
-                if len(periods) > 1:
-                    cat.dropped.append(f"{shown_metric}: 期間の違う値（{'・'.join(sorted(p or '期間不明' for p in periods))}）は1つの比較にしない")
-                    st["period_mixed"] += 1
-                    continue
+            if drop_mixed_periods:
+                spans = [_period_span(c) for c in chosen.values()]
+                known = [s for s in spans if s]
+                if len(set(known)) > 1:
+                    # values over different year ranges (CAGR 2019-2024 next
+                    # to 2015-2024): use the commonest range where every
+                    # entity has a value for it, else leave the comparison out
+                    realigned = None
+                    for common in sorted(set(known), key=lambda sp: (-known.count(sp), sp)):
+                        trial = {}
+                        for e, pts in by_entity2.items():
+                            if _period_span(chosen[e]) in (None, common):
+                                trial[e] = chosen[e]
+                                continue
+                            same = [p for p in pts if _period_span(p) == common]
+                            if not same:
+                                trial = None
+                                break
+                            trial[e] = _choose(same, primary_domains)
+                        if trial is not None:
+                            realigned = trial
+                            break
+                    if realigned is None:
+                        shown = "・".join(f"{a}-{b}" for a, b in sorted(set(known)))
+                        cat.dropped.append(f"{shown_metric}: 期間の違う値（{shown}）は1つの比較にしない")
+                        st["period_mixed"] += 1
+                        continue
+                    chosen = realigned
             scale = _pick_display_scale([(0.0, parse_unit(getattr(c, "unit", ""))[2]) for c in chosen.values()])
             # entities ordered by value (desc) in the display scale; the key
             # breaks ties so the order never depends on the input order
@@ -1244,6 +1266,23 @@ def build_section_catalog(points: Iterable[Any], section_id: str,
                 st["capped"] = 1
                 return cat
     return cat
+
+
+_SPAN_YEAR = re.compile(r"(?<![0-9])((?:19|20)[0-9]{2})(?![0-9])")
+
+
+def _period_span(dp) -> Optional[Tuple[int, int]]:
+    """The year range a value covers when its period text names one
+    ('2019-2024', 'FY2024〜FY2030年'): (first, last). None for a single
+    year, a period word ('通期') or nothing — those never count as a
+    different period."""
+    import unicodedata
+    for attr in ("date_context", "year"):
+        text = unicodedata.normalize("NFKC", str(getattr(dp, attr, "") or ""))
+        years = [int(y) for y in _SPAN_YEAR.findall(text)]
+        if len(years) >= 2 and years[0] != years[-1]:
+            return (min(years[0], years[-1]), max(years[0], years[-1]))
+    return None
 
 
 def _base_value(dp) -> float:

@@ -2479,15 +2479,21 @@ Return as JSON:
         key = None
         if cache is not None:
             from .fetch_cache import EXTRACTION_PROMPT_VERSION
-            model = str(getattr(self.writing_llm, "model", "") or "")
             extractor = self.content_extractor
+            # the model that extracts (the evaluation LLM; the writing one
+            # when there is no separate evaluation model)
+            model = str(getattr(getattr(extractor, "eval_llm", None), "model", "")
+                        or getattr(self.writing_llm, "model", "") or "")
+            # chunk cap / chunk size / reply cap change the result: own key
+            # where they bind for this page (defaults keep the key older
+            # versions wrote)
+            key_chunks, key_window = extractor.cache_shape(raw_content)
             key = cache.extraction_key(
                 raw_content, section_context, research_query, model,
                 EXTRACTION_PROMPT_VERSION,
-                # chunk cap / reply cap change the result: own key when
-                # non-default (defaults keep the key older versions wrote)
-                max_chunks=extractor.MAX_CHUNKS,
-                max_tokens=extractor.extraction_max_tokens)
+                max_chunks=key_chunks,
+                max_tokens=extractor.extraction_max_tokens,
+                window=key_window)
             hit = cache.get_extraction(key)
             if hit and isinstance(hit.get("extracted"), dict):
                 d = hit["extracted"]
