@@ -84,7 +84,7 @@ exclude = ["tests*", "examples*"]
 
 [tool.setuptools.package-data]
 "deep_research_tool.webui" = ["static/*.html"]
-"deep_research_tool.chartkit" = ["template.html", "prelude.js", "vendor/*", "samples/*/*.json"]
+"deep_research_tool.chartkit" = ["template.html", "prelude.js", "prelude_forms.js", "vendor/*", "samples/*/*.json"]
 
 [tool.black]
 line-length = 100

@@ -15,18 +15,22 @@ import re
 from statistics import mean, pstdev
 from typing import Any, Dict, List, Optional, Tuple
 
+from . import forms as stage1
 from .data_layer import _CURRENCY_WORDS, canon, entity_base_key, parse_unit
+from .forms import STAGE1_FORMS
 
 FORMS = ("bar", "hbar", "stacked_bar", "stacked_hbar", "line_xy")
 # the forms each chart style may draw. classic (the v1.5 look) is frozen at
 # the five above; new forms are added to enhanced only, so the two lists
 # (and the prompts / validation that read them) can part from here on
-FORMS_BY_STYLE = {"classic": FORMS, "enhanced": FORMS}
+FORMS_BY_STYLE = {"classic": FORMS, "enhanced": FORMS + STAGE1_FORMS}
 
 
-def forms_for(style: Optional[str]) -> Tuple[str, ...]:
-    """The forms a style may draw (an unknown or missing style: classic)."""
-    return FORMS_BY_STYLE.get(str(style or "classic"), FORMS)
+def forms_for(style: Optional[str], new_forms: bool = False) -> Tuple[str, ...]:
+    """The forms a style may draw (an unknown or missing style: classic).
+    A style's new forms count only when ``new_forms`` is on; without it
+    every style draws the five."""
+    return FORMS_BY_STYLE.get(str(style or "classic"), FORMS) if new_forms else FORMS
 ROLES = ("emphasis", "context", "context2", "part")
 MAX_SERIES = 8
 MIN_CV = 0.01
@@ -74,15 +78,62 @@ Schema: [{"id","form","title","labels_ref","series":[{"name","values_ref","role"
 """
 
 
-# the prompt of each style (the same text today; classic never changes)
+# the enhanced style with its new forms (donut / slope / ridge /
+# line_period): the catalog then carries, per series, the forms it fits
+STYLE_GUIDE_ENHANCED_JA = """あなたは比較判断用チャートの設計者です。与えられたデータカタログから、人が比較・判断しやすい
+チャート構成を JSON 配列で出力します。
+1. 数値は書かない。系列は values_ref でカタログのキー（例: ts3, cmp7）をそのまま参照する。計算・換算・推定は禁止。
+   labels_ref もカタログに書かれたものをそのまま使う。1 パネル内の系列は labels_ref が同じもの同士で組み合わせる。
+   例外は ridge / slope / line_period で、同じ ridge_group の系列、または期の粒度（年・半期・四半期・月）が同じ時系列は
+   labels_ref が違っても組み合わせてよい（labels_ref はどれか 1 系列のものを書く。共通の時間軸はプログラムが作る）。
+2. form は bar / hbar / stacked_bar / stacked_hbar / line_xy / donut / slope / ridge / line_period から、
+   カタログの各系列の forms に載っているものを選ぶ。選択基準:
+   量の比較=bar、項目が多い比較（6 以上）=hbar、構成比=stacked_hbar、年次の時系列=line_xy、能力と実績=stacked_bar、
+   1 つの出典による合計 100% の構成（forms に donut がある比較）=donut（「その他」を足さない）、
+   2 時点だけの変化=slope、半期・四半期・月次の時系列=line_period、
+   同じ ridge_group の 3〜8 系列の推移を並べて見せる=ridge。
+3. 1 パネル=1 つの問い。パネルは最大 {max_panels}、系列は最大 8、二軸は禁止。単位の違う系列を 1 パネルに混ぜない。
+   折れ線（line_xy / line_period / ridge）には 3 時点以上が要る。ちょうど 2 時点の時系列は slope にする。
+   情報量のないパネル（値が 1 つだけ、全部同じ値、3 項目未満の単一系列の棒、章の論点と無関係）は作らない。
+   何も作れなければ [] を返す。
+4. 強調する系列は 1 つだけ role="emphasis"、残りは "context" または "context2"。構成比は "part"。
+   単一系列の棒で特定の項目だけ目立たせたい場合は highlight にそのラベルを列挙する。
+5. caption には出所と確度（公表/換算/導出/推定/二次）を必ず書く（カタログの basis と sources を使う）。
+   judgment には「このグラフで何を見るべきか」を 1 文で書く。title には単位を括弧で含める。
+6. 出力はスキーマに従う JSON 配列のみ。説明文やコードフェンスを付けない。
+
+スキーマ:
+[{"id": "[a-z0-9_]+", "form": "bar|hbar|stacked_bar|stacked_hbar|line_xy|donut|slope|ridge|line_period", "title": "…（単位）",
+  "labels_ref": "カタログの labels_ref", "series": [{"name": "表示名", "values_ref": "カタログの values_ref", "role": "emphasis|context|context2|part"}],
+  "highlight": ["ラベル"], "unit": "単位", "y_max": 数値, "caption": "出所と確度", "judgment": "見るべき点を 1 文"}]
+"""
+
+STYLE_GUIDE_ENHANCED_EN = """You design charts for comparison and judgment. From the data catalog, output a JSON array of panels.
+1. Never write numbers: series reference catalog keys through values_ref (e.g. ts3, cmp7); labels_ref must be the catalog's. Combine series that share one labels_ref in a panel. Exception for ridge / slope / line_period: series of one ridge_group, or time series of one period granularity (year, half, quarter, month), may be combined even when their labels_ref differ (write any member's labels_ref; the program builds the common time axis).
+2. form is one of bar / hbar / stacked_bar / stacked_hbar / line_xy / donut / slope / ridge / line_period, chosen from the "forms" listed for each series in the catalog (quantity comparison=bar, many items=hbar, composition=stacked_hbar, annual time series=line_xy, capacity vs actual=stacked_bar, a 100 % composition from one source (a comparison whose forms include donut)=donut and never add an "other" slice, change between exactly two periods=slope, half-year / quarterly / monthly time series=line_period, 3-8 series of one ridge_group shown as bands=ridge).
+3. One panel = one question. At most {max_panels} panels, at most 8 series, no dual axes, never mix units in one panel. A line (line_xy / line_period / ridge) needs 3 periods; with exactly 2 periods use slope. Skip uninformative panels (single value, flat values, a single-series bar with fewer than 3 categories, unrelated to the chapter). Return [] if nothing is worth plotting.
+4. Exactly one role="emphasis" series at most; others "context" / "context2"; composition parts are "part". Use highlight for single-series bars.
+5. caption states sources and certainty (公表/換算/導出/推定/二次 from the catalog's basis and sources); judgment says in one sentence what to look at; the title includes the unit in parentheses.
+6. Output the JSON array only, no prose, no code fences.
+Schema: [{"id","form":"bar|hbar|stacked_bar|stacked_hbar|line_xy|donut|slope|ridge|line_period","title","labels_ref","series":[{"name","values_ref","role"}],"highlight":[],"unit","y_max","caption","judgment"}]
+"""
+
+
+# the prompt of each style (classic never changes; enhanced reads its own
+# text only when the new forms are on)
 STYLE_GUIDES = {"classic": {"ja": STYLE_GUIDE_JA, "en": STYLE_GUIDE_EN},
-                "enhanced": {"ja": STYLE_GUIDE_JA, "en": STYLE_GUIDE_EN}}
+                "enhanced": {"ja": STYLE_GUIDE_JA, "en": STYLE_GUIDE_EN},
+                "enhanced_forms": {"ja": STYLE_GUIDE_ENHANCED_JA, "en": STYLE_GUIDE_ENHANCED_EN}}
 
 
 def build_messages(section_title: str, section_goal: str, catalog: List[Dict[str, Any]],
                    max_panels: int = 6, language: str = "ja",
-                   research_topic: str = "", style: str = "classic") -> Dict[str, str]:
-    """{"system", "user"} for one chapter; the catalog carries no values."""
+                   research_topic: str = "", style: str = "classic",
+                   new_forms: bool = False) -> Dict[str, str]:
+    """{"system", "user"} for one chapter; the catalog carries no values.
+    ``new_forms`` (enhanced only): the prompt that offers the new forms."""
+    if str(style or "") == "enhanced" and new_forms:
+        style = "enhanced_forms"
     guides = STYLE_GUIDES.get(str(style or "classic"), STYLE_GUIDES["classic"])
     guide = guides["ja"] if language == "ja" else guides["en"]
     system = guide.replace("{max_panels}", str(int(max_panels)))
@@ -131,16 +182,24 @@ def parse_panels(text: str, status: Optional[Dict[str, Any]] = None) -> List[Dic
 # resolve + validate
 # ----------------------------------------------------------------------
 
-def resolve(panels: List[Dict[str, Any]], data: Dict[str, Any]) -> List[Dict[str, Any]]:
+def resolve(panels: List[Dict[str, Any]], data: Dict[str, Any],
+            new_forms: bool = False) -> List[Dict[str, Any]]:
     """Fill labels / values / basis / unit from the data by key (values only
     ever come from the data layer). Missing keys raise SpecError; so does
     a series whose own label array is not the panel's (its values would
-    be drawn under the wrong labels)."""
+    be drawn under the wrong labels). ``new_forms``: the stage-1 forms
+    are resolved too (slope / line_period / ridge onto a common time
+    axis built here; everything a renderer would otherwise decide from
+    the values is written into the panel)."""
     out = []
     for p in panels:
         q = dict(p)
         q["series"] = [dict(s) for s in (p.get("series") or []) if isinstance(s, dict)]
         ref = q.get("labels_ref")
+        if new_forms and q.get("form") in _TIME_FORMS:
+            _resolve_time(q, data)
+            out.append(q)
+            continue
         xy_form = q.get("form") == "line_xy"
         if ref is not None or not xy_form:
             if ref not in data or not isinstance(data.get(ref), list):
@@ -172,8 +231,136 @@ def resolve(panels: List[Dict[str, Any]], data: Dict[str, Any]) -> List[Dict[str
                 _to_xy(q, s)
         _check_series_names(q)
         _normalize_panel(q)
+        if new_forms and q.get("form") == "donut":
+            _finish_donut(q)
         out.append(q)
     return out
+
+
+_TIME_FORMS = ("slope", "line_period", "ridge")
+
+
+def _is_number(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _source_id(src: Any) -> str:
+    return str((src or {}).get("evidence_id") or (src or {}).get("url") or "")
+
+
+def _resolve_time(q: Dict[str, Any], data: Dict[str, Any]) -> None:
+    """slope / line_period / ridge: each series is read under its OWN
+    label array and re-indexed onto one ascending period axis (a missing
+    period is None in values, basis and sources alike)."""
+    pid, form = q.get("id"), q.get("form")
+    ref = q.get("labels_ref")
+    if ref not in data or not isinstance(data.get(ref), list):
+        raise SpecError(f"{pid}: labels_ref '{ref}' がデータにありません")
+    read = []
+    for s in q["series"]:
+        vref = s.get("values_ref")
+        d = data.get(vref)
+        if not isinstance(d, dict) or "values" not in d:
+            raise SpecError(f"{pid}/{s.get('name')}: values_ref '{vref}' がデータにありません")
+        own = data.get(d.get("labels_ref")) if isinstance(d.get("labels_ref"), str) else None
+        if not isinstance(own, list):
+            raise SpecError(f"{pid}/{s.get('name')}: 系列のラベル配列 '{d.get('labels_ref')}' がデータにありません")
+        values = list(d["values"])
+        if len(values) != len(own):
+            raise SpecError(f"{pid}/{s.get('name')}: ラベル数と値数が不一致です（{len(own)} vs {len(values)}）")
+        read.append((s, d, own, values))
+    try:
+        axis = stage1.period_axis([[lab for lab, v in zip(own, values) if _is_number(v)]
+                                   for _s, _d, own, values in read], fill=form != "slope")
+    except ValueError as e:
+        raise SpecError(f"{pid}: {form} の時間軸を作れません（{e}）")
+    fiscal = False
+    for s, d, own, values in read:
+        n = len(values)
+        at = {lab: i for i, lab in enumerate(own) if _is_number(values[i])}
+        basis = list(d.get("basis") or []) + [None] * n
+        sources = list(d.get("sources") or []) + [None] * n
+        flags = (d.get("fiscal") if isinstance(d.get("fiscal"), list) else []) + [False] * n
+        idx = [at.get(lab) for lab in axis]
+        s["values"] = [None if i is None else float(values[i]) for i in idx]
+        s["basis"] = [None if i is None else basis[i] for i in idx]
+        s["sources"] = [None if i is None else sources[i] for i in idx]
+        fiscal = fiscal or any(flags[i] for i in idx if i is not None)
+        s["unit"] = d.get("unit")            # the DATA's unit, never the LLM's
+        s["_data"] = {"name": d.get("name") or "", "kind": d.get("kind") or "",
+                      "entity": d.get("entity") or "", "year": d.get("year")}
+        s["source"] = d.get("source", "")
+    q["labels"] = axis
+    q["notes"] = []
+    if form == "slope":
+        q["notes"].append(stage1.SLOPE_NOTE)
+        if len(axis) == 2:
+            for s in q["series"]:
+                s["direction"] = _slope_direction(s)
+            if any(s["direction"] == "mixed_source" for s in q["series"]):
+                q["notes"].append(stage1.SLOPE_XSRC_NOTE)
+    else:
+        q["x"] = [stage1.period_x(lab) for lab in axis]
+    if fiscal:
+        q["notes"].append(stage1.FISCAL_NOTE)
+    if form == "ridge":
+        # the emphasised band goes on top
+        q["series"].sort(key=lambda s: s.get("role") != "emphasis")
+        q["y_range"], q["fill"] = _ridge_range(q["series"])
+    _check_series_names(q)
+    _normalize_panel(q)
+
+
+def _slope_direction(s: Dict[str, Any]) -> str:
+    """up / down / flat by the rule the computed judgment sentence uses
+    (so the colour and the text agree); two points from different
+    sources that are not both 公表 are not compared: mixed_source."""
+    from .facts import _move
+    (v0, v1), (a, b) = s["values"], (_source_id(x) for x in s["sources"])
+    if v0 is None or v1 is None:
+        return "flat"                               # validate refuses the panel
+    if not ((a and a == b) or all(t == "公表" for t in s["basis"])):
+        return "mixed_source"
+    return _move(v0, v1, str(s.get("unit") or ""))
+
+
+def _ridge_range(series: List[Dict[str, Any]]) -> Tuple[List[float], bool]:
+    """(the one value range every band uses, whether the area under the
+    line may be filled). Values far from zero get a cut range and no
+    fill (an area that does not start at 0 would mislead)."""
+    nums = [v for s in series for v in s["values"] if v is not None]
+    lo, hi = (min(nums), max(nums)) if nums else (0.0, 1.0)
+    span = (hi - lo) or abs(hi) or 1
+    if lo < 0:
+        y_range, fill = [lo - 0.08 * span, max(hi, 0) + 0.08 * span], True
+    elif lo > 0.6 * hi:
+        y_range, fill = [max(0, lo - 0.10 * span), hi + 0.08 * span], False
+    else:
+        y_range, fill = [0.0, hi + 0.08 * span], True
+    return [round(float(v), 6) for v in y_range], fill
+
+
+def _finish_donut(q: Dict[str, Any]) -> None:
+    """The slices largest first; the ring centre states the true total
+    when the values do not add up to exactly 100 (never a made-up
+    remainder slice)."""
+    q["notes"] = []
+    q["center"] = None
+    if len(q["series"]) != 1:
+        return                                      # validate refuses the panel
+    s = q["series"][0]
+    values = s["values"]
+    if len(values) != len(q["labels"]) or not all(_is_number(v) for v in values):
+        return
+    order = sorted(range(len(values)), key=lambda i: -values[i])
+    q["labels"] = [q["labels"][i] for i in order]
+    for key in ("values", "basis", "sources"):
+        padded = list(s.get(key) or []) + [None] * len(values)
+        s[key] = [padded[i] for i in order]
+    d = stage1.donut_decimals(values)
+    total = round(sum(values), d)
+    if total != 100:
+        q["center"] = f"合計 {total:g}%"
 
 
 def _series_keys(s: Dict[str, Any]) -> List[str]:
@@ -306,7 +493,11 @@ def _data_max(q: Dict[str, Any]) -> float:
 def _normalize_panel(q: Dict[str, Any]) -> None:
     """Hints the LLM wrote WITHOUT seeing the values: the panel unit is
     the data's unit, y_max never clips a bar (raised to the data max),
-    height is an int in pixels, highlight only applies to one series."""
+    height is an int in pixels, highlight only applies to one series.
+    The stage-1 forms take neither y_max nor highlight."""
+    if q.get("form") in STAGE1_FORMS:
+        q.pop("y_max", None)
+        q.pop("highlight", None)
     units = [str(s.get("unit") or "") for s in q["series"]]
     if units and len(set(units)) == 1:
         q["unit"] = units[0]
@@ -339,10 +530,68 @@ def _cv(values: List[float]) -> float:
     return (pstdev(values) / abs(m)) if abs(m) > 1e-12 else 1.0
 
 
-def validate(panels: List[Dict[str, Any]], style: Optional[str] = None) -> None:
+def _validate_stage1(pid: str, p: Dict[str, Any], form: str, series: List[Dict[str, Any]]) -> None:
+    """Structure of a resolved stage-1 panel (the renderer contract).
+    Eligibility was decided before resolve, where the catalog is visible."""
+    def bad(why: str) -> SpecError:
+        return SpecError(f"{pid}: {form} の形式が不正です（{why}）")
+
+    labels = p.get("labels") or []
+    if not isinstance(p.get("notes"), list):
+        raise bad("notes がありません")
+    for s in series:
+        vals = s.get("values") or []
+        if not len(vals) == len(s.get("basis") or []) == len(labels):
+            raise bad(f"{s.get('name')}: ラベル数・値数・basis の長さが不一致です")
+        if not any(_is_number(v) for v in vals):
+            raise bad(f"{s.get('name')}: 値がすべて空です")
+    numbers = [float(v) for s in series for v in s["values"] if _is_number(v)]
+    if form == "donut":
+        if len(series) != 1:
+            raise bad("系列は 1 本です")
+        lo, hi = stage1.DONUT_ITEMS
+        if not lo <= len(labels) <= hi:
+            raise bad(f"項目は {lo}〜{hi} 個です（{len(labels)}）")
+        if not all(_is_number(v) and v >= 0 for v in series[0]["values"]):
+            raise bad("値は 0 以上の数値だけです")
+        if p.get("center") is not None and not isinstance(p.get("center"), str):
+            raise bad("center は文字列です")
+        return
+    if form == "slope":
+        if len(labels) != 2:
+            raise bad(f"2 時点だけの系列が必要です（{len(labels)} 時点）")
+        for s in series:
+            if not all(_is_number(v) for v in s["values"]):
+                raise bad(f"{s.get('name')}: 2 時点とも値が必要です")
+            if s.get("direction") not in ("up", "down", "flat", "mixed_source"):
+                raise bad(f"{s.get('name')}: direction がありません")
+    else:
+        x = p.get("x")
+        if not isinstance(x, list) or len(x) != len(labels) or len(labels) < MIN_LINE_POINTS:
+            raise bad(f"{MIN_LINE_POINTS} 時点以上の時間軸が必要です（{len(labels)} 時点）")
+        filled = sum(1 for j in range(len(labels)) if any(_is_number(s["values"][j]) for s in series))
+        if filled < MIN_LINE_POINTS:
+            raise bad(f"値のある時点が {MIN_LINE_POINTS} 未満です（{filled} 時点）")
+    if form == "ridge":
+        lo, hi = stage1.RIDGE_SERIES
+        if not lo <= len(series) <= hi:
+            raise bad(f"系列は {lo}〜{hi} 本です（{len(series)}）")
+        y_range = p.get("y_range")
+        if not (isinstance(y_range, list) and len(y_range) == 2 and all(_is_number(v) for v in y_range)
+                and y_range[0] < y_range[1]):
+            raise bad("y_range がありません")
+        if not isinstance(p.get("fill"), bool):
+            raise bad("fill がありません")
+    elif len(series) == 1 and _cv(numbers) < MIN_CV:
+        raise SpecError(f"{pid}: 値がすべて同じです")
+
+
+def validate(panels: List[Dict[str, Any]], style: Optional[str] = None,
+             new_forms: bool = False) -> None:
     """Raise SpecError on the first invalid (resolved) panel. ``style``
-    limits the forms to that style's (no style: the classic five)."""
-    allowed = forms_for(style)
+    limits the forms to that style's (no style: the classic five; a
+    style's new forms only with ``new_forms``)."""
+    allowed = forms_for(style, new_forms)
     seen_ids = set()
     for p in panels:
         pid = str(p.get("id") or "")
@@ -397,6 +646,9 @@ def validate(panels: List[Dict[str, Any]], style: Optional[str] = None) -> None:
             if len(series) == 1 and _cv(ys) < MIN_CV:
                 raise SpecError(f"{pid}: 値がすべて同じです")
             continue
+        if form in STAGE1_FORMS:
+            _validate_stage1(pid, p, form, series)
+            continue
         labels = p.get("labels") or []
         if len(labels) < 1:
             raise SpecError(f"{pid}: ラベルがありません")
@@ -436,24 +688,50 @@ def validate_panels(panels: List[Dict[str, Any]], data: Dict[str, Any],
                     max_panels: Optional[int] = None,
                     stats: Optional[Dict[str, Any]] = None,
                     style: Optional[str] = None,
+                    new_forms: bool = False,
                     ) -> Tuple[List[Dict[str, Any]], List[Tuple[Dict[str, Any], str]]]:
     """Resolve + validate panel by panel: (valid resolved panels, rejected
     [(panel, reason)]). One bad panel never discards the others.
     ``stats["over_limit"]`` counts the panels left unchecked once
-    ``max_panels`` valid ones were found."""
+    ``max_panels`` valid ones were found.
+
+    ``new_forms`` (enhanced only): the final form of each panel is
+    decided here, before resolve, by the eligibility gates over the data
+    (``forms.choose_form``): a new form the data does not fit falls back
+    or is rejected, an old form over data in a new form's exact shape is
+    replaced. ``form_requested`` keeps what the LLM asked for and
+    ``form_reason`` says why the drawn form differs."""
+    new_forms = bool(new_forms) and style == "enhanced"
     valid: List[Dict[str, Any]] = []
     rejected: List[Tuple[Dict[str, Any], str]] = []
     seen: set = set()
     ids: set = set()
     for p in panels:
+        swapped = ""                # 'requested→final（reason）: ' once a form was replaced
         try:
-            r = resolve([p], data)
+            if new_forms:
+                requested, pid = p.get("form"), p.get("id")
+                keys = [s["values_ref"] for s in (p.get("series") or [])
+                        if isinstance(s, dict) and isinstance(s.get("values_ref"), str)]
+                final, why, fail = stage1.choose_form(
+                    requested, keys, data, bool(p.get("highlight")),
+                    f"{p.get('caption') or ''}{p.get('judgment') or ''}")
+                if fail:
+                    raise SpecError(f"{pid}: {requested} の条件を満たしません（{fail}）")
+                if final != requested:
+                    swapped = f"{requested}→{final}（{why}）: "
+                r = resolve([dict(p, form=final)], data, new_forms=True)
+                r[0].pop("form_reason", None)
+                if final != requested:
+                    r[0]["form_reason"] = why
+            else:
+                r = resolve([p], data)
             # the form the LLM asked for (chart_yield.json: requested vs
             # drawn). Both keys are the pipeline's own: an LLM-written one
             # is never kept (form_rendered is set by the renderer only)
             r[0].pop("form_rendered", None)
             r[0]["form_requested"] = p.get("form")
-            validate(r, style=style)
+            validate(r, style=style, new_forms=new_forms)
             pid = str(r[0].get("id"))
             if pid in ids:          # two panels, one PNG path / canvas id
                 raise SpecError(f"{pid}: id が重複しています")
@@ -466,9 +744,9 @@ def validate_panels(panels: List[Dict[str, Any]], data: Dict[str, Any],
             ids.add(pid)
             valid.append(r[0])
         except SpecError as e:
-            rejected.append((p, str(e)))
+            rejected.append((p, swapped + str(e)))
         except Exception as e:                      # malformed JSON shapes
-            rejected.append((p, f"{type(e).__name__}: {e}"))
+            rejected.append((p, f"{swapped}{type(e).__name__}: {e}"))
         if max_panels is not None and len(valid) >= max_panels:
             break
     if stats is not None:

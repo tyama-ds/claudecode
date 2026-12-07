@@ -884,6 +884,12 @@ class ReportConfig:
     # "classic"  — the v1.5 look and making as they are (the default up to
     #   v1.12; kept for users who choose it)
     chart_style: str = "enhanced"
+    # The enhanced style's new chart forms (donut, slope, ridge bands,
+    # lines over half-year / quarter / month labels). The program decides
+    # which data fits which form; False draws the five forms only, exactly
+    # as before. No effect on "classic". Set here or with
+    # --no-chart-new-forms (the Web UI always uses the default)
+    chart_new_forms: bool = True
 
 
 @dataclass
@@ -1328,6 +1334,7 @@ def create_config(
     chart_engine: str = "spec",
     chart_primary_domains: Optional[List[str]] = None,
     chart_style: str = DEFAULT_CHART_STYLE,
+    chart_new_forms: bool = True,
     # Format strictness
     strict_format: bool = False,
     # Fermi estimation parameters
@@ -1564,6 +1571,10 @@ def create_config(
             v1.13.0: source-checked values on the chart, data-derived
             judgment / caption, print-size PNGs with layout QA) or
             "classic" (the v1.5 look)
+        chart_new_forms: Let the enhanced style draw its new chart forms
+            (donut, slope, ridge, line_period) where the data fits them
+            (default True; False = the five forms only; no effect on
+            "classic")
         **kwargs: Additional keyword arguments
 
     Returns:
@@ -1811,6 +1822,7 @@ def create_config(
         chart_engine=chart_engine,
         chart_primary_domains=list(chart_primary_domains or []),
         chart_style=_chart_style(chart_style),
+        chart_new_forms=bool(chart_new_forms),
     )
 
     proxy_config = ProxyConfig(

@@ -447,6 +447,12 @@ def _plain_number(v, _pos=None) -> str:
 # the forms this renderer can draw (spec.FORMS_BY_STYLE decides which a
 # style may choose)
 _DRAWN_FORMS = ("bar", "hbar", "stacked_bar", "stacked_hbar", "line_xy")
+# stage 1: drawn for the enhanced style only (classic refuses them)
+_STAGE1_FORMS = ("donut", "slope", "ridge", "line_period")
+# a slope line's colour comes from the direction the spec wrote, never
+# from comparing the two values here
+_SLOPE_COLOR = {"up": ROLE["emphasis"], "down": ROLE["negative"], "flat": ROLE["context"],
+                "mixed_source": ROLE["context2"]}
 
 
 def _pick_form(panel: Dict[str, Any], style: str) -> str:
@@ -498,9 +504,11 @@ def _render_locked(panel: Dict[str, Any], path: Path, language: str, dpi: Option
                              "ytick.color": INK, "font.size": 10 if style == "classic" else 8.5,
                              "figure.facecolor": "white"})
         form = _pick_form(panel, style)
-        if form not in _DRAWN_FORMS:
+        if form not in _DRAWN_FORMS + (_STAGE1_FORMS if style == "enhanced" else ()):
             # never drawn as bars by default: the caller counts it as failed
             raise ValueError(f"{panel.get('id')}: この形式は描画できません（{form!r}）")
+        if form in _STAGE1_FORMS:
+            return _render_new_form(panel, path, form, L, dpi, style, qa, embed_text)
         series = panel.get("series") or []
         labels = list(panel.get("labels") or [])
         unit = str(panel.get("unit") or (series[0].get("unit") if series else "") or "")
@@ -913,6 +921,561 @@ def _render_locked(panel: Dict[str, Any], path: Path, language: str, dpi: Option
         fig.savefig(path, dpi=dpi or L["dpi"], facecolor="white")
         plt.close(fig)
         return path
+
+
+# ---------------------------------------------------------------------------
+# stage-1 forms (enhanced only): donut, slope, line_period, ridge. They take
+# their own code path; nothing above is shared except the small helpers.
+# Everything decided from the data (slope direction, ridge range and fill,
+# donut centre text, extra notes) arrives in the panel.
+
+def _is_num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _check_new(panel: Dict[str, Any], form: str) -> None:
+    """The panel contract of the stage-1 forms; a broken one is an error
+    (never another form)."""
+    pid = panel.get("id")
+
+    def bad(why: str):
+        raise ValueError(f"{pid}: {form} のパネルが不正です（{why}）")
+    labels = panel.get("labels")
+    series = panel.get("series")
+    if not isinstance(labels, list) or not labels or not isinstance(series, list) or not series:
+        bad("labels / series がありません")
+    n = len(labels)
+    for s in series:
+        if not isinstance(s, dict) or not isinstance(s.get("values"), list) or len(s["values"]) != n:
+            bad("values の長さが labels と違います")
+        if not isinstance(s.get("basis"), list) or len(s["basis"]) != n:
+            bad("basis の長さが labels と違います")
+        if not all(v is None or _is_num(v) for v in s["values"]):
+            bad("values に数値でないものがあります")
+    if not isinstance(panel.get("notes", []), list):
+        bad("notes がリストではありません")
+    if form == "donut":
+        if len(series) != 1 or not all(_is_num(v) and v >= 0 for v in series[0]["values"]):
+            bad("1 系列・0 以上の数値が必要です")
+        if sum(series[0]["values"]) <= 0:
+            bad("合計が 0 です")
+        if not (panel.get("center") is None or isinstance(panel.get("center"), str)):
+            bad("center が文字列ではありません")
+    elif form == "slope":
+        if n != 2 or not all(_is_num(v) for s in series for v in s["values"]):
+            bad("2 時点の数値が必要です")
+        if any(s.get("direction") not in _SLOPE_COLOR for s in series):
+            bad("direction がありません")
+    else:
+        x = panel.get("x")
+        if not isinstance(x, list) or len(x) != n or not all(_is_num(v) for v in x):
+            bad("x がありません")
+        if not any(_is_num(v) for s in series for v in s["values"]):
+            bad("数値がありません")
+        if form == "ridge":
+            yr = panel.get("y_range")
+            if not (isinstance(yr, (list, tuple)) and len(yr) == 2 and all(_is_num(v) for v in yr)
+                    and yr[0] < yr[1]):
+                bad("y_range がありません")
+            if not isinstance(panel.get("fill"), bool):
+                bad("fill がありません")
+
+
+def _series_colors(series: List[Dict[str, Any]]) -> List[str]:
+    """line_period / ridge: with an emphasised series, blue for it and the
+    role greys for the others; without one, the category colours."""
+    if any(s.get("role") == "emphasis" for s in series):
+        grey = {"context": ROLE["context"], "context2": ROLE["context2"]}
+        return [ROLE["emphasis"] if s.get("role") == "emphasis" else grey.get(s.get("role"), ROLE["context"])
+                for s in series]
+    return [CAT[i % len(CAT)] for i in range(len(series))]
+
+
+def _plot_runs(ax, xs: List[float], s: Dict[str, Any], fcs: List[bool], color: str, marker: str,
+               ms: float, lw: float, z: float) -> List[List[Any]]:
+    """One line per stretch between gaps (a None is never bridged); a
+    segment into or out of a forecast is dashed; a forecast or a value
+    that is not 公表 is a hollow marker (so an isolated point still shows).
+    Returns the runs as lists of (x, y, basis, forecast)."""
+    basis = s.get("basis") or []
+    runs: List[List[Any]] = []
+    cur: List[Any] = []
+    for j, v in enumerate(s.get("values") or []):
+        if _is_num(v):
+            cur.append((float(xs[j]), float(v), basis[j] if j < len(basis) else None,
+                        bool(j < len(fcs) and fcs[j])))
+        elif cur:
+            runs.append(cur)
+            cur = []
+    if cur:
+        runs.append(cur)
+    for run in runs:
+        parts: List[Any] = []
+        for a, b in zip(run, run[1:]):
+            dashed = a[3] or b[3]
+            if parts and parts[-1][0] == dashed:
+                parts[-1][1].append(b)
+            else:
+                parts.append((dashed, [a, b]))
+        for dashed, part in parts:
+            ax.plot([p[0] for p in part], [p[1] for p in part], color=color, linewidth=lw,
+                    linestyle=FORECAST_DASH if dashed else "-", zorder=z)
+    pts = [p for run in runs for p in run]
+    solid = [(x, y) for x, y, b, f in pts if _published(b) and not f]
+    hollow = [(x, y) for x, y, b, f in pts if not _published(b) or f]
+    if solid:
+        ax.plot(*zip(*solid), linestyle="none", marker=marker, markersize=ms, color=color, zorder=z + 0.5)
+    if hollow:
+        ax.plot(*zip(*hollow), linestyle="none", marker=marker, markersize=ms + 1, markerfacecolor="white",
+                markeredgecolor=color, markeredgewidth=1.2, zorder=z + 0.5)
+    return runs
+
+
+def _spread(pos: List[float], size: List[float], lo: float, hi: float, gap: float = 0.0) -> List[float]:
+    """Centres moved as little as needed so that boxes of the given sizes
+    do not overlap and stay within lo..hi (the order is kept)."""
+    order = sorted(range(len(pos)), key=lambda i: pos[i])
+    out = list(pos)
+    prev = None
+    for i in order:                                  # push up from the bottom
+        floor = lo + size[i] / 2 if prev is None else out[prev] + (size[prev] + size[i]) / 2 + gap
+        out[i] = max(out[i], floor)
+        prev = i
+    prev = None
+    for i in reversed(order):                        # … and back down from the top
+        cap = hi - size[i] / 2 if prev is None else out[prev] - (size[prev] + size[i]) / 2 - gap
+        out[i] = min(out[i], cap)
+        prev = i
+    return out
+
+
+def _value_axis_like_line(ax, lo: float, hi: float) -> None:
+    """The existing line rule: the data range (0 only when the values are
+    near it); negative values stay visible with a zero line."""
+    if lo < 0:
+        span = (max(hi, 0.0) - lo) or abs(lo)
+        ax.set_ylim(bottom=lo - 0.08 * span)
+        ax.axhline(0, color="#b9b8b1", linewidth=0.8)
+    else:
+        ax.set_ylim(bottom=_line_floor(lo, hi))
+
+
+def _period_ticks(ax, x: List[float], labels: List[Any], size: float) -> None:
+    """Ticks at the plotted positions, the text is the period label; only
+    every k-th label from the first is printed (at most 8)."""
+    k = max(1, math.ceil(len(labels) / 8))
+    ax.set_xticks([x[j] for j in range(0, len(labels), k)])
+    ax.set_xticklabels([str(labels[j]) for j in range(0, len(labels), k)], fontsize=size)
+
+
+def _two_ticks(lo: float, hi: float) -> List[float]:
+    """The first and last round number inside lo..hi (a ridge band has
+    room for two tick labels)."""
+    span = hi - lo
+    step = 10 ** math.floor(math.log10(span * 0.8))
+    step = next((m * step for m in (5, 2, 1) if m * step <= span * 0.8), step)
+    first = math.ceil(lo / step - 1e-9) * step
+    last = math.floor(hi / step + 1e-9) * step
+    return [first] if last <= first else [first, last]
+
+
+def _draw_donut(fig, panel, L, unit, forecast):
+    ax = fig.add_subplot(111)
+    s = panel["series"][0]
+    vals = [float(v) for v in s["values"]]
+    colors = [CAT[i % len(CAT)] for i in range(len(vals))]
+    wedges, _ = ax.pie(vals, colors=colors, startangle=90, counterclock=False,
+                       wedgeprops=dict(width=0.42, edgecolor="white", linewidth=1))
+    fcs = forecast[0]
+    for j, w in enumerate(wedges):
+        if j < len(fcs) and fcs[j]:
+            w.set(**_forecast_bar(colors[j]))
+        elif not _published(s["basis"][j]):
+            w.set_hatch("////")
+    ax.set_aspect("auto")
+    ax.set_xticks([]); ax.set_yticks([])
+    for sp in ax.spines.values():
+        sp.set_visible(False)
+    if isinstance(panel.get("center"), str) and panel["center"]:
+        ax.text(0, 0, panel["center"], ha="center", va="center", fontsize=L["value"] + 1.5, color="#0b0b0b")
+
+    def place(renderer):
+        # the plot is as wide as the figure: x limits keep the ring round and
+        # leave both sides to the labels
+        box = ax.get_window_extent(renderer=renderer)
+        half_w = 1.3 * box.width / max(1.0, box.height)
+        ax.set_xlim(-half_w, half_w); ax.set_ylim(-1.3, 1.3)
+        unit_px = box.height / 2.6
+        per_line = max(6, int((half_w - 1.2) * unit_px / (L["value"] * fig.dpi / 72.0)))
+        sides: Dict[int, List[Any]] = {1: [], -1: []}
+        for j, w in enumerate(wedges):
+            if vals[j] <= 0:
+                continue
+            ang = math.radians((w.theta1 + w.theta2) / 2)
+            side = 1 if math.cos(ang) >= 0 else -1
+            t = ax.text(0, 0, _wrap(f"{panel['labels'][j]} {_fmt(vals[j], unit)}", per_line),
+                        ha="left" if side > 0 else "right", va="center", fontsize=L["value"], color=INK)
+            sides[side].append((t, ang))
+        for side, items in sides.items():
+            if not items:
+                continue
+            want = [1.12 * math.sin(a) for _t, a in items]
+            high = [t.get_window_extent(renderer=renderer).height / unit_px for t, _a in items]
+            ys = _spread(want, high, -1.28, 1.28, gap=0.02)
+            for (t, ang), y0, y in zip(items, want, ys):
+                # a label moved up or down stays outside the ring
+                x = side * max(abs(1.12 * math.cos(ang)), math.sqrt(max(0.0, 1.12 ** 2 - y * y)))
+                t.set_position((x, y))
+                if abs(y - y0) > 0.04:
+                    ax.plot([1.01 * math.cos(ang), x - side * 0.02], [1.01 * math.sin(ang), y],
+                            color="#b9b8b1", linewidth=0.6, zorder=1)
+    return [ax], [], place, (0.0, sum(vals))
+
+
+def _draw_slope(fig, panel, L, unit, forecast, fmt):
+    ax = fig.add_subplot(111)
+    series = panel["series"]
+    lo, hi = _value_range(series, False)
+    ends: List[Any] = []                              # (series index, left text, right text)
+    for i, s in enumerate(series):
+        color = _SLOPE_COLOR[s["direction"]]
+        emph = s.get("role") == "emphasis"
+        _plot_runs(ax, [0.0, 1.0], s, forecast[i], color, "o", 4.5, 1.6 * (1.3 if emph else 1.0),
+                   3 if emph else 2)
+        v0, v1 = float(s["values"][0]), float(s["values"][1])
+        kw = dict(textcoords="offset points", va="center", fontsize=L["value"],
+                  color="#0b0b0b" if emph else INK)
+        ends.append((s, ax.annotate(fmt(v0), (0, v0), xytext=(-7, 0), ha="right", **kw),
+                     ax.annotate("", (1, v1), xytext=(7, 0), ha="left", **kw), fmt(v1)))
+    ax.set_xlim(-0.6, 1.6)
+    ax.set_xticks([0, 1]); ax.set_xticklabels([str(l) for l in panel["labels"]], fontsize=L["tick"])
+    ax.set_ylabel(unit)
+    _value_axis_like_line(ax, lo, hi)
+    ax.grid(axis="y", color=GRID)
+    ax.set_axisbelow(True)
+
+    def place(renderer):
+        # right labels ('name value') wrap until they fit the image (with
+        # the room a moved label needs)
+        room = fig.bbox.x1 - 4 - 13 * fig.dpi / 72.0
+        per_line = 14
+        while True:
+            for s, _l, r, value in ends:
+                r.set_text(_wrap(f"{s.get('name', '')} {value}", per_line))
+            if per_line <= 6 or max(r.get_window_extent(renderer=renderer).x1
+                                    for _s, _l, r, _v in ends) <= room:
+                break
+            per_line -= 2
+        # labels of close ends are spread to a minimum gap (none is dropped)
+        box = ax.get_window_extent(renderer=renderer)
+        for k in (1, 2):
+            texts = [e[k] for e in ends]
+            boxes = [t.get_window_extent(renderer=renderer) for t in texts]
+            want = [(b.y0 + b.y1) / 2 for b in boxes]
+            ys = _spread(want, [b.height for b in boxes], box.y0, box.y1, gap=2.0)
+            side = -1 if k == 1 else 1
+            for t, b, y0, y in zip(texts, boxes, want, ys):
+                dy = (y - y0) * 72.0 / fig.dpi
+                if abs(y - y0) <= 0.3 * b.height:
+                    t.xyann = (side * 7, dy)
+                    continue
+                # a label moved off its end is tied to it by a thin line
+                t.xyann = (side * 20, dy)
+                ax.annotate("", t.xy, xytext=(side * 18, dy), textcoords="offset points",
+                            arrowprops=dict(arrowstyle="-", color="#b9b8b1", linewidth=0.6,
+                                            shrinkA=0, shrinkB=4))
+    return [ax], [], place, None
+
+
+def _draw_line_period(fig, panel, L, unit, forecast, fmt):
+    from matplotlib.lines import Line2D
+    ax = fig.add_subplot(111)
+    series = panel["series"]
+    x = [float(v) for v in panel["x"]]
+    colors = _series_colors(series)
+    ms = 4.5 if len(x) <= 24 else 3.0 if len(x) <= 40 else 2.2      # many periods: small markers
+    labels: List[Any] = []
+    label_series: Dict[int, int] = {}
+    label_moves: Dict[int, List[Any]] = {}
+    protected = set()
+    marks: List[Any] = []
+    handles: List[Any] = []
+    for i, s in enumerate(series):
+        emph = s.get("role") == "emphasis" and len(series) > 1
+        lw = 1.6 * (1.3 if emph else 1.0)
+        marker = MARKERS[i % len(MARKERS)]
+        runs = _plot_runs(ax, x, s, forecast[i], colors[i], marker, ms, lw, 3 if emph else 2)
+        for run in runs:
+            marks.append((i, "line", ([(p[0], p[1]) for p in run], ms + 1, lw)))
+        pts = [p for run in runs for p in run]
+        # the first and the last value of a series are labelled
+        for px, py, _b, _f in ([pts[0], pts[-1]] if len(pts) > 1 else pts):
+            up = (((0, 7), "baseline", "center"), ((0, -7), "top", "center"))
+            places = list(up if py >= 0 else up[::-1]) + [((7, 0), "center", "left")]
+            t = ax.annotate(fmt(py), (px, py), textcoords="offset points", xytext=places[0][0],
+                            va=places[0][1], ha=places[0][2], fontsize=L["value"], color=INK)
+            labels.append(t)
+            label_series[id(t)] = i
+            label_moves[id(t)] = places
+            if s.get("role") == "emphasis":
+                protected.add(id(t))
+        handles.append(Line2D([0], [0], color=colors[i], marker=marker, markersize=ms, linewidth=lw,
+                              label=s.get("name", "")))
+    _period_ticks(ax, x, panel["labels"], L["tick"])
+    ax.set_ylabel(unit)
+    _value_axis_like_line(ax, *_value_range(series, False))
+    ax.grid(axis="y", color=GRID)
+    ax.set_axisbelow(True)
+    ranked = sorted(labels, key=lambda t: 0 if id(t) in protected else 1)
+
+    def place(renderer):
+        _avoid_marks(fig, ax, ranked, label_series, label_moves, marks, protected, drop=False)
+        _fit_value_labels(fig, ax, labels, False, False)
+        _avoid_marks(fig, ax, ranked, label_series, label_moves, marks, protected, drop=True)
+        _drop_overlapping(fig, ranked)
+    return [ax], (handles if len(series) > 1 else []), place, None
+
+
+def _draw_ridge(fig, panel, L, unit, forecast, fmt):
+    import matplotlib.ticker as mticker
+    series = panel["series"]
+    n = len(series)
+    x = [float(v) for v in panel["x"]]
+    y0, y1 = float(panel["y_range"][0]), float(panel["y_range"][1])
+    colors = _series_colors(series)
+    axes = list(fig.subplots(n, 1, sharex=True, squeeze=False)[:, 0])
+    ticks = _two_ticks(y0, y1)
+    for i, (ax, s) in enumerate(zip(axes, series)):
+        emph = s.get("role") == "emphasis"
+        runs = _plot_runs(ax, x, s, forecast[i], colors[i], "o", 3.0, 1.4 * (1.3 if emph else 1.0), 3)
+        if panel["fill"]:
+            # the area is read from 0 (never from the band's bottom)
+            for run in runs:
+                if len(run) > 1:
+                    ax.fill_between([p[0] for p in run], [p[1] for p in run], 0, color=colors[i],
+                                    alpha=0.15, linewidth=0, zorder=1)
+            if y0 < 0:
+                ax.axhline(0, color=GRID, linewidth=0.8, zorder=1.5)
+        ax.set_ylim(y0, y1)                           # the same scale on every band
+        ax.yaxis.set_major_locator(mticker.FixedLocator(ticks))
+        ax.yaxis.set_major_formatter(mticker.FuncFormatter(_step_formatter(ax.yaxis)))
+        ax.tick_params(labelsize=L["tick"] - 1, length=2)
+        ax.grid(axis="y", color=GRID, linewidth=0.5)
+        ax.set_axisbelow(True)
+        pts = [p for run in runs for p in run]
+        # the band's name sits inside, top left — or bottom left when the
+        # line itself runs along the top there
+        near = [(p[1] - y0) / (y1 - y0) for p in pts if p[0] <= x[0] + 0.45 * (x[-1] - x[0])]
+        low = bool(near) and max(near) > 0.68 and min(near) > 0.4
+        ax.text(0.012, 0.07 if low else 0.94, _wrap(s.get("name", ""), 30), transform=ax.transAxes,
+                ha="left", va="bottom" if low else "top", fontsize=L["value"] + 0.5,
+                color="#0b0b0b" if emph else INK, zorder=6,
+                bbox=dict(facecolor="white", edgecolor="none", alpha=0.75, pad=1.0))
+        if pts:
+            ax.annotate(fmt(pts[-1][1]), (pts[-1][0], pts[-1][1]), textcoords="offset points",
+                        xytext=(6, 0), ha="left", va="center", fontsize=L["value"], color=INK)
+    _period_ticks(axes[-1], x, panel["labels"], L["tick"])
+    if unit:
+        axes[0].annotate(unit, (1, 1), xycoords="axes fraction", textcoords="offset points", xytext=(0, 5),
+                         ha="right", va="bottom", fontsize=L["tick"], color=INK)
+    return axes, [], None, None
+
+
+def _fit_legend(fig, handles: List[Any], L: Dict[str, Any], ncol: int, **kw):
+    """A legend at the bottom centre that fits the image width: fewer
+    columns, then wrapped names. Returns (legend, rows)."""
+    renderer = fig.canvas.get_renderer()
+    ncol = min(ncol, len(handles))
+    wrapped = False
+    while True:
+        legend = fig.legend(handles=handles, loc="lower center", bbox_to_anchor=(0.5, 0), ncol=ncol,
+                            frameon=False, fontsize=L["legend"], **kw)
+        width_px = legend.get_window_extent(renderer=renderer).width
+        if width_px <= fig.bbox.width * 0.97 or (ncol == 1 and wrapped):
+            break
+        legend.remove()
+        if ncol > 1:
+            ncol -= 1
+            continue
+        longest = max(len(h.get_label()) for h in handles) or 1
+        per_line = max(8, int(longest * fig.bbox.width * 0.85 / max(1.0, width_px)))
+        for h in handles:
+            h.set_label(_wrap(h.get_label(), per_line))
+        wrapped = True
+    rows = -(-len(handles) // ncol) + sum(h.get_label().count("\n") for h in handles) // max(1, ncol)
+    return legend, rows
+
+
+def _render_new_form(panel: Dict[str, Any], path: Path, form: str, L: Dict[str, Any], dpi: Optional[int],
+                     style: str, qa: Optional[Dict[str, Any]], embed_text: bool) -> Path:
+    """Draw a stage-1 panel (called inside the render lock and rc context)."""
+    import matplotlib.pyplot as plt
+    _check_new(panel, form)
+    series = panel["series"]
+    labels = list(panel["labels"])
+    unit = str(panel.get("unit") or "")
+    signed = _signed_pct(panel)
+    fmt = lambda v: _fmt(v, unit, signed)  # noqa: E731
+    forecast = [forecast_flags(s, labels) for s in series]
+    fig = plt.figure(figsize=(L["width"], 4.0))
+    n = len(series)
+    try:
+        if form == "donut":
+            axes, handles, place, value_lim = _draw_donut(fig, panel, L, unit, forecast)
+            plot_h, kw = (lambda overhead: 2.7), dict(ticks_in=0.05, left=0.02, right=0.98, line=False)
+        elif form == "slope":
+            axes, handles, place, value_lim = _draw_slope(fig, panel, L, unit, forecast, fmt)
+            plot_h, kw = (lambda overhead: 2.3 + 0.12 * n), dict(ticks_in=0.4, fit_right=False)
+        elif form == "line_period":
+            axes, handles, place, value_lim = _draw_line_period(fig, panel, L, unit, forecast, fmt)
+            plot_h, kw = (lambda overhead: 2.5), {}
+        else:
+            axes, handles, place, value_lim = _draw_ridge(fig, panel, L, unit, forecast, fmt)
+            # a band shrinks before the chart grows past a page (10.5 in)
+            plot_h = lambda overhead: n * min(0.95, max(0.55, (10.5 - overhead) / n))  # noqa: E731
+            kw = dict(right=0.9, top_extra=0.2, hspace=0.14)
+        return _finish_new(fig, axes, panel, path, L, dpi, qa, embed_text, handles, forecast, plot_h, place,
+                           value_lim, **kw)
+    except Exception:
+        plt.close(fig)                               # no figure is left open
+        raise
+
+
+def _finish_new(fig, axes, panel, path, L, dpi, qa, embed_text, handles, forecast, plot_h, place, value_lim,
+                ticks_in: float = 0.45, left: float = 0.12, right: float = 0.98, top_extra: float = 0.0,
+                hspace: Optional[float] = None, line: bool = True, fit_right: bool = True) -> Path:
+    """The shared tail of the stage-1 forms. Top-down in inches: title,
+    plot (``plot_h(overhead)``), tick labels, legend with the encoding
+    notes, the panel's own notes, caption, judgment. Then the labels are
+    placed (``place``), the layout facts measured and the PNG written."""
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Patch
+    from matplotlib.lines import Line2D
+    series = panel["series"]
+    line_in, text_x = 0.14, 0.02
+    title = None
+    top_in = 0.1 + top_extra
+    if embed_text and str(panel.get("title") or ""):
+        title = fig.text(text_x, 0, "", fontsize=L["title"], color="#0b0b0b", va="top")
+        raw = str(panel["title"])
+        text = _fit_text_width(fig, title, lambda w: _wrap(raw, w), max(8, len(raw)))
+        top_in += 0.2 * (text.count("\n") + 1) + 0.1
+    placed: List[Any] = []                           # (artist, y in inches), bottom-up
+    y_in = 0.12
+    judgment_text = str(panel.get("judgment", "") or "") if embed_text else ""
+    caption_text = str(panel.get("caption", "") or "") if embed_text else ""
+    if judgment_text:
+        t = fig.text(text_x, 0, "", fontsize=L["judgment"], color="#0b0b0b", va="bottom")
+        width = int((L["width"] * (1 - text_x) - 0.15) * 72 / L["judgment"]) - 2
+        text = _fit_text_width(fig, t, lambda w: _wrap("見るべき点: " + judgment_text, w), width)
+        placed.append((t, y_in))
+        y_in += line_in * (text.count("\n") + 1) + line_in * 0.4
+    if caption_text:
+        t = fig.text(text_x, 0, "", fontsize=L["caption"], color="#898781", va="bottom")
+        text = _fit_text_width(fig, t, lambda w: _wrap(caption_text, w), L["wrap"])
+        placed.append((t, y_in))
+        y_in += line_in * (text.count("\n") + 1) + line_in * 0.6
+    # the panel's own notes (written by the spec), verbatim, under the legend
+    notes = [Line2D([], [], linestyle="none", label=str(note)) for note in (panel.get("notes") or []) if note]
+    if notes:
+        legend, rows = _fit_legend(fig, notes, L, 1, handlelength=0, handletextpad=0)
+        placed.append((legend, y_in))
+        y_in += line_in * 1.3 * rows
+    handles = list(handles)
+    any_forecast = any(any(f) for f in forecast)
+    any_estimated = any(v is not None and not _published(b) and not (j < len(f) and f[j])
+                        for s, f in zip(series, forecast)
+                        for j, (v, b) in enumerate(zip(s["values"], s["basis"])))
+    if any_estimated:
+        handles.append(Line2D([0], [0], linestyle="none", marker="o", markersize=7, markerfacecolor="white",
+                              markeredgecolor=INK, markeredgewidth=1.4, label=HOLLOW_NOTE) if line
+                       else Patch(facecolor="white", edgecolor=INK, hatch="////", label=STRIPE_NOTE))
+    if any_forecast:
+        handles.append(Line2D([0], [0], color=INK, linestyle=FORECAST_DASH, marker="o", markersize=7,
+                              markerfacecolor="white", markeredgecolor=INK, markeredgewidth=1.4,
+                              label=FORECAST_NOTE) if line
+                       else Patch(label=FORECAST_NOTE, **_forecast_bar(INK)))
+    if handles:
+        legend, rows = _fit_legend(fig, handles, L, 3)
+        placed.append((legend, y_in))
+        y_in += line_in * 1.3 * rows
+    bottom_in = y_in + ticks_in + line_in * 0.5
+    plot_in = plot_h(top_in + bottom_in)
+    fig_h = top_in + plot_in + bottom_in
+    fig.set_size_inches(L["width"], fig_h)
+    for artist, at in placed:
+        if hasattr(artist, "set_bbox_to_anchor"):
+            artist.set_bbox_to_anchor((0.5, at / fig_h), transform=fig.transFigure)
+        else:
+            artist.set_y(at / fig_h)
+    if title is not None:
+        title.set_y(1 - 0.1 / fig_h)
+    fig.subplots_adjust(bottom=bottom_in / fig_h, top=1 - top_in / fig_h, left=left, right=right, hspace=hspace)
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    # value ticks and the unit label set the left margin
+    items = [t for ax in axes for t in _shown_ticks(ax.yaxis, ax.get_ylim())]
+    items += [ax.yaxis.label for ax in axes if ax.yaxis.label.get_text()]
+    if items:
+        x0 = min(t.get_window_extent(renderer=renderer).x0 for t in items)
+        if x0 < 4:
+            fig.subplots_adjust(left=min(0.5, fig.subplotpars.left + (4 - x0) / fig.bbox.width))
+            fig.canvas.draw()
+    if place is not None:
+        place(renderer)
+        fig.canvas.draw()
+    if fit_right:
+        # a value label right of the last point must not be cut at the edge
+        over = max([t.get_window_extent(renderer=renderer).x1 for ax in axes for t in ax.texts
+                    if t.get_visible() and t.get_text()] or [0.0]) - (fig.bbox.x1 - 4)
+        if over > 0:
+            fig.subplots_adjust(right=max(fig.subplotpars.left + 0.3, fig.subplotpars.right
+                                          - over / fig.bbox.width))
+            fig.canvas.draw()
+    if qa is not None:
+        qa.update(_facts_new(fig, axes, title, value_lim, dpi or L["dpi"]))
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=dpi or L["dpi"], facecolor="white")
+    plt.close(fig)
+    return path
+
+
+def _facts_new(fig, axes, title, value_lim, dpi: int) -> Dict[str, Any]:
+    """The keys of ``_layout_facts``, measured over every axes of a
+    stage-1 figure."""
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    labels = [t for ax in axes for t in ax.texts if t.get_visible() and t.get_text()]
+    boxes = [t.get_window_extent(renderer=renderer) for t in labels]
+    overlaps = sum(1 for i in range(len(boxes)) for j in range(i + 1, len(boxes))
+                   if _overlaps(boxes[i], boxes[j], pad=-1.0))
+    xt = [_shown_ticks(ax.xaxis, ax.get_xlim()) for ax in axes]
+    yt = [_shown_ticks(ax.yaxis, ax.get_ylim()) for ax in axes]
+    tick_overlaps = sum(1 for ticks in xt for a, b in zip(ticks, ticks[1:])
+                        if _overlaps(a.get_window_extent(renderer=renderer),
+                                     b.get_window_extent(renderer=renderer), pad=-1.0))
+    ticks = [t for group in xt + yt for t in group]
+    texts = list(fig.texts) + labels + ticks + [ax.yaxis.label for ax in axes if ax.yaxis.label.get_text()]
+    for leg in fig.legends:
+        texts.extend(leg.get_texts())
+    fb = fig.bbox
+    spill = []
+    for t in texts:
+        b = t.get_window_extent(renderer=renderer)
+        if b.x0 < fb.x0 - 1 or b.x1 > fb.x1 + 1 or b.y0 < fb.y0 - 1 or b.y1 > fb.y1 + 1:
+            spill.append(t.get_text())
+    tb = title.get_window_extent(renderer=renderer) if title is not None else None
+    tick_boxes = [t.get_window_extent(renderer=renderer) for t in ticks]
+    w, h = fig.get_size_inches()
+    top = max(ax.get_position().y1 for ax in axes)
+    bottom = min(ax.get_position().y0 for ax in axes)
+    return {"value_lim": tuple(value_lim) if value_lim is not None else tuple(axes[0].get_ylim()),
+            "label_on_title": sum(1 for b in boxes if tb is not None and _overlaps(b, tb, pad=-1.0)),
+            "label_on_ticks": sum(1 for b in boxes if any(_overlaps(b, k, pad=-1.0) for k in tick_boxes)),
+            "label_overlaps": overlaps, "tick_overlaps": tick_overlaps, "spill": spill,
+            "size_px": (round(w * dpi), round(h * dpi)),
+            "plot_in": round((top - bottom) * h, 3)}
 
 
 def _step_formatter(axis):

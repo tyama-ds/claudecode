@@ -4899,6 +4899,7 @@ Output only the text (no JSON, no heading):"""
         import re as _re
         from .chartkit import (build_section_catalog, build_messages, panel_semantics,
                                parse_panels, render_html, render_png, validate_panels)
+        from .chartkit import forms as chart_forms
         from .chartkit.data_layer import DEFAULT_PRIMARY_DOMAINS, SourcePolicy
         from .chartkit.facts import apply_facts
         from .chartkit.grounding import PROBLEM_TEXT, ground_panel
@@ -4916,6 +4917,9 @@ Output only the text (no JSON, no heading):"""
         max_total = max(0, int(getattr(rp, "chart_max_total", 0) or 0))
         # classic keeps the v1.5 look; enhanced = the recommended changes
         style = str(getattr(rp, "chart_style", "enhanced") or "enhanced")
+        # the enhanced style's new forms (donut / slope / ridge / line_period);
+        # off = the five forms, made exactly as before
+        new_forms = style == "enhanced" and bool(getattr(rp, "chart_new_forms", True))
         primary = tuple(DEFAULT_PRIMARY_DOMAINS) + tuple(getattr(rp, "chart_primary_domains", None) or [])
         policy = SourcePolicy.for_style(style, primary)
         llm = self.stage_llm_clients.get("evaluation", self.llm_client)
@@ -4938,7 +4942,8 @@ Output only the text (no JSON, no heading):"""
 
         # yield: how many points / series / panels survived each step, and
         # why the rest did not (figures/chart_yield.json)
-        chart_yield = {"style": style, "data_points": len(store.data_points), "chapters": {}}
+        chart_yield = {"style": style, "new_forms": new_forms,
+                       "data_points": len(store.data_points), "chapters": {}}
         claimed_ids: set = set()
         catalogs = {}
         for sid, sd in sections:
@@ -4946,8 +4951,13 @@ Output only the text (no JSON, no heading):"""
             claimed_ids.update(ev_ids)
             cat = build_section_catalog(store.data_points, sid, ev_ids,
                                         primary_domains=policy,
-                                        drop_mixed_periods=(style == "enhanced"))
+                                        drop_mixed_periods=(style == "enhanced"),
+                                        new_forms=new_forms)
             chart_yield["chapters"][str(sid)] = {"catalog": dict(cat.stats)}
+            if new_forms:
+                # how many series fit each new form (whatever the LLM picks)
+                chart_yield["chapters"][str(sid)]["candidates"] = \
+                    chart_forms.candidate_counts(cat.to_data(extended=True))
             if not cat.is_empty():
                 catalogs[sid] = (cat, sd)
         section_ids = {str(sid) for sid, _sd in sections}
@@ -4970,10 +4980,11 @@ Output only the text (no JSON, no heading):"""
                 title = sd.get("title") or (getattr(item, "title", "") if item else "") or sid
                 goal = (getattr(item, "description", "") if item else "") or \
                     (sd.get("content") or "")[:400]
-                msgs = build_messages(f"{sid}. {title}", goal, cat.catalog_for_prompt(),
+                msgs = build_messages(f"{sid}. {title}", goal,
+                                      cat.catalog_for_prompt(forms=new_forms),
                                       max_panels=max_panels, language=language,
                                       research_topic=getattr(session, "query", "") or "",
-                                      style=style)
+                                      style=style, new_forms=new_forms)
                 resp = llm.generate(msgs["user"], system_prompt=msgs["system"])
                 status: dict = {}
                 panels = parse_panels(getattr(resp, "content", "") or "", status)
@@ -4988,11 +4999,14 @@ Output only the text (no JSON, no heading):"""
                     used_ids.add(pid)
                     p["id"] = f"s{safe_sid}_{pid}"
                 vstats: dict = {}
-                valid, rejected = validate_panels(panels, cat.to_data(), max_panels=max_panels,
-                                                  stats=vstats, style=style)
+                valid, rejected = validate_panels(panels, cat.to_data(extended=new_forms),
+                                                  max_panels=max_panels, stats=vstats, style=style,
+                                                  new_forms=new_forms)
                 info = {"parsed": bool(status.get("ok")), "proposed": len(panels),
                         "over_limit": vstats.get("over_limit", 0)}
-                return sid, title, valid, [(p.get("id") if p else None, r) for p, r in rejected], None, info
+                return sid, title, valid, [{"id": p.get("id") if p else None, "reason": r,
+                                            "form_requested": p.get("form") if p else None}
+                                           for p, r in rejected], None, info
             except Exception as e:            # one chapter never breaks the others
                 if isinstance(e, RunCancelled):
                     raise
@@ -5040,10 +5054,11 @@ Output only the text (no JSON, no heading):"""
             cat, _sd = catalogs[sid]
             y = chart_yield["chapters"].setdefault(str(sid), {})
             y.update({"series": len(cat.series), **info, "valid": len(valid),
-                      "rejected": [{"id": pid, "reason": r} for pid, r in rejected]})
+                      "rejected": [dict(r) for r in rejected]})
             try:
                 (figures_dir / f"chart_data_{sid}.json").write_text(
-                    json.dumps(cat.to_data(), ensure_ascii=False, indent=1), encoding="utf-8")
+                    json.dumps(cat.to_data(extended=new_forms), ensure_ascii=False, indent=1),
+                    encoding="utf-8")
             except Exception:
                 pass
             if error:
@@ -5054,7 +5069,7 @@ Output only the text (no JSON, no heading):"""
                     f"第{sid}章のチャート設計に失敗しました（{error[:160]}）。この章にチャートはありません。")
             if rejected:
                 print(f"[AutoFigures] {sid}: {len(rejected)} panel(s) rejected: "
-                      + "; ".join(f"{pid}: {r}" for pid, r in rejected[:4]))
+                      + "; ".join(f"{r['id']}: {r['reason']}" for r in rejected[:4]))
             cut = {id(p) for p in over_total.get(sid, [])}
             if cut:
                 y["over_total"] = len(cut)
@@ -5114,6 +5129,14 @@ Output only the text (no JSON, no heading):"""
                       "panels": [{"id": p["id"], "form": p.get("form"),
                                   "form_requested": p.get("form_requested"),
                                   "form_rendered": p.get("form_rendered"),
+                                  # why the drawn form is not the requested one
+                                  # (the validator's word; never an LLM-written key)
+                                  "form_reason": p.get("form_reason") if new_forms else None,
+                                  # slope: lines between two sources (no up / down colour)
+                                  **({"slope_cross_source": sum(
+                                      1 for s in p.get("series") or []
+                                      if s.get("direction") == "mixed_source")}
+                                     if p.get("form") == "slope" else {}),
                                   "name_fixes": p.get("name_fixes") or [],
                                   "grounding": p.get("grounding"),
                                   "over_total": id(p) in cut,
@@ -5131,7 +5154,7 @@ Output only the text (no JSON, no heading):"""
                     why = (f"合格した {len(valid)} 件の画像の描画に失敗しました"
                            + (f"（ほか {len(rejected)} 件は検証で不採用）" if rejected else ""))
                 elif rejected:
-                    why = f"提案 {info['proposed']} 件がすべて検証で不採用（{rejected[0][1][:60]}）"
+                    why = f"提案 {info['proposed']} 件がすべて検証で不採用（{rejected[0]['reason'][:60]}）"
                 else:
                     why = "描画に失敗しました"
                 y["no_chart_reason"] = why
