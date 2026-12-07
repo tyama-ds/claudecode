@@ -734,9 +734,12 @@ class TestRidge:
         # (with the thinning switched off the old layout comes back: the
         # facts must report it — they counted crossing boxes only)
         monkeypatch.setattr(RP, "_fit_period_ticks", lambda *a, **k: None, raising=False)
+        # how close the unthinned labels come depends on the font (0.6 px here,
+        # 3.4 px with the CI font): the limit is set above both, so the test
+        # checks the counting, not one font's widths
+        monkeypatch.setattr(RP, "_TICK_GAP_QA", 1.0)
         fig, qa, _ = draw(_months(72, 3, form="ridge"))
-        # (how close depends on the font; below the layout check's own limit in any case)
-        assert min(_x_tick_gaps(fig, fig.axes[-1])) < RP._TICK_GAP_QA * 8.5 * fig.dpi / 72
+        assert max(_x_tick_gaps(fig, fig.axes[-1])) < 8.5 * fig.dpi / 72
         assert qa["tick_overlaps"] >= 7
         with pytest.raises(AssertionError):
             _clean(qa)
