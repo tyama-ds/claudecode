@@ -1,7 +1,8 @@
 """
 HTML renderer: one self-contained page (Chart.js 4.4.1 embedded from
 ``vendor/chart.umd.js``, no network, no LLM-written script) drawing the
-resolved panels with the fixed rules in ``prelude.js``.
+resolved panels with the fixed rules in ``prelude.js`` (and, for the
+stage-1 forms, ``prelude_forms.js``).
 """
 
 from __future__ import annotations
@@ -30,13 +31,15 @@ def kpi_card(k: Dict[str, Any]) -> str:
 
 # the forms prelude.js can draw
 _DRAWN_FORMS = ("bar", "hbar", "stacked_bar", "stacked_hbar", "line_xy")
+# the forms prelude_forms.js draws (enhanced only; the spec decides the form)
+_STAGE1_FORMS = ("donut", "slope", "ridge", "line_period")
 
 
 def _drawn_form(p: Dict[str, Any]) -> str:
     """The form the PNG was drawn in (enhanced turns a crowded bar chart into
     horizontal bars: form_rendered), so the page and the report agree."""
     form = p.get("form_rendered") or p.get("form", "bar")
-    if form not in _DRAWN_FORMS:
+    if form not in _DRAWN_FORMS + _STAGE1_FORMS:
         raise ValueError(f"{p.get('id')}: この形式は描画できません（{form!r}）")
     return form
 
@@ -46,7 +49,13 @@ def panel_html(p: Dict[str, Any]) -> str:
     form = _drawn_form(p)
     default_h = 80 if form == "stacked_hbar" else (
         max(260, len(p.get("series") or []) * len(p.get("labels") or []) * 40 + 80) if form == "hbar" else 260)
+    if form in _STAGE1_FORMS:
+        default_h = {"donut": 280, "slope": 300, "line_period": 280}.get(
+            form, max(260, 84 * len(p.get("series") or []) + 60))
     h = _px(p.get("height"), default_h)
+    if form in _STAGE1_FORMS:
+        # these forms need their room (bands, end labels): never below the default
+        h = max(h, default_h)
     if form == "hbar" and p.get("form") != "hbar":
         # a bar chart turned horizontal: a height written for vertical bars
         # would squeeze the rows (labels vanish) — at least the hbar default
@@ -85,6 +94,26 @@ def _spec_json(panels: Sequence[Dict[str, Any]]) -> str:
     return json.dumps(slim, ensure_ascii=False).replace("<", "\\u003c")
 
 
+def _spec_json_stage1(panels: Sequence[Dict[str, Any]]) -> str:
+    """The stage-1 panels as prelude_forms.js reads them: what the spec
+    decided (direction, x, y_range, fill, center, notes) is passed through."""
+    keep = ("id", "form", "title", "labels", "series", "unit", "height", "x", "y_range", "fill", "center", "notes")
+    slim = []
+    for p in panels:
+        q = {k: p[k] for k in keep if k in p}
+        q["form"] = _drawn_form(p)
+        series = []
+        for s in (p.get("series") or []):
+            t = dict({k: s.get(k) for k in ("name", "role", "values", "basis")},
+                     forecast=forecast_flags(s, p.get("labels") or []))
+            if "direction" in s:
+                t["direction"] = s["direction"]
+            series.append(t)
+        q["series"] = series
+        slim.append(q)
+    return json.dumps(slim, ensure_ascii=False).replace("<", "\\u003c")
+
+
 def render_html(panels: Sequence[Dict[str, Any]], kpis: Optional[Sequence[Dict[str, Any]]] = None,
                 title: str = "チャート", subtitle: str = "",
                 sections: Optional[List[Dict[str, Any]]] = None) -> str:
@@ -111,11 +140,17 @@ def render_html(panels: Sequence[Dict[str, Any]], kpis: Optional[Sequence[Dict[s
     if not chartjs:
         panels_html = ('<p class="empty">Chart.js が同梱されていないため描画できません'
                        '（deep_research_tool/chartkit/vendor/chart.umd.js）。</p>' + panels_html)
+    # the stage-1 forms have their own spec and script, added only when such
+    # a panel exists (a page without one is the page it always was)
+    old = [p for p in panels if _drawn_form(p) not in _STAGE1_FORMS]
+    new = [p for p in panels if _drawn_form(p) in _STAGE1_FORMS]
+    if new:
+        prelude += "\nconst SPEC1 = " + _spec_json_stage1(new) + ";\n" + _read("prelude_forms.js")
     # one pass: a placeholder-like string inside a title / label is never
     # substituted by a later replacement
     fills = {"TITLE": html.escape(title), "SUBTITLE": html.escape(subtitle),
              "KPIS": "".join(kpi_card(k) for k in (kpis or [])), "PANELS": panels_html,
-             "CHARTJS": chartjs, "SPEC": _spec_json(panels), "PRELUDE": prelude}
+             "CHARTJS": chartjs, "SPEC": _spec_json(old), "PRELUDE": prelude}
     import re as _re
     return _re.sub(r"\{\{(TITLE|SUBTITLE|KPIS|PANELS|CHARTJS|SPEC|PRELUDE)\}\}",
                    lambda m: fills[m.group(1)], tpl)

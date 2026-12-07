@@ -58,8 +58,10 @@ def print_config_summary(config: Config):
     if config.report.auto_figures:
         rp = config.report
         total = rp.chart_max_total or "unlimited"
-        table.add_row("Charts", f"{rp.chart_style}, max {rp.chart_max_per_section}/chapter, "
-                                f"{total} in total")
+        charts = f"{rp.chart_style}, max {rp.chart_max_per_section}/chapter, {total} in total"
+        if rp.chart_style == "enhanced":            # the new forms exist for this style only
+            charts += f", new forms {'on' if getattr(rp, 'chart_new_forms', True) else 'off'}"
+        table.add_row("Charts", charts)
 
     console.print(table)
     console.print()
@@ -413,6 +415,14 @@ def cli():
          "v1.5 look)"
 )
 @click.option(
+    "--chart-new-forms/--no-chart-new-forms",
+    default=True,
+    show_default=True,
+    help="Let the enhanced style draw its new chart forms (donut, slope, "
+         "ridge bands, half-year / quarter / month lines) where the data "
+         "fits them; off = the five forms only (no effect on classic)"
+)
+@click.option(
     "--chart-max-total",
     type=click.IntRange(0, CHART_MAX_TOTAL_LIMIT),
     default=DEFAULT_CHART_MAX_TOTAL,
@@ -561,6 +571,7 @@ def research(
     live_word: bool,
     chart_library: str,
     chart_style: str,
+    chart_new_forms: bool,
     chart_max_total: int,
     verbose: bool,
     openai_key: Optional[str],
@@ -657,6 +668,7 @@ def research(
         live_report_word=live_word,
         chart_library=chart_library,
         chart_style=chart_style,
+        chart_new_forms=chart_new_forms,
         chart_max_total=chart_max_total,
     )
 

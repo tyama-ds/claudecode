@@ -36,6 +36,8 @@ from functools import lru_cache
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
+from . import forms as _forms
+
 BASIS_PUBLISHED = "公表"
 BASIS_CONVERTED = "換算"
 BASIS_DERIVED = "導出"
@@ -890,6 +892,11 @@ class Series:
     entity: str = ""
     year: Optional[int] = None
     note: str = ""
+    # set only for the new chart forms (build_section_catalog(new_forms=True)):
+    # the grouping key of the metric, and per value whether its period is
+    # a fiscal one ('FY2024 Q2')
+    metric_key: str = ""
+    fiscal: List[bool] = field(default_factory=list)
 
     @property
     def n_points(self) -> int:
@@ -905,8 +912,10 @@ class Series:
                 titles.append(t)
         return "、".join(titles[:3]) + ("…" if len(titles) > 3 else "")
 
-    def to_data(self) -> Dict[str, Any]:
-        return {
+    def to_data(self, extended: bool = False) -> Dict[str, Any]:
+        """``extended`` adds what the new forms' eligibility gates read
+        (metric_key, base_unit, fiscal); every other key is the same."""
+        data = {
             "unit": self.unit,
             # what this series is (the legend name check uses it)
             "name": self.name,
@@ -920,6 +929,10 @@ class Series:
             "note": self.note,
             "sources": [dict(s) if s else None for s in self.sources],
         }
+        if extended:
+            data.update({"metric_key": self.metric_key, "base_unit": self.base_unit,
+                         "fiscal": list(self.fiscal)})
+        return data
 
 
 @dataclass
@@ -934,17 +947,20 @@ class SectionCatalog:
     def is_empty(self) -> bool:
         return not self.series
 
-    def to_data(self) -> Dict[str, Any]:
-        """The handoff's data.json shape: label arrays + series objects."""
+    def to_data(self, extended: bool = False) -> Dict[str, Any]:
+        """The handoff's data.json shape: label arrays + series objects
+        (``extended``: see :meth:`Series.to_data`)."""
         data: Dict[str, Any] = {"_meta": {"section": self.section_id,
                                           "basis_tags": list(BASIS_TAGS)}}
         data.update({k: list(v) for k, v in self.labels.items()})
-        data.update({k: s.to_data() for k, s in self.series.items()})
+        data.update({k: s.to_data(extended) for k, s in self.series.items()})
         return data
 
-    def catalog_for_prompt(self, max_items: int = 40) -> List[Dict[str, Any]]:
+    def catalog_for_prompt(self, max_items: int = 40, forms: bool = False) -> List[Dict[str, Any]]:
         """What the LLM sees: keys, meaning, unit, labels, certainty kinds,
-        source count — never the values."""
+        source count — never the values. ``forms`` adds, per series, the
+        forms it fits and its ridge group (hints computed over the listed
+        series only, so a group is named only when its members are shown)."""
         items = []
         ordered = sorted(self.series.values(),
                          key=lambda s: (-s.n_points, s.kind, s.key))
@@ -962,6 +978,11 @@ class SectionCatalog:
                 "basis": kinds,
                 "sources": len({(x or {}).get("url") for x in s.sources if x}),
             })
+        if forms:
+            hints = _forms.drawable_forms(self.to_data(extended=True),
+                                          [it["values_ref"] for it in items])
+            for it in items:
+                it.update(hints.get(it["values_ref"], {"forms": []}))
         return items
 
 
@@ -1070,20 +1091,22 @@ def _display_unit(base_unit: str, scale_label: str) -> str:
     return f"{scale_label}{base_unit}" if scale_label else base_unit
 
 
+def _choice_rank(dp, pol: SourcePolicy) -> Tuple[int, int, float, str]:
+    """How good a point is (smaller is better); see :func:`_choose`."""
+    basis = _point_basis(dp, pol)
+    conf = float(getattr(dp, "combined_confidence", 0.0) or 0.0)
+    forecast = 1 if (pol.prefer_actual and getattr(dp, "is_forecast", False)) else 0
+    # the URL breaks ties so the choice never depends on the
+    # (parallel) extraction order
+    return (forecast, _BASIS_RANK.get(basis, 9), -conf, str(getattr(dp, "source_url", "") or ""))
+
+
 def _choose(points: List[Any], primary_domains) -> Any:
     """Best point for one (entity, metric, year, unit): primary source,
     then not derived, then higher confidence, then earlier insertion
     (enhanced: an actual value before any forecast for that year)."""
     pol = _policy(primary_domains)
-
-    def rank(dp):
-        basis = _point_basis(dp, pol)
-        conf = float(getattr(dp, "combined_confidence", 0.0) or 0.0)
-        forecast = 1 if (pol.prefer_actual and getattr(dp, "is_forecast", False)) else 0
-        # the URL breaks ties so the choice never depends on the
-        # (parallel) extraction order
-        return (forecast, _BASIS_RANK.get(basis, 9), -conf, str(getattr(dp, "source_url", "") or ""))
-    return sorted(points, key=rank)[0]
+    return sorted(points, key=lambda dp: _choice_rank(dp, pol))[0]
 
 
 def _labels_ref_for(cat: "SectionCatalog", labels: List[str], default: str) -> str:
@@ -1102,7 +1125,8 @@ def build_section_catalog(points: Iterable[Any], section_id: str,
                           min_points_time: int = 2,
                           min_entities: int = 2,
                           max_series: int = 60,
-                          drop_mixed_periods: bool = False) -> SectionCatalog:
+                          drop_mixed_periods: bool = False,
+                          new_forms: bool = False) -> SectionCatalog:
     """Turn the store's points that belong to ``section_id`` into labelled
     series. ``section_evidence_ids`` (the locker's section map) also claims
     points of a document that several chapters use: extraction records
@@ -1115,7 +1139,13 @@ def build_section_catalog(points: Iterable[Any], section_id: str,
 
     ``drop_mixed_periods`` (the enhanced style): a comparison whose values
     cover different periods (CAGR 2019-2024 next to CAGR 2015-2024, all
-    without a single year) is left out instead of drawn side by side."""
+    without a single year) is left out instead of drawn side by side.
+
+    ``new_forms`` (the enhanced style's new chart forms): every series
+    carries its metric key and fiscal-period flags, and a % composition
+    that ONE source reports in full is added as its own series
+    ('cmp<n>s', next to the comparison 'cmp<n>' it comes from, which
+    stays as it is) — the only data a donut is drawn from."""
     primary_domains = _policy(primary_domains)
     evidence_ids = set(section_evidence_ids or [])
     cat = SectionCatalog(section_id=section_id)
@@ -1130,6 +1160,8 @@ def build_section_catalog(points: Iterable[Any], section_id: str,
                "comparison_too_few": 0, "granularity_split": 0, "series": 0, "capped": 0})
     if drop_mixed_periods:
         st["period_mixed"] = 0
+    if new_forms:
+        st["single_source_composition"] = 0
     if not mine:
         return cat
 
@@ -1176,6 +1208,7 @@ def build_section_catalog(points: Iterable[Any], section_id: str,
     st["granularity_split"] = sum(1 for g in grans.values() if len(g) > 1)
 
     n = 0
+    compositions = []       # (parent key, metric, points by entity): single-source candidates
     for (metric, base_unit, gran), by_entity in sorted(buckets.items()):
         shown_metric = metric_names.get(metric, metric)
         shown_unit = unit_names.get(base_unit, base_unit)
@@ -1197,6 +1230,9 @@ def build_section_catalog(points: Iterable[Any], section_id: str,
             labels_ref = _labels_ref_for(cat, labels, f"years_{key}")
             series.key, series.labels_ref = key, labels_ref
             series.name = _display_name(shown_entity, shown_metric, "") + gran_note
+            if new_forms:
+                series.metric_key = metric
+                series.fiscal = [gran != GRAN_ANNUAL and _fiscal_marked(chosen[t]) for t in labels]
             cat.series[key] = series
             st["series"] = len(cat.series)
             if len(cat.series) >= max_series:
@@ -1260,12 +1296,99 @@ def build_section_catalog(points: Iterable[Any], section_id: str,
             series.key, series.labels_ref = key, labels_ref
             series.year = int(tl[:4]) if tl else None
             series.name = _display_name("", shown_metric, tl or "") + ("" if tl else gran_note)
+            if new_forms:
+                series.metric_key = metric
+                series.fiscal = [False] * len(labels)
+                if base_unit == "%" and tl and _forms.is_composition_metric(metric):
+                    compositions.append((key, metric, by_entity2, chosen))
             cat.series[key] = series
             st["series"] = len(cat.series)
             if len(cat.series) >= max_series:
                 st["capped"] = 1
                 return cat
+    # ---- a composition one source reports in full (the donut's data): a
+    # separate series; the comparison it comes from is untouched
+    for parent_key, metric, by_entity2, parent_chosen in compositions:
+        if len(cat.series) >= max_series:
+            break
+        chosen = _single_source_composition(by_entity2, parent_chosen, primary_domains)
+        if chosen is None:
+            continue
+        parent = cat.series[parent_key]
+        ordered = sorted(chosen.items(), key=lambda kv: (-float(getattr(kv[1], "value", 0.0) or 0.0), kv[0]))
+        labels = _unique_labels([_display_entity(entity_names.get(e, e)) for e, _c in ordered])
+        series = _series_from({lab: c for lab, (_e, c) in zip(labels, ordered)}, labels,
+                              kind="comparison", metric=parent.metric, base_unit="%",
+                              scale_label="", entity="", primary_domains=primary_domains,
+                              unit_shown=parent.unit)
+        key = f"{parent_key}s"
+        series.key, series.labels_ref = key, _labels_ref_for(cat, labels, f"entities_{key}")
+        series.year = parent.year
+        series.name = parent.name + "（単一出典）"
+        series.metric_key, series.fiscal = metric, [False] * len(labels)
+        cat.series[key] = series
+        st["series"] = len(cat.series)
+        st["single_source_composition"] += 1
     return cat
+
+
+# a period text that says it is a fiscal one. Narrower than _FISCAL on
+# purpose: its 'N月期' arm also matches calendar ranges such as '4-6月期'
+_FISCAL_MARK = re.compile(r"(?<![a-z])fy|fiscal|年度|決算")
+
+
+def _fiscal_marked(dp) -> bool:
+    """The texts ``_period_of`` reads name a fiscal period."""
+    texts = [getattr(dp, "quarter", None), getattr(dp, "period", None),
+             getattr(dp, "date_context", None)]
+    if isinstance(getattr(dp, "year", None), str):
+        texts.append(getattr(dp, "year"))
+    return any(_FISCAL_MARK.search(unicodedata.normalize("NFKC", str(t or "")).lower())
+               for t in texts)
+
+
+def _point_source_id(dp) -> str:
+    return str(getattr(dp, "evidence_id", "") or getattr(dp, "source_url", "") or "")
+
+
+def _single_source_composition(by_entity: Dict[str, List[Any]], parent_chosen: Dict[str, Any],
+                               primary_domains) -> Optional[Dict[str, Any]]:
+    """{entity: point} of the best single source whose own rows are a
+    whole (3-6 parts adding up to 100, all forecast or all actual, one
+    period) — None when there is none, or when the comparison already
+    is exactly that set. The source's own 'その他' row is an entity like
+    any other; no remainder is ever made up. A value the program worked
+    out (導出 / 推定: a share computed from a part and a total) is not a
+    row the source reports and never joins a whole."""
+    pol = _policy(primary_domains)
+    by_source: Dict[str, Dict[str, List[Any]]] = {}
+    for entity, pts in by_entity.items():
+        for dp in pts:
+            if _point_basis(dp, pol) in (BASIS_DERIVED, BASIS_ESTIMATED):
+                continue
+            sid = _point_source_id(dp)
+            if sid:
+                by_source.setdefault(sid, {}).setdefault(entity, []).append(dp)
+    candidates = []
+    for sid, per_entity in by_source.items():
+        chosen = {e: _choose(pts, pol) for e, pts in per_entity.items()}
+        values = [round(float(getattr(c, "value", 0.0) or 0.0), 4) for c in chosen.values()]
+        if _forms.donut_numbers_ok(values) is not None:
+            continue
+        if len({bool(getattr(c, "is_forecast", False)) for c in chosen.values()}) != 1:
+            continue
+        if len({sp for sp in map(_period_span, chosen.values()) if sp}) > 1:
+            continue
+        # a source is as good as its worst point
+        worst = max(_choice_rank(c, pol)[:3] for c in chosen.values())
+        candidates.append((worst, sid, chosen))
+    if not candidates:
+        return None
+    _worst, sid, chosen = min(candidates, key=lambda c: c[:2])
+    if set(chosen) == set(parent_chosen) and all(_point_source_id(c) == sid
+                                                 for c in parent_chosen.values()):
+        return None
+    return chosen
 
 
 _SPAN_YEAR = re.compile(r"(?<![0-9])((?:19|20)[0-9]{2})(?![0-9])")

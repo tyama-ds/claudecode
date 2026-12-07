@@ -119,6 +119,16 @@ def census_chapter(data: Dict[str, Any]) -> Dict[str, int]:
     return counts
 
 
+def census_stage1(data: Dict[str, Any]) -> Dict[str, int]:
+    """How many series of one chapter's catalog pass the real gates of
+    the enhanced style's new forms (donut, slope, line_period; ridge:
+    sets of series a panel takes 3-8 of). Needs a catalog written with the new forms on (it carries
+    the metric keys); the chart step writes the same counts to
+    chart_yield.json as ``candidates``."""
+    from ..chartkit import forms
+    return forms.candidate_counts(data)
+
+
 def census_run(figures_dir: Path) -> Dict[str, Any]:
     """Counts for one run's figures folder."""
     shapes = dict.fromkeys(SHAPES, 0)

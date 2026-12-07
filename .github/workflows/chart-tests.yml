@@ -29,11 +29,15 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install matplotlib reportlab pypdf python-docx Pillow beautifulsoup4 lxml \
-            requests pydantic pytest
+            requests pydantic pytest click rich
       - name: Chart tests
         run: |
           python -m pytest -q \
             deep_research_tool/tests/test_chartkit.py \
             deep_research_tool/tests/test_chart_styles.py \
             deep_research_tool/tests/test_chart_stage0.py \
-            deep_research_tool/tests/test_review_fixes_v1153.py
+            deep_research_tool/tests/test_review_fixes_v1153.py \
+            deep_research_tool/tests/test_chart_stage1_forms.py \
+            deep_research_tool/tests/test_chart_stage1_png.py \
+            deep_research_tool/tests/test_chart_stage1_html.py \
+            deep_research_tool/tests/test_chart_stage1_e2e.py

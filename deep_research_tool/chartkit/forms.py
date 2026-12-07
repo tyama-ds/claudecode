@@ -1,0 +1,604 @@
+"""
+Stage-1 chart forms (enhanced style only): which data may be drawn as a
+donut, a slope chart, ridge bands or a line over sub-year periods.
+
+The program decides, never the LLM: every gate is a pure function over
+one chapter's data (``SectionCatalog.to_data(extended=True)``) and
+returns None (eligible) or a short code saying why not. Nothing here
+raises on malformed data, and nothing is imported from chartkit (the
+data layer and the spec layer both import this module).
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from functools import reduce, wraps
+from math import gcd, isfinite
+from typing import Any, Dict, List, Optional, Tuple
+
+STAGE1_FORMS = ("donut", "slope", "ridge", "line_period")
+DONUT_ITEMS = (3, 6)
+DONUT_TOL_MAX = 1.5
+RIDGE_SERIES = (3, 8)
+RIDGE_AUTO_MIN = 5            # a line_xy with this many series may become ridge bands
+SLOPE_SERIES_MAX = 8
+MAX_AXIS = 72                 # periods on one time axis (six years of months)
+
+SLOPE_NOTE = "青＝上昇、赤＝下落、灰＝横ばい"
+SLOPE_XSRC_NOTE = "薄灰＝出典の異なる2時点（増減は判定しない）"
+FISCAL_NOTE = "会計年度ベースの期（暦年とずれる場合あり）"
+
+_PERIOD = re.compile(r"^((?:19|20)\d{2})(?:Q([1-4])|H([12])|-(0[1-9]|1[0-2]))?$")
+_PER_YEAR = {"annual": 1, "half": 2, "quarter": 4, "month": 12}
+# 'シェア' the market share — not the sharing services (カーシェア, シェアハウス)
+_COMPOSITION = re.compile(r"(?<!カー)(?<!ライド)(?<!ルーム)(?<!ワーク)(?<!タイム)(?<!サイクル)(?<!バイク)"
+                          r"シェア(?!リング|ハウス|オフィス|サイクル|ード|バイク|カー)"
+                          r"|構成比|構成割合|内訳|占有率|share(?!holder|d)|composition|breakdown|mix")
+# rates of separate groups (a usage rate by age, answers to a survey):
+# each has its own whole, whatever they add up to
+_NOT_COMPOSITION = re.compile(r"成長|前年比|前期比|増減|伸び|変化|利益率|普及率|稼働率"
+                              r"|利用率|使用率|保有率|所有率|認知率|加入率|導入率|浸透率|採用率|実施率|達成率"
+                              r"|回答|(?<!構成)(?<!シェア)比率"
+                              r"|cagr|growth|yoy|change|margin|usage|adoption|penetration|respon[ds]")
+# a row that contains other rows (top 3 = A + B + C): not a slice
+_AGGREGATE_ROW = re.compile(r"^(?:合計|総計|総数|全体|計|total|all)$|上位\s*[0-9]+|大手\s*[0-9]+|(?<![a-z])top\s*-?\s*[0-9]+")
+# the source's own remainder row: it reported the whole
+_OTHER_ROW = re.compile(r"その他|そのほか|^他$|^others?\b|\bothers?$")
+_NOT_REPORTED = ("導出", "換算", "推定")           # a value the program worked out
+# the panel needs the lines on one plot (who overtook whom)
+_CROSSING = re.compile(r"逆転|上回|下回|抜|追い越|追越|入れ替|入れ代|順位|並ぶ|並ん|肩を並|交差|首位"
+                       r"|overtak|surpass|cross|outpac|catch(?:es|ing)? up|caught up", re.I)
+
+
+def _num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and isfinite(v)
+
+
+# ----------------------------------------------------------------------
+# periods
+# ----------------------------------------------------------------------
+
+def parse_period_label(label: Any) -> Optional[Tuple[str, int]]:
+    """(granularity, index) of a data-layer time label: '2024', '2024H1',
+    '2024Q3', '2024-03'. The index counts periods from year 0 (the sort
+    key). Anything else is not a period: None."""
+    m = _PERIOD.match(label) if isinstance(label, str) else None
+    if not m:
+        return None
+    y = int(m.group(1))
+    if m.group(2):
+        return "quarter", 4 * y + int(m.group(2)) - 1
+    if m.group(3):
+        return "half", 2 * y + int(m.group(3)) - 1
+    if m.group(4):
+        return "month", 12 * y + int(m.group(4)) - 1
+    return "annual", y
+
+
+def _label_of(gran: str, index: int) -> str:
+    y, sub = divmod(index, _PER_YEAR[gran])
+    return {"annual": f"{y}", "half": f"{y}H{sub + 1}", "quarter": f"{y}Q{sub + 1}",
+            "month": f"{y}-{sub + 1:02d}"}[gran]
+
+
+def period_x(label: str) -> float:
+    """Where a period sits on a linear time axis: year + the part of the
+    year before it (2023Q2 → 2023.25)."""
+    parsed = parse_period_label(label)
+    if parsed is None:
+        raise ValueError("not_period")
+    return parsed[1] / _PER_YEAR[parsed[0]]
+
+
+def period_axis(label_lists: List[List[str]], fill: bool) -> List[str]:
+    """The common, ascending axis of several label arrays of ONE
+    granularity. ``fill`` adds the periods no series has, so a missing
+    period shows as a gap: every half-year / quarter / month between the
+    first and the last (quarters with every second one missing are not a
+    half-yearly axis), and for years the lattice of the smallest step
+    (gcd of the gaps: a five-yearly statistic stays five-yearly).
+    ValueError: 'not_period', 'mixed_gran', 'axis_too_long'."""
+    grans, indices = set(), set()
+    for labels in label_lists:
+        for label in labels:
+            parsed = parse_period_label(label)
+            if parsed is None:
+                raise ValueError("not_period")
+            grans.add(parsed[0])
+            indices.add(parsed[1])
+    if len(grans) > 1:
+        raise ValueError("mixed_gran")
+    if not indices:
+        return []
+    axis = sorted(indices)
+    if fill and len(axis) > 1:
+        step = 1
+        if grans == {"annual"}:
+            step = reduce(gcd, (b - a for a, b in zip(axis, axis[1:])))
+        if (axis[-1] - axis[0]) // step + 1 > MAX_AXIS:
+            raise ValueError("axis_too_long")
+        axis = list(range(axis[0], axis[-1] + 1, step))
+    if len(axis) > MAX_AXIS:
+        raise ValueError("axis_too_long")
+    gran = grans.pop()
+    return [_label_of(gran, i) for i in axis]
+
+
+# ----------------------------------------------------------------------
+# donut numbers
+# ----------------------------------------------------------------------
+
+def is_composition_metric(metric_key: Any) -> bool:
+    """A metric whose values are parts of one whole (a share, a
+    breakdown) — not a rate that merely happens to be in % (growth,
+    margin, penetration)."""
+    s = unicodedata.normalize("NFKC", str(metric_key or "")).lower()
+    return bool(_COMPOSITION.search(s)) and not _NOT_COMPOSITION.search(s)
+
+
+def donut_decimals(values: List[Any]) -> int:
+    """The most decimals any value is written with (at most 2)."""
+    d = 0
+    for v in values:
+        if _num(v):
+            text = f"{float(v):.4f}".rstrip("0")
+            d = max(d, len(text) - text.index(".") - 1)
+    return min(d, 2)
+
+
+def donut_tolerance(values: List[float]) -> float:
+    """How far from 100 the sum may be: half a unit of the last printed
+    digit per item (rounding), never more than 1.5."""
+    return min(DONUT_TOL_MAX, 0.5 * len(values) * 10 ** -donut_decimals(values) + 0.05)
+
+
+def donut_sum_exact(values: List[float]) -> bool:
+    """The values add up to 100 at the precision they are written in
+    (45.2 + 30.1 + 24.7; not 62 + 27 + 10)."""
+    return round(sum(values), donut_decimals(values)) == 100
+
+
+def _norm(text: Any) -> str:
+    return unicodedata.normalize("NFKC", str(text or "")).strip().lower()
+
+
+def donut_numbers_ok(values: List[Optional[float]]) -> Optional[str]:
+    """None when the values can be the slices of one whole, else a code."""
+    if not DONUT_ITEMS[0] <= len(values) <= DONUT_ITEMS[1]:
+        return "item_count"
+    if not all(_num(v) for v in values):
+        return "missing_value"
+    if any(v < 0 for v in values):
+        return "negative"
+    if abs(sum(values) - 100.0) > donut_tolerance(values) + 1e-9:
+        return "sum_off"
+    return None
+
+
+# ----------------------------------------------------------------------
+# reading the data
+# ----------------------------------------------------------------------
+
+def _rows(data: Any, keys: Any) -> Optional[List[Tuple[str, Dict[str, Any], List[Any]]]]:
+    """[(key, series, its label array)] — None when a key does not
+    resolve to a labelled series of the data."""
+    if not isinstance(data, dict) or not isinstance(keys, (list, tuple)) or not keys:
+        return None
+    rows = []
+    for key in keys:
+        d = data.get(key) if isinstance(key, str) else None
+        if not isinstance(d, dict) or not isinstance(d.get("values"), list):
+            return None
+        ref = d.get("labels_ref")
+        labels = data.get(ref) if isinstance(ref, str) else None
+        if not isinstance(labels, list) or len(labels) != len(d["values"]):
+            return None
+        rows.append((key, d, labels))
+    return rows
+
+
+def _series_keys(data: Any, keys: Any = None) -> List[str]:
+    if not isinstance(data, dict):
+        return []
+    pool = data.keys() if keys is None else keys
+    return [k for k in pool if isinstance(k, str) and _rows(data, [k]) is not None]
+
+
+def _source_id(src: Any) -> str:
+    if not isinstance(src, dict):
+        return ""
+    return str(src.get("evidence_id") or src.get("url") or "")
+
+
+class _Time:
+    """The numeric points of a time panel: per series {period index:
+    fiscal flag}, the granularities and the units seen."""
+
+    def __init__(self, rows) -> None:
+        self.ok = all(d.get("kind") == "time" for _k, d, _l in rows)
+        self.points: List[Dict[int, bool]] = []
+        self.grans: set = set()
+        self.units = {str(d.get("unit") or "") for _k, d, _l in rows}
+        for _key, d, labels in rows:
+            fiscal = d.get("fiscal") if isinstance(d.get("fiscal"), list) else []
+            pts: Dict[int, bool] = {}
+            for i, (label, v) in enumerate(zip(labels, d["values"])):
+                if not _num(v):
+                    continue
+                parsed = parse_period_label(label)
+                if parsed is None:
+                    self.ok = False
+                    continue
+                self.grans.add(parsed[0])
+                pts[parsed[1]] = bool(fiscal[i]) if i < len(fiscal) else False
+            self.points.append(pts)
+        self.ok = self.ok and all(self.points)
+
+    @property
+    def gran(self) -> str:
+        return next(iter(self.grans))
+
+    def periods(self) -> List[int]:
+        return sorted({i for pts in self.points for i in pts})
+
+    def fiscal_mixed(self) -> bool:
+        return len({f for pts in self.points for f in pts.values()}) > 1
+
+    def axis(self) -> List[int]:
+        """The filled axis as indices (ValueError when too long)."""
+        labels = [[_label_of(self.gran, i) for i in pts] for pts in self.points]
+        return [parse_period_label(lab)[1] for lab in period_axis(labels, fill=True)]
+
+    def sparse(self, axis: List[int]) -> bool:
+        """A series with no two adjacent periods, or with most of its
+        points standing alone (they would be dots, not a line)."""
+        pos = {idx: j for j, idx in enumerate(axis)}
+        for pts in self.points:
+            at = {pos[i] for i in pts}
+            in_runs = sum(1 for j in at if j - 1 in at or j + 1 in at)
+            if in_runs == 0 or in_runs * 2 < len(at):
+                return True
+        return False
+
+    def gaps(self, axis: List[int]) -> bool:
+        """A series with a missing period between its first and last."""
+        pos = {idx: j for j, idx in enumerate(axis)}
+        return any(max(at) - min(at) + 1 != len(at)
+                   for at in ([pos[i] for i in pts] for pts in self.points))
+
+
+def _time_tail(t: _Time, strict: bool = False) -> Optional[str]:
+    """The checks every line over a filled axis shares."""
+    if len(t.periods()) < 3:
+        return "too_few_periods"
+    try:
+        axis = t.axis()
+    except ValueError:
+        return "axis_too_long"
+    if t.sparse(axis):
+        return "too_sparse"
+    if t.fiscal_mixed():
+        return "fiscal_mixed"
+    if strict and t.gaps(axis):
+        return "has_gap"
+    return None
+
+
+# ----------------------------------------------------------------------
+# gates
+# ----------------------------------------------------------------------
+
+def _total(gate):
+    """A gate never raises: data it cannot read is 'unresolved'."""
+    @wraps(gate)
+    def safe(data: Any, keys: Any, *args: Any, **kwargs: Any) -> Optional[str]:
+        try:
+            return gate(data, keys, *args, **kwargs)
+        except Exception:
+            return "unresolved"
+    return safe
+
+
+@_total
+def gate_donut(data: Any, keys: Any, strict: bool = False) -> Optional[str]:
+    """One comparison in %, of one dated whole, from one source that
+    reports every value itself, adding up to 100: None, else the first
+    failing condition. ``strict`` (a donut nobody asked for, put in
+    place of bars): the source must show that the rows are one whole —
+    they add up to exactly 100 as written, or it has its own 'その他'
+    row; about 100 is not enough ('weak_evidence')."""
+    rows = _rows(data, keys)
+    if rows is None:
+        return "unresolved"
+    if len(rows) != 1:
+        return "multi_series"
+    _key, d, labels = rows[0]
+    if d.get("kind") != "comparison":
+        return "not_comparison"
+    if d.get("year") is None:
+        return "undated"
+    if str(d.get("unit") or "").strip() not in ("%", "％"):
+        return "unit_not_percent"
+    if not is_composition_metric(d.get("metric_key")):
+        return "not_composition"
+    code = donut_numbers_ok(d["values"])
+    if code:
+        return code
+    sources = d.get("sources") if isinstance(d.get("sources"), list) else []
+    sources = (sources + [None] * len(d["values"]))[:len(d["values"])]
+    ids = [_source_id(s) for s in sources]
+    if not all(ids):
+        return "no_source"
+    if len(set(ids)) != 1:
+        return "multi_source"
+    if len({bool(s.get("forecast")) for s in sources}) != 1:
+        return "mixed_forecast"
+    basis = d.get("basis") if isinstance(d.get("basis"), list) else []
+    if any(b in _NOT_REPORTED for b in basis):
+        return "derived_values"                     # no source states these shares
+    names = [_norm(label) for label in labels]
+    if any(_AGGREGATE_ROW.search(name) for name in names):
+        return "overlapping_rows"
+    if strict and not (donut_sum_exact(d["values"]) or any(_OTHER_ROW.search(name) for name in names)):
+        return "weak_evidence"
+    return None
+
+
+@_total
+def gate_slope(data: Any, keys: Any) -> Optional[str]:
+    """1-8 time series over exactly two comparable periods."""
+    rows = _rows(data, keys)
+    if rows is None:
+        return "unresolved"
+    t = _Time(rows)
+    if not t.ok or len(rows) > SLOPE_SERIES_MAX:
+        return "not_time"
+    if len(t.grans) != 1:
+        return "mixed_gran"
+    periods = t.periods()
+    if len(periods) != 2:
+        return "period_count"
+    if any(len(pts) != 2 for pts in t.points):
+        return "missing_endpoint"
+    if len(t.units) != 1:
+        return "unit_mixed"
+    if (periods[1] - periods[0]) % _PER_YEAR[t.gran]:
+        # 2023Q4 → 2024Q1 is a season, not a trend
+        return "season_mismatch"
+    if t.fiscal_mixed():
+        return "fiscal_mixed"
+    return None
+
+
+@_total
+def gate_line_period(data: Any, keys: Any) -> Optional[str]:
+    """Time series over half-year / quarter / month labels."""
+    rows = _rows(data, keys)
+    if rows is None:
+        return "unresolved"
+    t = _Time(rows)
+    if not t.ok:
+        return "not_time"
+    if t.grans == {"annual"}:
+        return "annual_labels"
+    if len(t.grans) != 1:
+        return "mixed_gran"
+    if len(t.units) != 1:
+        return "unit_mixed"
+    return _time_tail(t)
+
+
+@_total
+def gate_ridge(data: Any, keys: Any, strict: bool = False) -> Optional[str]:
+    """3-8 time series of one metric and unit, one entity each, drawn
+    as bands on one scale. ``strict``: no series may have a gap."""
+    rows = _rows(data, keys)
+    if rows is None:
+        return "unresolved"
+    if not RIDGE_SERIES[0] <= len(rows) <= RIDGE_SERIES[1]:
+        return "series_count"
+    return _ridge_rows(rows, strict)
+
+
+def _ridge_rows(rows, strict: bool = False) -> Optional[str]:
+    """gate_ridge without the series count."""
+    t = _Time(rows)
+    if not t.ok:
+        return "not_time"
+    if len(t.grans) != 1:
+        return "mixed_gran"
+    if not all(d.get("metric_key") for _k, d, _l in rows):
+        return "metric_unknown"
+    if len({(d.get("metric_key"), d.get("base_unit")) for _k, d, _l in rows}) != 1:
+        return "metric_mixed"
+    if len(t.units) != 1:
+        return "unit_mixed"
+    entities = [str(d.get("entity") or "") for _k, d, _l in rows]
+    if len(set(entities)) != len(entities):
+        return "duplicate_entity"
+    return _time_tail(t, strict)
+
+
+_GATES = {"donut": gate_donut, "slope": gate_slope, "line_period": gate_line_period,
+          "ridge": gate_ridge}
+
+
+# ----------------------------------------------------------------------
+# hints and counts
+# ----------------------------------------------------------------------
+
+def ridge_groups(data: Any, keys: Any = None) -> List[List[str]]:
+    """The sets of series a ridge panel may be made of (r1, r2, … in
+    this order): time series of one metric, base unit, granularity and
+    display unit that can each be a band (3 periods, not isolated dots)
+    and pass the gate together. A series that cannot (two points among
+    six-year series) is left out; it does not cost the others the form.
+    A set may have more than 8 members: every 3-8 of them pass the gate,
+    and a panel takes 3-8 (the gate refuses more)."""
+    groups: Dict[Tuple[str, str, str, str], List[str]] = {}
+    for key in _series_keys(data, keys):
+        d = data[key]
+        if d.get("kind") != "time" or not d.get("metric_key"):
+            continue
+        row = _rows(data, [key])
+        t = _Time(row)
+        if not t.ok or len(t.grans) != 1 or _ridge_rows(row) is not None:
+            continue
+        group = (str(d["metric_key"]), str(d.get("base_unit") or ""), t.gran, str(d.get("unit") or ""))
+        groups.setdefault(group, []).append(key)
+    out = []
+    for _g, members in sorted(groups.items()):
+        members = list(members)
+        while len(members) >= RIDGE_SERIES[0]:
+            code = _ridge_rows(_rows(data, members))
+            if code != "too_sparse":
+                break
+            # on the common axis somebody is dots: the series with the
+            # fewest periods goes (the later key on a tie)
+            sizes = [sum(1 for v in data[k]["values"] if _num(v)) for k in members]
+            members.pop(max(i for i, n in enumerate(sizes) if n == min(sizes)))
+        if len(members) >= RIDGE_SERIES[0] and code is None:
+            out.append(members)
+    return out
+
+
+def drawable_forms(data: Any, keys: Any = None) -> Dict[str, Dict[str, Any]]:
+    """{series key: {"forms": [...], "ridge_group": "r1"}} — a hint for
+    the prompt (which forms a series fits); validation never reads it.
+    ``keys`` limits the hints (and the ridge groups) to those series."""
+    listed = _series_keys(data, keys)
+    group_of = {key: f"r{n}" for n, members in enumerate(ridge_groups(data, listed), 1)
+                for key in members}
+    out: Dict[str, Dict[str, Any]] = {}
+    for key in listed:
+        d = data[key]
+        points = sum(1 for v in d["values"] if _num(v))
+        forms: List[str] = []
+        # bars from 2 points on: two series over two labels are a valid
+        # grouped bar (a single series under 3 items is refused later)
+        if d.get("kind") == "time":
+            t = _Time(_rows(data, [key]))
+            if t.ok and t.grans == {"annual"} and points >= 3:
+                forms.append("line_xy")
+            elif gate_line_period(data, [key]) is None:
+                forms.append("line_period")
+            if gate_slope(data, [key]) is None:
+                forms.append("slope")
+            if points >= 2:
+                forms.append("bar")
+            if key in group_of:
+                forms.append("ridge")
+        elif d.get("kind") == "comparison" and points >= 2:
+            forms += ["bar", "hbar"]
+            if gate_donut(data, [key]) is None:
+                forms.append("donut")
+        if points >= 2:
+            forms += ["stacked_bar", "stacked_hbar"]
+        out[key] = {"forms": forms}
+        if key in group_of:
+            out[key]["ridge_group"] = group_of[key]
+    return out
+
+
+def candidate_counts(data: Any) -> Dict[str, int]:
+    """How many series (ridge: sets of series, see ridge_groups) of a
+    chapter fit each new form."""
+    counts = dict.fromkeys(("donut", "slope", "line_period", "ridge"), 0)
+    for key in _series_keys(data):
+        kind = data[key].get("kind")
+        if kind == "comparison":
+            counts["donut"] += gate_donut(data, [key]) is None
+        elif kind == "time":
+            counts["slope"] += gate_slope(data, [key]) is None
+            counts["line_period"] += gate_line_period(data, [key]) is None
+    counts["ridge"] = len(ridge_groups(data))
+    return counts
+
+
+# ----------------------------------------------------------------------
+# the final form of a panel
+# ----------------------------------------------------------------------
+
+def _line_fallback(data: Any, keys: Any, min_periods: int = 0) -> Optional[str]:
+    """The line form these series can be drawn in instead (None: none)."""
+    t = _Time(_rows(data, keys))
+    if not t.ok or len(t.grans) != 1 or len(t.periods()) < min_periods:
+        return None
+    if t.gran == "annual":
+        return "line_xy"
+    return "line_period" if gate_line_period(data, keys) is None else None
+
+
+def _emphasis_changes_rank(data: Any, keys: Any, emphasis: Any) -> bool:
+    """The emphasised series is above another series in one period and
+    below it in another: the overtaking is what the panel shows."""
+    rows = _rows(data, keys)
+    if rows is None or emphasis not in keys:
+        return False
+    at = [{label: v for label, v in zip(labels, d["values"]) if _num(v)} for _k, d, labels in rows]
+    mine = at[list(keys).index(emphasis)]
+    for i, other in enumerate(at):
+        if keys[i] == emphasis:
+            continue
+        signs = {(mine[p] > other[p]) - (mine[p] < other[p]) for p in mine if p in other}
+        if {1, -1} <= signs:
+            return True
+    return False
+
+
+def _choose(requested: Any, keys: Any, data: Any, has_highlight: bool,
+            text: str, emphasis: Any = None) -> Tuple[Any, Optional[str], Optional[str]]:
+    keep = (requested, None, None)
+    if _rows(data, keys) is None:
+        return keep
+    if requested in _GATES:
+        code = _GATES[requested](data, keys)
+        if code is None:
+            return keep
+        if requested == "donut":
+            return "hbar", f"donut_unfit:{code}", None
+        line = None
+        if requested == "slope":
+            line = _line_fallback(data, keys, min_periods=3)
+        elif requested == "line_period" and code == "annual_labels":
+            line = "line_xy"
+        elif requested == "ridge" and code == "series_count" and len(keys) < RIDGE_SERIES[0]:
+            line = _line_fallback(data, keys)
+        if line:
+            return line, f"{requested}_unfit:{code}", None
+        return requested, None, code
+    if requested == "line_xy":
+        if gate_slope(data, keys) is None:
+            return "slope", "two_periods", None
+        if (len(keys) >= RIDGE_AUTO_MIN and gate_ridge(data, keys, strict=True) is None
+                and not _CROSSING.search(unicodedata.normalize("NFKC", str(text or "")))
+                and not _emphasis_changes_rank(data, keys, emphasis)):
+            return "ridge", "many_series", None
+        if gate_line_period(data, keys) is None:
+            return "line_period", "subyear_labels", None
+    elif requested in ("bar", "hbar", "stacked_hbar"):
+        # a ring nobody asked for needs the source's own sign of one whole
+        if len(keys) == 1 and not has_highlight and gate_donut(data, keys, strict=True) is None:
+            return "donut", "composition_100", None
+    return keep
+
+
+def choose_form(requested: Any, keys: Any, data: Any, has_highlight: bool = False,
+                text: str = "", emphasis: Any = None) -> Tuple[Any, Optional[str], Optional[str]]:
+    """(final form, why it replaces the requested one, failing gate code).
+
+    A new form whose gate fails falls back to the form that still shows
+    the data (donut → hbar, slope / ridge → a line) or, when there is
+    none, fails with the gate's code. An old form is replaced only where
+    the data has the new form's exact shape. Unresolved keys and unknown
+    forms come back unchanged (resolve / validate report those).
+
+    ``text`` (title, caption and judgment) and ``emphasis`` (the key of
+    the emphasised series) keep a many-series line as it is when the
+    panel is about lines crossing: a crossing word, or the emphasised
+    series changing rank with another in the data."""
+    try:
+        return _choose(requested, keys, data, bool(has_highlight), text, emphasis)
+    except Exception:                               # malformed data: never the gate's problem
+        return requested, None, None

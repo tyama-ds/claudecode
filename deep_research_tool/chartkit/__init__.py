@@ -14,6 +14,7 @@ rules for Markdown / Word / PDF.
 
 from .data_layer import (SectionCatalog, Series, build_section_catalog,
                          classify_source_basis, parse_unit)
+from .forms import STAGE1_FORMS
 from .spec import (FORMS, ROLES, SpecError, build_messages, panel_semantics,
                    parse_panels, resolve, validate, validate_panels)
 from .render_html import render_html
@@ -22,7 +23,7 @@ from .render_png import render_png
 __all__ = [
     "SectionCatalog", "Series", "build_section_catalog",
     "classify_source_basis", "parse_unit",
-    "FORMS", "ROLES", "SpecError", "build_messages", "panel_semantics",
+    "FORMS", "STAGE1_FORMS", "ROLES", "SpecError", "build_messages", "panel_semantics",
     "parse_panels", "resolve", "validate", "validate_panels",
     "render_html", "render_png",
 ]
