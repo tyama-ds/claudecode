@@ -703,10 +703,15 @@ class TestApiFixes:
 def test_page_messages_narrow_screen_and_session_keys(ui):
     pw, browser = _browser()
     try:
-        context = browser.new_context()                                # two tabs of one browser
-        page, errors = context.new_page(), []
+        context = browser.new_context()                                # tabs of one browser
+        main, errors = context.new_page(), []
+        main.goto(_url(ui, "/"))
+        main.wait_for_selector("#autoBtn")
+        assert main.evaluate("window.name") == "drt_main"
+        with context.expect_page() as opened:                          # 🤖 自動調査 opens the tab
+            main.click("#autoBtn")
+        page = opened.value
         page.on("pageerror", lambda e: errors.append(str(e)))
-        page.goto(_url(ui, "/auto"))
         page.wait_for_selector("#themeBtn")
         # a refused theme: the reason stays on the screen (it used to vanish at once)
         page.fill("#themeText", "短")
@@ -717,11 +722,20 @@ def test_page_messages_narrow_screen_and_session_keys(ui):
         assert not page.is_visible("#storeWarning")
         # no key in this tab yet: it is asked from the research page's tab
         assert _post(ui, "/api/auto/theme", {"text": "国内の炭素繊維複合材料の市場動向と主要メーカーの戦略と今後の投資計画"})[0] == 200
-        main = context.new_page()
-        main.goto(_url(ui, "/"))
-        main.wait_for_selector("#autoBtn")
-        assert main.evaluate("window.name") == "drt_main"
+        # ... the key is entered only now; another research tab without a key and a page
+        # of generated HTML (a report) are open too: neither may take or wipe the key
         main.evaluate("sessionStorage.setItem('drt_secrets_session', JSON.stringify({openai_api_key: 'sk-later'}))")
+        other = context.new_page()
+        other.goto(_url(ui, "/"))
+        other.evaluate("sessionStorage.setItem('drt_secrets_session', '{}')")
+        got = main.evaluate("""() => new Promise((resolve) => {
+          const w = window.open('/api/presets', 'report');             // same origin, not the auto page
+          const hits = [];
+          window.addEventListener('message', (e) => { if (e.data && e.data.type === 'drt-secrets') hits.push(1); });
+          setTimeout(() => { w.eval("opener.postMessage({type: 'drt-ask'}, location.origin)"); }, 300);
+          setTimeout(() => { w.close(); resolve(hits.length); }, 900);
+        })""")
+        assert got == 0
         page.on("dialog", lambda d: d.accept())
         page.fill("#maxRuns", "1")
         page.click("#startBtn")
@@ -743,3 +757,250 @@ def test_page_messages_narrow_screen_and_session_keys(ui):
     finally:
         browser.close()
         pw.stop()
+
+
+# ---- second check of the fixes ---------------------------------------------
+
+class TestStoreSecondRound:
+    def _locked(self, monkeypatch):
+        from pathlib import Path
+        real = Path.replace
+        monkeypatch.setattr(Path, "replace", lambda self, target: (_ for _ in ()).throw(PermissionError("locked")))
+        return lambda: monkeypatch.setattr(Path, "replace", real)
+
+    def _edit(self, store, fn):
+        from openpyxl import load_workbook
+        wb = load_workbook(store.path)
+        fn(wb)
+        time.sleep(0.02)
+        wb.save(store.path)
+
+    def test_two_saves_in_excel_while_a_write_is_pending(self, tmp_path, monkeypatch):
+        store = ThemeStore(tmp_path / "auto_research")
+        a = store.add_theme("国内の炭素繊維市場の動向", ar.SOURCE_MANUAL)
+        store.add_theme("洋上風力発電の政策動向", ar.SOURCE_MANUAL)
+        c = store.add_theme("全固体電池の量産化の技術課題", ar.SOURCE_MANUAL)
+        store.wishes.append({"id": "w1", "text": "材料の話題", "added": ""})
+        assert store.save()
+        unlock = self._locked(monkeypatch)
+        c["status"] = ar.STATUS_SKIPPED
+        assert not store.save()
+
+        def first(wb):
+            wb["調査テーマ"].cell(row=2, column=6).value = "edit1"
+            wb["調査テーマ"].append([None, "米国の関税政策が鉄鋼業に与える影響"])
+            wb["希望"].append(["w2", "欧州の規制"])
+        self._edit(store, first)
+        store.load()
+        assert "まだ書き込めていない" in store.warning          # still said on the page
+
+        def second(wb):
+            ws = wb["調査テーマ"]
+            ws.cell(row=2, column=6).value = "edit2"
+            ws.delete_rows(5)
+            wb["希望"].delete_rows(3)
+        self._edit(store, second)
+        store.load()
+        unlock()
+        store.flush()
+        assert store.warning == ""
+        again = ThemeStore(tmp_path / "auto_research")
+        assert [(t["theme"], t["status"], t["reason"]) for t in again.themes] == [
+            (a["theme"], "予定", "edit2"), ("洋上風力発電の政策動向", "予定", ""), (c["theme"], "除外", "")]
+        assert [w["text"] for w in again.wishes] == ["材料の話題"]
+
+    def test_pending_changes_survive_a_file_that_was_unreadable_for_a_moment(self, tmp_path, monkeypatch):
+        store = ThemeStore(tmp_path / "auto_research")
+        a = store.add_theme("国内の炭素繊維市場の動向", ar.SOURCE_MANUAL)
+        assert store.save()
+        good = store.path.read_bytes()
+        unlock = self._locked(monkeypatch)
+        a["status"] = ar.STATUS_DONE
+        new = store.add_theme("洋上風力発電の政策動向", ar.SOURCE_AUTO)
+        assert not store.save()
+        time.sleep(0.02)
+        store.path.write_bytes(good[:100])
+        store.load()
+        assert store.load_failed
+        time.sleep(0.02)
+        store.path.write_bytes(good)
+        store.load()
+        unlock()
+        store.flush()
+        assert [(t["theme"], t["status"]) for t in ThemeStore(tmp_path / "auto_research").themes] == [
+            (a["theme"], "完了"), (new["theme"], "予定")]
+
+    def test_a_workbook_that_cannot_be_carried_over_is_kept_as_a_copy(self, tmp_path, monkeypatch):
+        import openpyxl
+        store = ThemeStore(tmp_path / "auto_research")
+        store.add_theme("国内の炭素繊維市場の動向", ar.SOURCE_MANUAL)
+        assert store.save()
+        before = store.path.read_bytes()
+        real = openpyxl.load_workbook
+        # reading the rows works, opening the whole workbook (to keep its other sheets) does not
+        monkeypatch.setattr(openpyxl, "load_workbook", lambda path, **kw: real(path, **kw) if kw.get("read_only")
+                            else (_ for _ in ()).throw(ValueError("could not read worksheets")))
+        store.themes[0]["status"] = ar.STATUS_SKIPPED
+        assert store.save() and "として残し" in store.warning
+        kept = list(store.folder.glob("themes.unreadable-*.xlsx"))
+        assert len(kept) == 1 and kept[0].read_bytes() == before
+        monkeypatch.setattr(openpyxl, "load_workbook", real)
+        assert ThemeStore(tmp_path / "auto_research").themes[0]["status"] == "除外"
+
+    def test_a_persons_own_columns_keep_their_values_and_types(self, tmp_path):
+        import datetime
+        from openpyxl import load_workbook
+        store = ThemeStore(tmp_path / "auto_research")
+        store.add_theme("国内の炭素繊維市場の動向", ar.SOURCE_MANUAL)
+        store.save()
+
+        def add(wb):
+            ws = wb["調査テーマ"]
+            for col, (head, value) in enumerate([("メモ", "first"), ("メモ", "second"), (None, "見出しなし"),
+                                                 ("計算", "=LEN(B2)"), ("期限", datetime.datetime(2026, 12, 31)),
+                                                 ("済", True), ("優先度", 3)], 13):
+                ws.cell(row=1, column=col).value = head
+                ws.cell(row=2, column=col).value = value
+            ws.cell(row=2, column=12).value = 0                     # 優先: 0 is not a ★
+        TestStoreSecondRound._edit(self, store, add)
+        store.load()
+        assert store.themes[0]["pinned"] == ""
+        store.themes[0]["status"] = ar.STATUS_SKIPPED
+        assert store.save()
+        ws = load_workbook(store.path)["調査テーマ"]
+        row = [ws.cell(row=2, column=c) for c in range(13, 20)]
+        assert [c.value for c in row] == ["first", "second", "見出しなし", "=LEN(B2)",
+                                          datetime.datetime(2026, 12, 31), True, 3]
+        assert row[3].data_type == "f" and ws.cell(row=2, column=4).value == "除外"
+        assert [ws.cell(row=1, column=c).value for c in range(13, 20)] == ["メモ", "メモ", None, "計算", "期限", "済", "優先度"]
+
+    @pytest.mark.parametrize("mark,want", [("★", "★"), ("1", "★"), ("TRUE", "★"), ("○", "★"),
+                                           ("0", ""), ("FALSE", ""), ("×", ""), ("-", "")])
+    def test_what_counts_as_a_priority_mark(self, tmp_path, mark, want):
+        store = ThemeStore(tmp_path / "auto_research")
+        store.add_theme("国内の炭素繊維市場の動向", ar.SOURCE_MANUAL)
+        store.save()
+        self._edit(store, lambda wb: setattr(wb["調査テーマ"].cell(row=2, column=12), "value", mark))
+        store.load()
+        assert store.themes[0]["pinned"] == want
+
+    def test_a_row_copied_above_the_original_does_not_take_its_place(self, tmp_path):
+        store = ThemeStore(tmp_path / "auto_research")
+        rec = store.add_theme("半導体サプライチェーン再編の動向", ar.SOURCE_MANUAL)
+        rec.update(status=ar.STATUS_DONE, job_id="job123")
+        store.save()
+
+        def copy_above(wb):
+            ws = wb["調査テーマ"]
+            row = [c.value for c in ws[2]]
+            ws.insert_rows(2)
+            for c, v in enumerate(row, 1):
+                ws.cell(row=2, column=c).value = v
+            ws.cell(row=2, column=2).value = "ロボット産業の最新動向"
+        self._edit(store, copy_above)
+        store.load()
+        new, old = store.themes
+        assert (old["id"], old["status"], old["job_id"]) == (rec["id"], "完了", "job123")
+        assert (new["theme"], new["status"], new["job_id"]) == ("ロボット産業の最新動向", "予定", "") and new["id"] != rec["id"]
+
+    def test_the_header_row_is_found_or_the_file_is_left_alone(self, tmp_path):
+        store = ThemeStore(tmp_path / "auto_research")
+        store.add_theme("国内の炭素繊維市場の動向", ar.SOURCE_MANUAL)
+        store.add_theme("洋上風力発電の政策動向", ar.SOURCE_MANUAL)
+        store.save()
+
+        def title_row(wb):
+            wb["調査テーマ"].insert_rows(1)
+            wb["調査テーマ"]["A1"] = "2026年度 調査テーマ一覧"
+        self._edit(store, title_row)
+        store.load()
+        assert [t["theme"] for t in store.themes] == ["国内の炭素繊維市場の動向", "洋上風力発電の政策動向"]
+        # the header row deleted: nothing is guessed, the file is treated as unreadable
+        self._edit(store, lambda wb: wb["調査テーマ"].delete_rows(1, 2))
+        store.load()
+        assert store.load_failed and "見出しの行" in store.warning and len(store.themes) == 2
+
+
+class TestRunnerSecondRound:
+    def test_a_theme_running_in_another_server_is_left_alone(self, tmp_path):
+        store = ThemeStore(tmp_path / "auto_research")
+        store.add_theme("国内の炭素繊維市場の動向", ar.SOURCE_AUTO).update(status=ar.STATUS_RUNNING, job_id="job-b")
+        store.save()
+        rec = {"job_id": "job-b", "state": "running", "query": "q", "params_summary": {}, "result": {}}
+        a, m, _, _ = _auto(tmp_path, manager=Manager(tmp_path, [rec]))
+        assert a.state()["themes"][0]["status"] == "調査中"
+        m.records = [dict(rec, state="interrupted")]
+        assert a.state()["themes"][0]["status"] == "予定"
+
+    def test_many_researched_wishes_do_not_block_drafting_without_an_llm(self, tmp_path):
+        wishes = ["材料の話題", "欧州の規制", "米国産業のトレンド", "物流の自動化", "量子計算の応用", "創薬の最新技術"]
+        past = [{"job_id": f"j{i}", "state": "completed", "query": f"{w}の最新動向と主要プレイヤー、今後の見通し",
+                 "params_summary": {}, "result": {}, "finished_at": 1.0} for i, w in enumerate(wishes)]
+        a, _, _, _ = _auto(tmp_path, manager=Manager(tmp_path, past), llm=FakeLLM(fail=True))
+        for w in wishes:
+            a.add_wish(w)
+        added = a.draft_themes(CONN, 1)
+        assert len(added) == 1 and added[0]["source"] == ar.SOURCE_TREND
+
+    @pytest.mark.parametrize("a,b", [
+        ("リチウムイオン電池の市場規模と主要企業", "ナトリウムイオン電池の市場規模と主要企業"),
+        ("洋上風力発電のサプライチェーンの課題と国内企業の参入機会", "陸上風力発電のサプライチェーンの課題と国内企業の参入機会"),
+        ("半導体前工程装置の市場動向と主要メーカーの戦略", "半導体後工程装置の市場動向と主要メーカーの戦略"),
+        ("国内自動車メーカーにおける全固体電池の開発動向", "国内自動車メーカーにおける全固体電池の量産課題"),
+    ])
+    def test_a_different_subject_in_the_same_wording_is_a_different_theme(self, a, b):
+        assert not ar.same_theme(a, b)
+
+    def test_words_inside_other_words(self):
+        assert ar.categorize("省エネ住宅の普及") != "政策・規制" and ar.categorize("環境省の補助金と省令の改正") == "政策・規制"
+        assert ar.categorize("OpenAIの事業戦略") == "AI・デジタル"
+        assert ar._markers("インドア農業の事業性")[0] == frozenset()
+
+    def test_a_theme_cannot_be_removed_between_being_picked_and_started(self, tmp_path):
+        a, m, _, _ = _auto(tmp_path)
+        a.store.add_theme("国内の炭素繊維市場の動向", ar.SOURCE_MANUAL)
+        a.store.add_theme("洋上風力発電の政策動向", ar.SOURCE_MANUAL)
+        a.store.add_theme("全固体電池の量産化の技術課題", ar.SOURCE_MANUAL)
+        a.store.save()
+        seen, start = [], m.start
+
+        def slow_start(params):
+            tid = params["auto_research"]
+            seen.append((a.theme_action(tid, "delete"), a.theme_action(tid, "skip"), a.state()["themes"][0]["status"]))
+            return start(params)
+        m.start = slow_start
+        assert a.start(CONN, 1)["ok"]
+        assert _wait(lambda: a.current and a.current.get("job_id"))
+        assert seen == [(False, False, "調査中")] and a.state()["themes"][0]["job_id"] == "job-1"
+        m.finish_all()
+        assert _wait(lambda: not a.running)
+        assert a.state()["themes"][0]["status"] == "完了"
+
+    def test_the_line_goes_back_to_the_research_after_a_search_on_the_page(self, tmp_path):
+        a, m, _, _ = _auto(tmp_path)
+        for t in ("国内の炭素繊維市場の動向", "洋上風力発電の政策動向", "全固体電池の量産化の技術課題"):
+            a.store.add_theme(t, ar.SOURCE_MANUAL)
+        a.store.save()
+        assert a.start(CONN, 1)["ok"]
+        assert _wait(lambda: a.current and a.current.get("job_id"))
+        assert a.run_in_background("trends", CONN)
+        assert _wait(lambda: not a.state()["busy"])
+        assert _wait(lambda: a.state()["activity"]["text"] == "「国内の炭素繊維市場の動向」を調査中")
+        m.finish_all()
+        assert _wait(lambda: not a.running)
+
+
+class TestLibrarySecondRound:
+    def test_checks_are_not_listed_and_an_unfinished_record_is_read_again(self, tmp_path):
+        report = tmp_path / "job-a" / "reports" / "r.md"
+        report.parent.mkdir(parents=True)
+        report.write_text("ペロブスカイト 変換効率 " * 20, encoding="utf-8")
+        half = {"job_id": "job-a", "query": "次世代太陽電池の開発動向", "state": "completed", "params_summary": {},
+                "result": None, "finished_at": None}
+        check = {"job_id": "job-v", "query": "検証のみ: 次世代太陽電池の開発動向", "state": "completed",
+                 "params_summary": {"verify": {"x": 1}}, "result": {"kind": "verify"}, "finished_at": 3.0}
+        a, m, _, _ = _auto(tmp_path, manager=Manager(tmp_path, [half, check]))
+        lib = a.library()
+        assert lib["count"] == 1 and "ペロブスカイト" not in lib["keywords"]
+        m.records = [dict(half, result={"report_path": str(report)}, finished_at=2.0), check]
+        assert "ペロブスカイト" in a.library()["keywords"]

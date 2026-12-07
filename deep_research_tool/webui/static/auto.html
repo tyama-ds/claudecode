@@ -199,21 +199,31 @@ async function post(action, body) {
 }
 // Keys kept "for this session only" live in the research page's tab. This
 // tab got a copy when it was opened; a key entered or changed afterwards is
-// asked for here (same origin only), so it never has to be typed twice.
-let connChannel = null;
-try { connChannel = new BroadcastChannel('drt_connection'); } catch (e) {}
+// asked from the tab that opened this one (same origin, that window only),
+// so it never has to be typed twice.
 function freshConnection() {
-  if (!connChannel) return Promise.resolve(connection());
+  let opener = null;
+  try { opener = window.opener && !window.opener.closed ? window.opener : null; } catch (e) {}
+  if (!opener) return Promise.resolve(connection());
   return new Promise((resolve) => {
-    const done = () => { connChannel.onmessage = null; resolve(connection()); };
-    const timer = setTimeout(done, 400);
-    connChannel.onmessage = (ev) => {
+    const done = () => { window.removeEventListener('message', onReply); clearTimeout(timer); resolve(connection()); };
+    const onReply = (ev) => {
+      if (ev.origin !== location.origin || ev.source !== opener) return;
       const d = ev.data || {};
-      if (d.type !== 'secrets' || typeof d.secrets !== 'string') return;
-      try { JSON.parse(d.secrets); sessionStorage.setItem('drt_secrets_session', d.secrets); } catch (e) {}
-      clearTimeout(timer); done();
+      if (d.type !== 'drt-secrets' || typeof d.secrets !== 'string') return;
+      try {
+        const got = JSON.parse(d.secrets);
+        if (got && typeof got === 'object' && Object.keys(got).length) {      // never wipe a working copy
+          let mine = {};
+          try { mine = JSON.parse(sessionStorage.getItem('drt_secrets_session') || '{}') || {}; } catch (e) {}
+          sessionStorage.setItem('drt_secrets_session', JSON.stringify({...mine, ...got}));
+        }
+      } catch (e) {}
+      done();
     };
-    connChannel.postMessage({type: 'ask'});
+    const timer = setTimeout(done, 400);
+    window.addEventListener('message', onReply);
+    try { opener.postMessage({type: 'drt-ask'}, location.origin); } catch (e) { done(); }
   });
 }
 function showError(id, msg) { const el = $(id); el.textContent = msg || ''; el.classList.toggle('show', !!msg); }

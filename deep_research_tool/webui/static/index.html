@@ -2253,17 +2253,17 @@ $('settingsBtn').addEventListener('click', () => { $('settingsModal').style.disp
 // (sessionStorage) are available there too.
 $('autoBtn').addEventListener('click', () => { window.open('/auto', 'drt_auto'); });
 // the auto-research tab comes back to THIS tab (its "← 調査画面" link) and
-// asks it for keys kept for this session only (same origin only)
+// asks it for keys kept for this session only. Answered only to a window
+// of this origin that shows the auto-research page.
 try { if (!window.name) window.name = 'drt_main'; } catch (e) {}
-try {
-  const connChannel = new BroadcastChannel('drt_connection');
-  connChannel.onmessage = (ev) => {
-    if (!ev.data || ev.data.type !== 'ask') return;
-    let raw = null;
-    try { raw = sessionStorage.getItem(SECRETS_SESSION_KEY); } catch (e) {}
-    if (raw) connChannel.postMessage({type: 'secrets', secrets: raw});
-  };
-} catch (e) {}
+window.addEventListener('message', (ev) => {
+  if (ev.origin !== location.origin || !ev.data || ev.data.type !== 'drt-ask' || !ev.source) return;
+  try {
+    if (!/^\/auto(\.html)?$/.test(ev.source.location.pathname)) return;
+    const raw = sessionStorage.getItem(SECRETS_SESSION_KEY);
+    if (raw && Object.keys(JSON.parse(raw) || {}).length) ev.source.postMessage({type: 'drt-secrets', secrets: raw}, location.origin);
+  } catch (e) {}
+});
 // a run uses the modal's CURRENT values even when they were not saved,
 // so the delegation notice follows every change / close of the modal
 $('settingsCloseBtn').addEventListener('click', () => { $('settingsModal').style.display = 'none'; renderDelegationNotice(); });
