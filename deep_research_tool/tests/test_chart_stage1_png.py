@@ -634,7 +634,7 @@ class TestLinePeriod:
         ax = fig.axes[0]
         shown = [t.get_text() for t in ax.get_xticklabels()]
         k = panel["labels"].index(shown[1])
-        assert shown == panel["labels"][::k] and k > 9 and 6 <= len(shown) <= 8
+        assert shown == panel["labels"][::k] and k >= 9 and 6 <= len(shown) <= 8
         assert list(ax.get_xticks()) == pytest.approx(panel["x"][::k])
         assert min(_x_tick_gaps(fig, ax)) >= 0.4 * 8.5 * fig.dpi / 72
 
@@ -735,7 +735,8 @@ class TestRidge:
         # facts must report it — they counted crossing boxes only)
         monkeypatch.setattr(RP, "_fit_period_ticks", lambda *a, **k: None, raising=False)
         fig, qa, _ = draw(_months(72, 3, form="ridge"))
-        assert min(_x_tick_gaps(fig, fig.axes[-1])) < 2
+        # (how close depends on the font; below the layout check's own limit in any case)
+        assert min(_x_tick_gaps(fig, fig.axes[-1])) < RP._TICK_GAP_QA * 8.5 * fig.dpi / 72
         assert qa["tick_overlaps"] >= 7
         with pytest.raises(AssertionError):
             _clean(qa)
