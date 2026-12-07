@@ -11,6 +11,7 @@ the data by key, and ``validate`` refuses anything that does not line up.
 from __future__ import annotations
 
 import json
+import math
 import re
 from statistics import mean, pstdev
 from typing import Any, Dict, List, Optional, Tuple
@@ -256,6 +257,10 @@ def _is_number(v: Any) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
+def _is_finite(v: Any) -> bool:
+    return _is_number(v) and math.isfinite(v)
+
+
 def _source_id(src: Any) -> str:
     return str((src or {}).get("evidence_id") or (src or {}).get("url") or "")
 
@@ -337,6 +342,10 @@ def _finish_heatmap(q: Dict[str, Any]) -> None:
     """One colour scale for the whole grid (the range of all numbers,
     centred on 0 when they have both signs), the digits the cells print,
     and the notes for what the cells encode."""
+    for s in q["series"]:                           # NaN / inf is no number: a blank cell
+        for i, v in enumerate(s["values"]):
+            if v is not None and not _is_finite(v):
+                s["values"][i] = s["basis"][i] = s["sources"][i] = None
     cells = [(v, b, src) for s in q["series"]
              for v, b, src in zip(s["values"], s["basis"], s["sources"]) if v is not None]
     nums = [v for v, _b, _src in cells]
@@ -356,9 +365,10 @@ def _scatter_range(values: List[float]) -> List[float]:
     at most a fifth of the highest)."""
     lo, hi = min(values), max(values)
     if 0 <= lo <= 0.2 * hi:
-        return [0.0, round(float(hi + 0.08 * hi), 6)]
+        return [0.0, float(f"{hi + 0.08 * hi:.6g}")]
     span = (hi - lo) or abs(hi) or 1
-    return [round(float(lo - 0.08 * span), 6), round(float(hi + 0.08 * span), 6)]
+    # (significant digits, not decimals: values of 1e-8 keep their range)
+    return [float(f"{lo - 0.08 * span:.6g}"), float(f"{hi + 0.08 * span:.6g}")]
 
 
 def _resolve_scatter(q: Dict[str, Any], data: Dict[str, Any]) -> None:
@@ -368,8 +378,9 @@ def _resolve_scatter(q: Dict[str, Any], data: Dict[str, Any]) -> None:
     Titles, units and names are the data's (the LLM saw no values)."""
     read = _read_series(q, data)
     q["notes"] = []
-    at = [{lab: i for i, lab in enumerate(own) if _is_number(values[i])} for _s, _d, own, values in read]
-    labels = [lab for lab in read[0][2] if all(lab in a for a in at)] if len(read) == 2 else []
+    at = [{lab: i for i, lab in enumerate(own) if _is_finite(values[i])} for _s, _d, own, values in read]
+    both = [lab for lab in read[0][2] if all(lab in a for a in at)] if len(read) == 2 else []
+    labels = [lab for lab in both if not stage1.is_aggregate_label(lab)]
     for (s, d, own, values), pos in zip(read, at):
         n = len(values)
         basis = list(d.get("basis") or []) + [None] * n
@@ -394,10 +405,16 @@ def _resolve_scatter(q: Dict[str, Any], data: Dict[str, Any]) -> None:
     q["x_title"], q["y_title"] = sx["name"], sy["name"]
     q["x_unit"], q["y_unit"] = str(dx.get("unit") or ""), str(dy.get("unit") or "")
     q["unit"] = q["y_unit"]
+    # a title written for one unit (「…（億円）」) would name one axis only
+    m = re.search(r"\s*[（(]([^（）()]*)[）)]\s*$", str(q.get("title") or ""))
+    if m and m.group(1).strip() in {u for u in (q["x_unit"], q["y_unit"]) if u}:
+        q["title"] = q["title"][:m.start()]
     q["x_range"], q["y_range"] = _scatter_range(sx["values"]), _scatter_range(sy["values"])
     dropped = len(set(at[0]) ^ set(at[1]))
     if dropped:
         q["notes"].append(stage1.SCATTER_DROPPED_NOTE.format(n=dropped))
+    if len(both) > len(labels):
+        q["notes"].append(stage1.SCATTER_AGGREGATE_NOTE.format(n=len(both) - len(labels)))
 
 
 def _slope_direction(s: Dict[str, Any]) -> str:
@@ -683,7 +700,7 @@ def _validate_stage2(pid: str, p: Dict[str, Any], form: str, series: List[Dict[s
         return SpecError(f"{pid}: {form} の形式が不正です（{why}）")
 
     def is_range(v: Any) -> bool:
-        return isinstance(v, list) and len(v) == 2 and all(_is_number(x) for x in v) and v[0] < v[1]
+        return isinstance(v, list) and len(v) == 2 and all(_is_finite(x) for x in v) and v[0] < v[1]
 
     labels = p.get("labels") or []
     if not isinstance(p.get("notes"), list):
@@ -700,7 +717,7 @@ def _validate_stage2(pid: str, p: Dict[str, Any], form: str, series: List[Dict[s
         lo, hi = stage1.SCATTER_POINTS
         if not lo <= len(labels) <= hi:
             raise bad(f"両方に値のある項目は {lo}〜{hi} 個です（{len(labels)}）")
-        if not all(_is_number(v) for s in series for v in s["values"]):
+        if not all(_is_finite(v) for s in series for v in s["values"]):
             raise bad("値は数値だけです")
         if not all(isinstance(p.get(k), str) for k in ("x_title", "y_title", "x_unit", "y_unit")):
             raise bad("軸の名前・単位がありません")
@@ -724,6 +741,10 @@ def _validate_stage2(pid: str, p: Dict[str, Any], form: str, series: List[Dict[s
         raise bad("diverging がありません")
     if not _is_number(p.get("decimals")) or p["decimals"] not in (0, 1, 2):
         raise bad("decimals がありません")
+    # the cells print at most 2 decimals: differences below that would
+    # show as one number over different colours
+    if v_range[1] - v_range[0] < 2 * 10 ** -p["decimals"]:
+        raise SpecError(f"{pid}: 値の差が小さく、マスの数値で書き分けられません")
 
 
 def validate(panels: List[Dict[str, Any]], style: Optional[str] = None,

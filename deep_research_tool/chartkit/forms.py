@@ -37,6 +37,7 @@ SLOPE_NOTE = "青＝上昇、赤＝下落、灰＝横ばい"
 SLOPE_XSRC_NOTE = "薄灰＝出典の異なる2時点（増減は判定しない）"
 FISCAL_NOTE = "会計年度ベースの期（暦年とずれる場合あり）"
 SCATTER_DROPPED_NOTE = "片方の値しかない {n} 件は描いていません"
+SCATTER_AGGREGATE_NOTE = "合計・平均・その他の行 {n} 件は描いていません"
 HEATMAP_BASIS_NOTE = "（ ）＝換算・導出・推定・二次"
 HEATMAP_FORECAST_NOTE = "破線の枠＝予測値"
 
@@ -438,11 +439,34 @@ def _ridge_rows(rows, strict: bool = False) -> Optional[str]:
     return code or _time_tail(t, strict)
 
 
+_AVERAGE_ROW = re.compile(r"平均|中央値|業界全体|average|mean|median")
+
+
+def is_aggregate_label(label: Any) -> bool:
+    """A row that is not one entity among the others: a total, a top-N
+    sum, an average or the source's remainder (合計, 上位3社, 業界平均,
+    その他). Among companies it would be a point no company is, and its
+    size would squeeze the companies into a corner."""
+    name = unicodedata.normalize("NFKC", str(label or "")).strip().lower()
+    return bool(_AGGREGATE_ROW.search(name) or _OTHER_ROW.search(name) or _AVERAGE_ROW.search(name))
+
+
 def _scatter_common(rows) -> List[Any]:
-    """The labels with a number in both series, in the order of the first."""
+    """The labels with a number in both series, in the order of the
+    first; totals, averages and remainders are not entities."""
     (_kx, dx, lx), (_ky, dy, ly) = rows
     have = {lab for lab, v in zip(ly, dy["values"]) if _num(v)}
-    return [lab for lab, v in zip(lx, dx["values"]) if _num(v) and lab in have]
+    return [lab for lab, v in zip(lx, dx["values"]) if _num(v) and lab in have and not is_aggregate_label(lab)]
+
+
+def _proportional(xs: List[float], ys: List[float]) -> bool:
+    """Every y is the same multiple of its x: one measure written twice
+    (売上高 in 億円 and in 億ドル, a value and its share of the total)."""
+    pairs = [(x, y) for x, y in zip(xs, ys) if x]
+    if len(pairs) < len(xs) or len(pairs) < 2:
+        return False
+    k = pairs[0][1] / pairs[0][0]
+    return all(abs(y - k * x) <= 5e-3 * max(abs(y), abs(k * x), 1e-12) for x, y in pairs)
 
 
 def _forecast_by_label(d: Dict[str, Any], labels: List[Any]) -> Dict[Any, bool]:
@@ -471,9 +495,10 @@ def gate_scatter(data: Any, keys: Any) -> Optional[str]:
     px, py = dx.get("period"), dy.get("period")
     if dx["year"] != dy["year"] or (px and py and px != py):
         return "year_mismatch"
-    metrics = [(d.get("metric_key"), d.get("base_unit")) for d in (dx, dy)]
-    if not all(m[0] for m in metrics) or metrics[0] == metrics[1]:
-        return "same_metric"                        # an unknown metric is not known to differ
+    # one metric in two units (億円 and 億ドル) is still one measure;
+    # an unknown metric is not known to differ
+    if not dx.get("metric_key") or not dy.get("metric_key") or dx["metric_key"] == dy["metric_key"]:
+        return "same_metric"
     fx, fy = _forecast_by_label(dx, lx), _forecast_by_label(dy, ly)
     common = _scatter_common(rows)
     if any(fx[lab] != fy[lab] for lab in common):
@@ -484,10 +509,14 @@ def gate_scatter(data: Any, keys: Any) -> Optional[str]:
         return "too_few_common"
     if len(common) > SCATTER_POINTS[1]:
         return "too_many"
+    xy = []
     for d, labels in ((dx, lx), (dy, ly)):
         at = dict(zip(labels, d["values"]))
         if len({at[lab] for lab in common}) < 2:
             return "no_spread"                      # every entity on one line: no second measure
+        xy.append([float(at[lab]) for lab in common])
+    if _proportional(*xy):
+        return "same_metric"                        # the points would lie on one straight line by construction
     return None
 
 
@@ -504,11 +533,14 @@ def gate_heatmap(data: Any, keys: Any, strict: bool = False) -> Optional[str]:
     t, code = _one_metric(rows)
     if code:
         return code
+    if any(is_aggregate_label(d.get("entity")) for _k, d, _l in rows):
+        return "aggregate_row"                      # a total among the rows sets the colour scale
     try:
         axis = t.axis()
     except ValueError:
         return "axis_too_long"
-    if len(axis) < HEATMAP_COLS[0]:
+    # periods that HAVE data (the filled axis may add empty columns)
+    if len(axis) < HEATMAP_COLS[0] or len(t.periods()) < HEATMAP_COLS[0]:
         return "too_few_periods"
     if len(axis) > HEATMAP_COLS[1]:
         return "axis_too_long"
@@ -576,7 +608,12 @@ def scatter_pairs(data: Any, keys: Any = None) -> List[Tuple[str, str]]:
 def heatmap_groups(data: Any, keys: Any = None) -> List[List[str]]:
     """The ridge groups (see ridge_groups) whose members, 4-12 of them,
     pass the heatmap gate together."""
-    return [members for members in ridge_groups(data, keys) if gate_heatmap(data, members) is None]
+    out = []
+    for members in ridge_groups(data, keys):
+        members = [k for k in members if not is_aggregate_label(data[k].get("entity"))]
+        if gate_heatmap(data, members) is None:
+            out.append(members)
+    return out
 
 
 def drawable_forms(data: Any, keys: Any = None) -> Dict[str, Dict[str, Any]]:
@@ -588,7 +625,7 @@ def drawable_forms(data: Any, keys: Any = None) -> Dict[str, Dict[str, Any]]:
     listed = _series_keys(data, keys)
     groups = ridge_groups(data, listed)
     group_of = {key: f"r{n}" for n, members in enumerate(groups, 1) for key in members}
-    in_heatmap = {key for members in groups if gate_heatmap(data, members) is None for key in members}
+    in_heatmap = {key for members in heatmap_groups(data, listed) for key in members}
     partners: Dict[str, List[str]] = {}
     for a, b in scatter_pairs(data, listed):
         partners.setdefault(a, []).append(b)

@@ -155,7 +155,9 @@ class TestScatterGate:
         assert forms.gate_scatter(d, ["x", "x"]) == "same_metric"
         assert forms.gate_scatter(d, ["x", "x2"]) == "same_metric"
         assert forms.gate_scatter(d, ["x", "x3"]) == "same_metric"     # one measure in two display scales
-        assert forms.gate_scatter(d, ["x", "usd"]) is None             # another base unit is another measure
+        # one metric in another currency is still one measure (the points
+        # would lie on the exchange-rate line)
+        assert forms.gate_scatter(d, ["x", "usd"]) == "same_metric"
         # data without metric keys (not the extended catalog): not known to differ
         assert forms.gate_scatter(d, ["x", "bare"]) == "same_metric"
 
@@ -503,10 +505,13 @@ class TestResolveScatter:
         p = _one(panel, _pair())
         assert [s["name"] for s in p["series"]] == [p["x_title"], p["y_title"]] == ["売上高 2024", "営業利益率 2024"]
 
-    def test_the_title_keeps_what_the_llm_wrote(self):
-        # two units: neither is forced into the title's parentheses
-        p = _one(_panel("scatter", "x", "y", title="売上高と営業利益率（億円）"), _pair())
-        assert p["title"] == "売上高と営業利益率（億円）"
+    def test_the_title_names_no_single_unit(self):
+        # two units: neither is forced into the title's parentheses, and
+        # a unit the LLM wrote there (one axis only) is taken out
+        for title, want in (("売上高と営業利益率（億円）", "売上高と営業利益率"), ("売上高と営業利益率(%)", "売上高と営業利益率"),
+                            ("売上高と営業利益率（2024年）", "売上高と営業利益率（2024年）"),
+                            ("売上高と営業利益率", "売上高と営業利益率")):
+            assert _one(_panel("scatter", "x", "y", title=title), _pair())["title"] == want
 
     @pytest.mark.parametrize("highlight, expected", [
         (["B社"], "B社"), (["Z社", "C社"], "C社"), ("D社", "D社"), (["E社"], None), (["Z社"], None),
@@ -1034,3 +1039,75 @@ class TestPipeline:
         for pid, form in (("s1_sc2", "scatter"), ("s1_hm2", "heatmap"), ("s1_bad", "scatter")):
             assert reasons[pid][1] == form
         assert "form が不正です（'heatmap'）" in reasons["s1_hm2"][0]
+
+
+# ---- found by the review of the first version -------------------------------
+
+class TestReviewFixes:
+    def test_one_measure_written_twice_is_not_two_measures(self):
+        five = FIRMS + ["E社"]
+        d = _data(x=_cmp(five, [1200, 800, 450, 300, 90]),
+                  # the same numbers under another name, and each value's share of the total
+                  same=_cmp(five, [1200, 800, 450, 300, 90], unit="人", metric="社員数"),
+                  share=_cmp(five, [42.25, 28.17, 15.85, 10.56, 3.17], unit="%", metric="売上高シェア"),
+                  y=_cmp(five, [12.5, 8.0, 15.0, 5.5, 3.0], unit="%", metric="営業利益率"))
+        assert forms.gate_scatter(d, ["x", "same"]) == "same_metric"
+        assert forms.gate_scatter(d, ["x", "share"]) == "same_metric"
+        assert forms.gate_scatter(d, ["x", "y"]) is None
+        assert ("x", "share") not in forms.scatter_pairs(d) and ("share", "x") not in forms.scatter_pairs(d)
+        assert forms.choose_form("bar", ["x", "share"], d)[0] == "bar"          # no automatic scatter either
+
+    def test_totals_and_averages_are_not_entities(self):
+        names = FIRMS + ["E社", "合計", "その他", "業界平均"]
+        d = _data(x=_cmp(names, [1200, 800, 450, 300, 90, 5000, 2160, 568]),
+                  y=_cmp(names, [12.5, 8.0, 15.0, 5.5, 3.0, 9.0, 7.0, 8.8], unit="%", metric="営業利益率"))
+        assert forms.gate_scatter(d, ["x", "y"]) is None
+        p = _one(_panel("scatter", "x", "y"), d)
+        assert p["labels"] == FIRMS + ["E社"] and p["x_range"][1] < 1400       # not stretched to the total
+        assert p["notes"] == [forms.SCATTER_AGGREGATE_NOTE.format(n=3)]
+        # with only three real companies there is no scatter
+        d3 = _data(x=_cmp(names[:3] + ["合計"], [1, 2, 3, 6]),
+                   y=_cmp(names[:3] + ["合計"], [3, 1, 2, 6], unit="%", metric="営業利益率"))
+        assert forms.gate_scatter(d3, ["x", "y"]) == "too_few_common"
+        for name, want in (("合計", True), ("上位3社", True), ("業界平均", True), ("その他", True), ("Total", True),
+                           ("A社", False), ("平和不動産", False), ("トータルエナジーズ", False)):
+            assert forms.is_aggregate_label(name) is want, name
+
+    def test_a_total_row_is_not_a_heatmap_row(self):
+        d = _data(**{f"t{i}": _ts(YEARS, [10 + i, 12 + i, 14 + i, 16 + i], entity=e)
+                     for i, e in enumerate(["A社", "B社", "C社", "D社", "合計"])})
+        keys = [f"t{i}" for i in range(5)]
+        assert forms.gate_heatmap(d, keys) == "aggregate_row"
+        assert forms.gate_heatmap(d, keys[:4]) is None
+        assert forms.heatmap_groups(d) == [keys[:4]]
+        assert "heatmap" in forms.drawable_forms(d)["t0"]["forms"]
+        assert "heatmap" not in forms.drawable_forms(d)["t4"]["forms"]
+
+    def test_a_heatmap_needs_three_periods_that_have_data(self):
+        # Q1 and Q3 only: the filled axis has three columns, the data two
+        d = _data(**{f"t{i}": _ts(["2023Q1", "2023Q3"], [10 + i, 12 + 2 * i], entity=f"{c}社")
+                     for i, c in enumerate("ABCD")})
+        assert forms.gate_heatmap(d, [f"t{i}" for i in range(4)]) == "too_few_periods"
+        assert forms.heatmap_groups(d) == []
+
+    def test_nan_and_infinity_are_not_numbers(self):
+        nan, inf = float("nan"), float("inf")
+        d = _data(x=_cmp(FIRMS + ["E社", "F社"], [1200, 800, 450, 300, nan, inf]),
+                  y=_cmp(FIRMS + ["E社", "F社"], [12.5, 8.0, 15.0, 5.5, 3.0, 2.0], unit="%", metric="営業利益率"))
+        p = _one(_panel("scatter", "x", "y"), d)
+        assert p["labels"] == FIRMS and all(v == v and abs(v) != inf for r in (p["x_range"], p["y_range"]) for v in r)
+        g = _data(**{f"t{i}": _ts(YEARS, [10 + i, nan if i == 0 else 12 + i, 14 + i, 16 + 2 * i], entity=f"{c}社")
+                     for i, c in enumerate("ABCD")})
+        h = _one(_panel("heatmap", "t0", "t1", "t2", "t3"), g)
+        assert h["series"][0]["values"][1] is None and h["series"][0]["basis"][1] is None
+        assert h["v_range"] == [10.0, 22.0]
+
+    def test_very_small_values(self):
+        tiny = _data(x=_cmp(FIRMS, [1e-8, 2e-8, 3e-8, 4e-8]),
+                     y=_cmp(FIRMS, [12.5, 8.0, 15.0, 5.5], unit="%", metric="営業利益率"))
+        p = _one(_panel("scatter", "x", "y"), tiny)
+        assert p["x_range"][0] < 1e-8 and 4e-8 < p["x_range"][1] < 5e-8
+        # cells print two decimals at most: 0.001 … 0.007 would all read 0.00
+        g = _data(**{f"t{i}": _ts(YEARS, [0.001 * (i + 1), 0.002, 0.003 + 0.001 * i, 0.004], entity=f"{c}社")
+                     for i, c in enumerate("ABCD")})
+        assert "書き分けられません" in _reason(_panel("heatmap", "t0", "t1", "t2", "t3"), g)
