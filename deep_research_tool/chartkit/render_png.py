@@ -1417,34 +1417,42 @@ def _box_dist(p, b) -> float:
     return math.hypot(max(b[0] - p[0], 0.0, p[0] - b[2]), max(b[1] - p[1], 0.0, p[1] - b[3]))
 
 
+# a scatter leader line (from a name that found no place beside its point)
+_LEADER_GID = "scatter-leader"
+
+
 def _place_point_labels(fig, ax, renderer, texts: List[Any], points: List[Any], radius: float,
-                        first: Optional[int]) -> int:
-    """Scatter: every point keeps its name, without a leader line. A label
-    takes the free place nearest to its point (right of it first): inside
-    the plot, clear of the labels already placed and of every marker, and
-    not nearer to another point than to its own. The crowded points choose
-    first (after the emphasised one); the rules give way one at a time only
-    when no place is left. Returns how many labels ended on another
-    point's marker."""
+                        first: Optional[int]) -> Dict[str, int]:
+    """Scatter: every point keeps its name, and every name reads as its
+    own point's. A name first looks for a place right beside its point:
+    inside the plot, clear of the other names and of every marker, and
+    nearer to its own point than to any other. The point with the fewest
+    such places left chooses first (after the emphasised one). A name with
+    no place beside its point goes to the nearest free place in the plot
+    and is tied to its point by a thin leader line. Returns the facts:
+    label_on_marks (names on another point's marker), label_leaders,
+    label_misattached (names nearer to another point than to their own
+    WITHOUT a leader; always 0 by construction, measured all the same)."""
     box = ax.get_window_extent(renderer=renderer)
-    pts = [tuple(p) for p in ax.transData.transform(points)]
+    pts = [tuple(float(v) for v in p) for p in ax.transData.transform(points)]
+    n = len(pts)
     sizes = []
     for t in texts:
         b = t.get_window_extent(renderer=renderer)
         sizes.append((b.width, b.height))
     marks = [(x - radius, y - radius, x + radius, y + radius) for x, y in pts]
-    crowd = [sum(1 for q in pts if math.hypot(q[0] - p[0], q[1] - p[1]) < 60.0) for p in pts]
-    order = sorted(range(len(pts)), key=lambda i: (i != first, -crowd[i], i))
     line_h = min(h for _w, h in sizes) if sizes else 1.0
-    placed: List[Any] = []
-    chosen: Dict[int, Any] = {}
-    for i in order:
+    clear = radius + 3.0
+    near = clear + 0.75 * line_h
+    reach = int(box.height / max(1.0, line_h / 2)) + 1
+
+    def candidates(i: int) -> List[Any]:
+        """(distance, …preference, box, beside): every place inside the plot
+        that is off the point's own marker, nearest first, right before left."""
         (w, h), (px, py) = sizes[i], pts[i]
-        clear = radius + 3.0
         xs = sorted({0.0, w / 4, -w / 4, w / 2, -w / 2}
                     | {side * (w / 2 + clear + a * 8.0) for side in (1, -1) for a in range(40)})
-        reach = int(box.height / max(1.0, line_h / 2)) + 1
-        cands = []
+        out = []
         for dx in xs:
             for k in range(-reach, reach + 1):
                 dy = k * line_h / 2
@@ -1454,38 +1462,105 @@ def _place_point_labels(fig, ax, renderer, texts: List[Any], points: List[Any], 
                     continue                         # on its own marker
                 if b[0] < box.x0 + 1 or b[2] > box.x1 - 1 or b[1] < box.y0 + 1 or b[3] > box.y1 - 1:
                     continue
-                cands.append((round(d, 1), 0 if dx > 0 else 1, abs(dy), 0 if dy >= 0 else 1, b))
-        cands.sort(key=lambda c: c[:4])
-        others = [m for j, m in enumerate(marks) if j != i]
+                out.append((round(d, 1), 0 if dx > 0 else 1, abs(dy), 0 if dy >= 0 else 1, b, d))
+        out.sort(key=lambda c: c[:4])
+        return out
+
+    def own(i: int, b, d: float) -> bool:
+        """Is the box at least as near to its own point as to any other?"""
+        return not any(_box_dist(pts[j], b) < d - 1e-6 for j in range(n) if j != i)
+
+    def off_marks(i: int, b) -> bool:
+        return not any(_box_hit(b, marks[j]) for j in range(n) if j != i)
+
+    cands = [candidates(i) for i in range(n)]
+    beside = [[c for c in cands[i] if c[5] <= near and off_marks(i, c[4]) and own(i, c[4], c[5])]
+              for i in range(n)]
+    placed: List[Any] = []
+    chosen: Dict[int, Any] = {}
+
+    def free(b) -> bool:
+        return not any(_box_hit(b, q, 1.5) for q in placed)
+
+    # 1. beside the point; the point with the fewest places left goes first
+    todo = set(range(n))
+    while todo:
+        if first in todo:
+            i, options = first, [c for c in beside[first] if free(c[4])]
+        else:
+            left = {j: [c for c in beside[j] if free(c[4])] for j in todo}
+            i = min(todo, key=lambda j: (len(left[j]) or 10 ** 6, j))
+            options = left[i]
+        if not options:
+            if i == first:
+                first = None                         # (the emphasised name needs a leader too)
+                continue
+            break                                    # nobody left has a place beside its point
+        chosen[i] = options[0][4]
+        placed.append(chosen[i])
+        todo.discard(i)
+
+    # 2. the rest: the nearest free place anywhere in the plot, with a leader
+    leaders: Dict[int, Any] = {}                     # point -> (start, end) px
+
+    def leader(i: int, b):
+        px, py = pts[i]
+        ex, ey = min(max(px, b[0]), b[2]), min(max(py, b[1]), b[3])
+        length = math.hypot(ex - px, ey - py) or 1.0
+        k = min(1.0, radius / length)
+        return (px + (ex - px) * k, py + (ey - py) * k), (ex, ey)
+
+    def crosses(seg, boxes) -> bool:
+        class _B:                                    # (the shape _segment_hits reads)
+            def __init__(self, q):
+                self.x0, self.y0, self.x1, self.y1 = q
+        return any(_segment_hits(seg[0], seg[1], _B(q), 0.5) for q in boxes)
+
+    for i in sorted(todo, key=lambda j: (cands[j][0][0] if cands[j] else 0.0, j)):
         best = None
         for level in range(3):
-            for c in cands:
+            for c in cands[i]:
                 b = c[4]
-                if level <= 2 and any(_box_hit(b, q, 1.5) for q in placed):
+                if level <= 1 and (not free(b) or not off_marks(i, b)):
                     continue
-                if level <= 1 and any(_box_hit(b, m) for m in others):
-                    continue
-                if level == 0 and any(_box_dist(q, b) < c[0] - 0.5 for j, q in enumerate(pts) if j != i):
-                    continue
+                if level == 0:
+                    seg = leader(i, b)
+                    if crosses(seg, placed) or crosses(seg, [marks[j] for j in range(n) if pts[j] != pts[i]]) \
+                            or any(crosses(other, [b]) for other in leaders.values()):
+                        continue
                 best = b
                 break
-            if best is not None:
+            if best is not None or level == 1:
                 break
-        if best is None and cands:
+        if best is None and cands[i]:
             # nowhere free in the whole plot: the place that covers the least
             def covered(c):
                 b = c[4]
                 return sum(max(0.0, min(b[2], q[2]) - max(b[0], q[0])) * max(0.0, min(b[3], q[3]) - max(b[1], q[1]))
                            for q in placed)
-            best = min(cands, key=lambda c: (covered(c), c[:4]))[4]
+            best = min(cands[i], key=lambda c: (covered(c), c[:4]))[4]
         if best is None:
             continue                                 # (a label larger than the plot stays at its point)
-        placed.append(best)
         chosen[i] = best
-        scale = 72.0 / fig.dpi
-        texts[i].xyann = (((best[0] + best[2]) / 2 - px) * scale, ((best[1] + best[3]) / 2 - py) * scale)
-    return sum(1 for i, b in chosen.items()
-               if any(_box_hit(b, m, -1.0) for j, m in enumerate(marks) if j != i and pts[j] != pts[i]))
+        placed.append(best)
+        leaders[i] = leader(i, best)
+
+    scale = 72.0 / fig.dpi
+    to_data = ax.transData.inverted()
+    for i, b in chosen.items():
+        px, py = pts[i]
+        texts[i].xyann = (((b[0] + b[2]) / 2 - px) * scale, ((b[1] + b[3]) / 2 - py) * scale)
+    for i, seg in leaders.items():
+        (sx, sy), (ex, ey) = to_data.transform(list(seg))
+        ax.plot([sx, ex], [sy, ey], color="#898781", linewidth=0.6, zorder=2.5, clip_on=False, gid=_LEADER_GID,
+                solid_capstyle="butt", scalex=False, scaley=False)
+    return {
+        "label_on_marks": sum(1 for i, b in chosen.items()
+                              if any(_box_hit(b, marks[j], -1.0) for j in range(n) if j != i and pts[j] != pts[i])),
+        "label_leaders": len(leaders),
+        "label_misattached": sum(1 for i, b in chosen.items()
+                                 if i not in leaders and not own(i, b, _box_dist(pts[i], b))),
+    }
 
 
 def _draw_scatter(fig, panel, L, forecast):
@@ -1536,7 +1611,8 @@ def _draw_scatter(fig, panel, L, forecast):
     x_title = ax.annotate(_wrap(_axis_title(panel.get("x_title"), panel.get("x_unit")), 44),
                           (1, 0), xycoords="axes fraction", textcoords="offset points", xytext=(0, -20),
                           ha="right", va="top", fontsize=L["tick"], color=INK, annotation_clip=False)
-    facts: Dict[str, Any] = {"label_on_marks": 0, "x_lim": (x0, x1), "y_lim": (y0, y1)}
+    facts: Dict[str, Any] = {"label_on_marks": 0, "label_leaders": 0, "label_misattached": 0,
+                             "x_lim": (x0, x1), "y_lim": (y0, y1)}
 
     def place(renderer):
         _thin_value_ticks(fig, ax, True)
@@ -1555,17 +1631,17 @@ def _draw_scatter(fig, panel, L, forecast):
             _wrap_to_fit(t, name, widths, lambda: t.get_window_extent(renderer=renderer).width <= room)
         radius = ((ms + 1) / 2 + 0.7) * fig.dpi / 72.0
         first = labels.index(emphasis) if emphasis is not None else None
-        facts["label_on_marks"] = _place_point_labels(fig, ax, renderer, texts, points, radius, first)
+        facts.update(_place_point_labels(fig, ax, renderer, texts, points, radius, first))
     return [ax], [], place, (y0, y1), facts
 
 
 # heatmap colours: ONE hue from light to dark over v_range; with values on
 # both sides of 0, red below and blue above, white at 0, the same depth for
 # the same distance from 0
-# (the HTML page uses the same stops)
+# (the stop lists are those of HEAT in prelude_forms.js; a test compares them)
 _HEAT_SEQ = ("#dcebfa", "#3f86dc", "#0b3d7a")
-_HEAT_POS = ("#ffffff", "#0b3d7a")
-_HEAT_NEG = ("#ffffff", "#8f1d1c")
+_HEAT_POS = ("#ffffff", "#6ba3e6", "#0b3d7a")
+_HEAT_NEG = ("#ffffff", "#ec7f7e", "#8f1d1c")
 _HEAT_GAP = "–"
 # (the renderer's own remark, printed only when the numbers had to lose
 # their decimals to fit the cells)
@@ -1573,24 +1649,28 @@ _HEAT_ROUNDED = "セルの数値は整数に丸めて表示"
 
 
 def _ramp(stops, t: float):
-    """The colour at t (0..1) on evenly spaced hex stops, as (r, g, b)."""
+    """The colour at t (0..1) on evenly spaced hex stops, as (r, g, b);
+    each channel is a whole 0-255 step, as prelude_forms.js rounds it."""
     t = min(1.0, max(0.0, t)) * (len(stops) - 1)
     k = min(len(stops) - 2, int(t))
-    a, b = ([int(h[i:i + 2], 16) / 255.0 for i in (1, 3, 5)] for h in (stops[k], stops[k + 1]))
-    return tuple(a[i] + (b[i] - a[i]) * (t - k) for i in range(3))
+    a, b = ([int(h[i:i + 2], 16) for i in (1, 3, 5)] for h in (stops[k], stops[k + 1]))
+    return tuple(math.floor(a[i] + (b[i] - a[i]) * (t - k) + 0.5) / 255.0 for i in range(3))
 
 
 def _heat_color(v: float, lo: float, hi: float, diverging: bool):
     if diverging:
         top = max(abs(lo), abs(hi)) or 1.0
-        return _ramp(_HEAT_POS if v >= 0 else _HEAT_NEG, abs(v) / top)
+        return _ramp(_HEAT_NEG if v < 0 else _HEAT_POS, abs(v) / top)
     return _ramp(_HEAT_SEQ, (v - lo) / (hi - lo) if hi > lo else 0.5)
 
 
 def _heat_ink(rgb) -> str:
-    """Text colour on a cell: white on a dark cell, near-black otherwise."""
-    lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
-    return "#ffffff" if 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2] < 0.3 else "#0b0b0b"
+    """Text colour on a cell: white or black, whichever has the higher
+    WCAG contrast ratio against the cell (one of the two always reaches
+    4.5 : 1) — the rule of textOn in prelude_forms.js."""
+    lin = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
+    lum = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+    return "#ffffff" if 1.05 / (lum + 0.05) > (lum + 0.05) / 0.05 else "#000000"
 
 
 def _has_bold() -> bool:
@@ -1613,9 +1693,14 @@ def _has_bold() -> bool:
 
 
 def _heat_text(v: float, decimals: int, published: bool) -> str:
-    text = f"{v:,.{decimals}f}"
-    if not text.strip("-0.,"):
-        text = f"{0:.{decimals}f}"                   # never '-0'
+    """A cell's number: rounded half away from zero on the number's
+    shortest decimal form (0.125 -> 0.13, 2.675 -> 2.68: the HTML page
+    rounds the same way), thousands separators, never '-0.00'."""
+    from decimal import Decimal, ROUND_HALF_UP
+    q = Decimal(repr(float(v))).quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_HALF_UP)
+    if q == 0:
+        q = q.copy_abs()
+    text = f"{q:,f}"
     return text if published else f"({text})"
 
 

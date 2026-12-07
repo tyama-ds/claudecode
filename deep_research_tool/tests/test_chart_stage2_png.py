@@ -26,7 +26,10 @@ and no-overlap facts only. No paid API, no network.
 import copy
 import importlib
 import math
+import random
 import re
+from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
 
 import pytest
 
@@ -221,6 +224,11 @@ def _points(ax):
             for ln in ax.lines if ln.get_linestyle() == "None" and ln.get_marker() == "o"]
 
 
+def _leaders(ax):
+    """The thin lines that tie a moved name to its point."""
+    return [ln for ln in ax.lines if ln.get_gid() == RP._LEADER_GID]
+
+
 def _names(ax, panel):
     """The entity labels (the two axis titles follow them)."""
     return ax.texts[:len(panel["labels"])]
@@ -256,8 +264,81 @@ def _expected(panel, i, j):
     v = panel["series"][i]["values"][j]
     if v is None:
         return "–"
-    text = f"{v:,.{panel['decimals']}f}"
+    text = _rounded(v, panel["decimals"])
     return text if panel["series"][i]["basis"][j] == "公表" else f"({text})"
+
+
+def _rounded(v, decimals):
+    """The rule both renderers share: half away from zero on the number's
+    shortest decimal form, no minus sign on a zero."""
+    q = Decimal(repr(float(v))).quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_HALF_UP)
+    return f"{abs(q) if q == 0 else q:,f}"
+
+
+def _attached(fig, panel):
+    """Per name: (is it at least as near to its own point as to any other,
+    has it a leader line that starts at its own point)."""
+    ax = fig.axes[0]
+    pts = ax.transData.transform(list(zip(panel["series"][0]["values"], panel["series"][1]["values"])))
+    leaders = [ax.transData.transform(list(zip(ln.get_xdata(), ln.get_ydata()))) for ln in _leaders(ax)]
+    out = []
+    for j, t in enumerate(_names(ax, panel)):
+        b = _box(fig, t)
+        dist = [math.hypot(max(b.x0 - x, 0, x - b.x1), max(b.y0 - y, 0, y - b.y1)) for x, y in pts]
+        tied = False
+        for (sx, sy), (ex, ey) in leaders:
+            # (it starts at the marker's edge of its own point and ends at the name)
+            at_point = math.hypot(sx - pts[j][0], sy - pts[j][1]) <= 8 * fig.dpi / 72.0
+            at_name = b.x0 - 2 <= ex <= b.x1 + 2 and b.y0 - 2 <= ey <= b.y1 + 2
+            tied = tied or (at_point and at_name)
+        out.append((dist[j] <= min(dist) + 0.5, tied))
+    return out
+
+
+def scatter_line():
+    """The review's case: 13 points on a rising line, short and long names."""
+    names = ["Z", "SUBARU", "現代自動車", "BYD", "日産自動車", "Volkswagen AG", "X Corp", "いすゞ自動車", "トヨタ自動車",
+             "ソニーグループ", "Tesla", "International Business Machines Corporation",
+             "ダイハツ工業株式会社（トヨタグループ）"]
+    panel = scatter()
+    panel.update(id="s2_line", labels=names, emphasis="現代自動車", x_range=[152000.0, 848000.0],
+                 y_range=[4.136, 16.664], x_unit="百万円")
+    panel["series"][0].update(values=[200000 + 50000 * i for i in range(13)], basis=["公表"] * 13,
+                              sources=[None] * 13)
+    panel["series"][1].update(values=[round(5.0 + 0.9 * i, 1) for i in range(13)], basis=["公表"] * 13,
+                              sources=[None] * 13)
+    return panel
+
+
+def scatter_random(seed):
+    """4-15 points: spread out, in clusters, on a line or on a grid."""
+    r = random.Random(seed)
+    n = r.randint(4, 15)
+    labels = r.sample(NAMES + ["A社", "B社", "Z", "X Corp", "ソニーグループ", "Very Long Company Name Holdings"], n)
+    mode = ("uniform", "cluster", "line", "grid")[seed % 4]
+    if mode == "uniform":
+        xs, ys = [r.uniform(0, 100) for _ in range(n)], [r.uniform(-20, 40) for _ in range(n)]
+    elif mode == "cluster":
+        centres = [(r.uniform(10, 90), r.uniform(-10, 30)) for _ in range(r.randint(1, 3))]
+        picks = [r.choice(centres) for _ in range(n)]
+        xs, ys = [cx + r.gauss(0, 3) for cx, _cy in picks], [cy + r.gauss(0, 1.5) for _cx, cy in picks]
+    elif mode == "line":
+        sign = r.choice([1, -1])
+        xs, ys = [10 + 80 * i / (n - 1) for i in range(n)], [sign * (5 + 2 * i) + r.gauss(0, 0.5) for i in range(n)]
+    else:
+        xs, ys = [20 * (i % 4) + r.uniform(0, 2) for i in range(n)], [10 * (i // 4) + r.uniform(0, 1) for i in range(n)]
+    xs, ys = [round(v, 2) for v in xs], [round(v, 2) for v in ys]
+
+    def padded(values):
+        lo, hi = min(values), max(values)
+        pad = 0.08 * ((hi - lo) or 1.0)
+        return [lo - pad, hi + pad]
+    panel = scatter()
+    panel.update(id=f"s2_r{seed}", labels=labels, emphasis=r.choice([None, labels[0]]), x_range=padded(xs),
+                 y_range=padded(ys))
+    panel["series"][0].update(values=xs, basis=["公表"] * n, sources=[None] * n)
+    panel["series"][1].update(values=ys, basis=["公表"] * n, sources=[None] * n)
+    return panel
 
 
 class TestBothFormsDraw:
@@ -361,6 +442,42 @@ class TestScatter:
             dist = [math.hypot(max(b.x0 - x, 0, x - b.x1), max(b.y0 - y, 0, y - b.y1)) for x, y in pts]
             assert dist.index(min(dist)) == j
 
+    def test_every_name_reads_as_its_own_points_on_a_line_of_13(self, draw):
+        """(review) 'ダイハツ…' sat beside the Tesla point and the top-right
+        point looked unnamed."""
+        panel = scatter_line()
+        fig, qa, _ = draw(panel)
+        _clean(qa)
+        assert qa["label_misattached"] == 0 and qa["label_on_marks"] == 0
+        assert qa["label_leaders"] == len(_leaders(fig.axes[0]))
+        for j, (own, tied) in enumerate(_attached(fig, panel)):
+            assert own or tied, panel["labels"][j]
+
+    @pytest.mark.parametrize("seed", range(24))
+    def test_every_name_is_attached_in_random_panels(self, draw, seed):
+        panel = scatter_random(seed)
+        fig, qa, _ = draw(panel, embed_text=False)
+        _clean(qa)
+        assert qa["label_misattached"] == 0 and qa["label_on_marks"] == 0
+        assert qa["label_leaders"] == len(_leaders(fig.axes[0]))
+        for j, (own, tied) in enumerate(_attached(fig, panel)):
+            assert own or tied, panel["labels"][j]
+
+    def test_a_name_with_no_place_beside_its_point_gets_a_leader(self, draw):
+        panel = scatter_max()
+        panel["series"][0]["values"] = [500000] * 15
+        panel["series"][1]["values"] = [5.0] * 15
+        panel.update(x_range=[0.0, 1000000.0], y_range=[0.0, 10.0])
+        fig, qa, _ = draw(panel)
+        ax = fig.axes[0]
+        assert 1 <= qa["label_leaders"] == len(_leaders(ax)) < 15 and qa["label_misattached"] == 0
+        for ln in _leaders(ax):                      # thin, grey, a single straight stroke
+            assert len(ln.get_xdata()) == 2 and ln.get_linewidth() <= 0.8 and ln.get_linestyle() == "-"
+        assert tuple(ax.get_xlim()) == (0.0, 1000000.0) and tuple(ax.get_ylim()) == (0.0, 10.0)
+        # the plain example needs none
+        fig, qa, _ = draw(scatter())
+        assert qa["label_leaders"] == 0 and _leaders(fig.axes[0]) == [] and qa["label_misattached"] == 0
+
     def test_identical_points_still_get_separate_names(self, draw):
         panel = scatter_max()
         panel["series"][0]["values"] = [500000] * 15
@@ -410,7 +527,7 @@ class TestScatter:
             fig, _qa, _ = draw(panel)
             ax = fig.axes[0]
             # the only lines are the zero lines of a range that crosses 0
-            lines = [ln for ln in ax.lines if ln.get_linestyle() != "None"]
+            lines = [ln for ln in ax.lines if ln.get_linestyle() != "None" and ln not in _leaders(ax)]
             crossing = sum(1 for lo, hi in (panel["x_range"], panel["y_range"]) if lo < 0 < hi)
             assert len(lines) == crossing
             assert all(to_hex(ln.get_color()) == "#b9b8b1" for ln in lines)
@@ -565,9 +682,65 @@ class TestHeatmap:
         cells = _cells(ax)
         colours = set()
         for key, t in _cell_texts(ax).items():
-            assert _contrast(to_hex(t.get_color()), cells[key]) >= 3.0, key
-            colours.add(to_hex(t.get_color()))
-        assert "#ffffff" in colours and len(colours) >= 2          # white on the dark cells, dark on the light
+            if t.get_text() == "–":
+                continue
+            ink = to_hex(t.get_color())
+            assert _contrast(ink, cells[key]) >= 4.5, key
+            other = "#000000" if ink == "#ffffff" else "#ffffff"
+            assert _contrast(ink, cells[key]) >= _contrast(other, cells[key]), key
+            colours.add(ink)
+        assert colours == {"#ffffff", "#000000"}                  # white on the dark cells, black on the light
+
+    @pytest.mark.parametrize("diverging", [False, True])
+    def test_the_ink_is_the_one_with_the_higher_contrast_over_the_whole_scale(self, diverging):
+        """(review) white on the mid tones was hard to read."""
+        lo, hi = (-100.0, 100.0) if diverging else (0.0, 100.0)
+        inks = set()
+        for k in range(201):
+            v = lo + (hi - lo) * k / 200
+            rgb = RP._heat_color(v, lo, hi, diverging)
+            ink = RP._heat_ink(rgb)
+            other = "#000000" if ink == "#ffffff" else "#ffffff"
+            assert _contrast(ink, rgb) >= 4.5 and _contrast(ink, rgb) >= _contrast(other, rgb) - 1e-9, v
+            inks.add(ink)
+        assert inks == {"#ffffff", "#000000"}
+
+    def test_the_colour_stops_are_those_of_the_html_page(self):
+        js = (Path(RP.__file__).parent / "prelude_forms.js").read_text(encoding="utf-8")
+        m = re.search(r"const HEAT = \{ seq: \[(.*?)\], pos: \[(.*?)\], neg: \[(.*?)\] \}", js)
+        assert m, "HEAT is not where the PNG renderer's stops were copied from"
+        seq, pos, neg = (tuple(re.findall(r"#[0-9a-f]{6}", part)) for part in m.groups())
+        assert (RP._HEAT_SEQ, RP._HEAT_POS, RP._HEAT_NEG) == (seq, pos, neg)
+        assert len(pos) == len(neg) == 3             # a saturated middle stop on each side
+        # a colour is a whole 0-255 step per channel, as the page rounds it
+        for v in (-80.0, -33.3, 12.5, 50.0, 77.7):
+            assert all(abs(c * 255 - round(c * 255)) < 1e-9 for c in RP._heat_color(v, -100.0, 100.0, True))
+        assert to_hex(RP._heat_color(50.0, -100.0, 100.0, True)) == pos[1]
+        assert to_hex(RP._heat_color(-50.0, -100.0, 100.0, True)) == neg[1]
+
+    @pytest.mark.parametrize("value,decimals,text", [
+        (0.125, 2, "0.13"), (2.675, 2, "2.68"), (1.005, 2, "1.01"), (-0.004, 2, "0.00"), (-0.125, 2, "-0.13"),
+        (0.5, 0, "1"), (2.5, 0, "3"), (-2.5, 0, "-3"), (-0.4, 0, "0"), (1249999.5, 0, "1,250,000"),
+        (1234.565, 2, "1,234.57"), (12.0, 1, "12.0"), (130, 0, "130"),
+    ])
+    def test_numbers_round_half_away_from_zero_as_the_html_page_does(self, draw, value, decimals, text):
+        assert RP._heat_text(value, decimals, True) == text == _rounded(value, decimals)
+        assert RP._heat_text(value, decimals, False) == f"({text})"
+        panel = heatmap_min()
+        panel["series"][0]["values"][1] = value
+        numbers = [v for s in panel["series"] for v in s["values"]]
+        panel.update(decimals=decimals, v_range=[float(min(numbers)), float(max(value, 120))])
+        fig, _qa, _ = draw(panel, embed_text=False)
+        assert _cell_texts(fig.axes[0])[(0, 1)].get_text() == text
+
+    def test_the_scale_ends_are_rounded_the_same_way(self, draw):
+        panel = heatmap_min()
+        panel["series"][0]["values"] = [-0.004, 2.675, 0.125]
+        for s in panel["series"][1:]:
+            s["values"] = [1.0, 1.5, 2.0]
+        panel.update(decimals=2, v_range=[-0.004, 2.675], diverging=True)
+        fig, _qa, _ = draw(panel, embed_text=False)
+        assert [t.get_text() for t in fig.axes[1].texts][:2] == ["0.00", "2.68（億円）"]
 
     def test_values_that_are_not_published_are_in_parentheses(self, draw):
         fig, _qa, _ = draw(heatmap())
