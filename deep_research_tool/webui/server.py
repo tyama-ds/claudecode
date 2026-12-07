@@ -1802,6 +1802,60 @@ class WebUIHandler(BaseHTTPRequestHandler):
             "verification": ((result.get("status") or {}).get("verification")),
         })
 
+    def _auto(self):
+        """The server's auto-research controller (made on first use)."""
+        auto = getattr(self.server, "auto_research", None)
+        if auto is None:
+            from ..auto_research import AutoResearch
+            auto = AutoResearch(self.server.job_manager, self.server.job_manager.output_dir)
+            self.server.auto_research = auto
+        return auto
+
+    def _handle_auto(self, action: str, params: Dict[str, Any]) -> None:
+        """POST /api/auto/<action>. Connection settings are the simple
+        mode's (presets.CONNECTION_KEYS); nothing else is taken."""
+        from ..presets import CONNECTION_KEYS
+        auto = self._auto()
+        conn = {k: v for k, v in params.items() if k in CONNECTION_KEYS and v not in (None, "")}
+        text = str(params.get("text") or "")[:400]
+        if action == "start":
+            try:
+                max_runs = int(params.get("max_runs") or 0) or None
+            except (TypeError, ValueError, OverflowError):
+                max_runs = None
+            out = auto.start(conn, max_runs) if max_runs else auto.start(conn)
+            self._send_json(out, 200 if out.get("ok") else (400 if out.get("missing") else 409))
+        elif action == "stop":
+            auto.stop()
+            self._send_json({"ok": True})
+        elif action == "wish":
+            if params.get("delete"):
+                self._send_json({"ok": auto.remove_wish(str(params["delete"]))})
+            else:
+                wish = auto.add_wish(text)
+                self._send_json({"ok": bool(wish), "wish": wish,
+                                 **({} if wish else {"error": "希望が空か、すでに登録されています"})},
+                                200 if wish else 400)
+        elif action == "theme":
+            if params.get("id"):
+                ok = auto.theme_action(str(params["id"]), str(params.get("action") or ""))
+                self._send_json({"ok": ok}, 200 if ok else 409)
+            else:
+                rec = auto.add_theme(text)
+                self._send_json({"ok": bool(rec), "theme": rec,
+                                 **({} if rec else {"error": "テーマが短すぎるか、予定・調査済みのテーマと重なっています"})},
+                                200 if rec else 400)
+        elif action in ("propose", "trends"):
+            try:
+                count = max(1, min(10, int(params.get("count") or 5)))
+            except (TypeError, ValueError, OverflowError):
+                count = 5
+            ok = auto.run_in_background("trends" if action == "trends" else "propose", conn, count)
+            self._send_json({"ok": ok, **({} if ok else {"error": "いま別の処理（検索・起案）が動いています"})},
+                            202 if ok else 409)
+        else:
+            self._send_json({"error": "not found"}, 404)
+
     def _history_record(self, manager, params):
         """Resolve a resume/regenerate target to a ledger record with
         a session_path (from the job's saved artifacts or output dir)."""
@@ -1905,6 +1959,30 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 self.wfile.write(page)
             else:
                 self._send_json({"error": "index.html not found"}, 500)
+        elif route in ("/auto", "/auto.html"):
+            # 自動調査 (its own browser tab)
+            page = STATIC_DIR / "auto.html"
+            if page.is_file():
+                self._send_file(page, "text/html; charset=utf-8")
+            else:
+                self._send_json({"error": "auto.html not found"}, 500)
+        elif route == "/api/auto/state":
+            auto = self._auto()
+            data = auto.state()
+            data["library"] = auto.library()
+            self._send_json(data)
+        elif route == "/api/auto/themes.xlsx":
+            auto = self._auto()
+            with auto._lock:
+                auto.store.load()
+                # a download never replaces a file that could not be read
+                if not auto.store.load_failed and (auto.store._dirty or not auto.store.path.is_file()):
+                    auto.store.save()
+            if auto.store.path.is_file():
+                self._send_file(auto.store.path,
+                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", download=True)
+            else:
+                self._send_json({"error": auto.store.warning or "themes.xlsx を作成できませんでした"}, 500)
         elif route in ("/evidence", "/evidence.html"):
             # the evidence locker viewer (opened in its own browser tab)
             page = STATIC_DIR / "evidence.html"
@@ -2016,6 +2094,15 @@ class WebUIHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == "/api/upload":
             self._handle_upload()
+            return
+        if parsed.path.startswith("/api/auto/"):
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length) or b"{}")
+            except (ValueError, RecursionError):
+                self._send_json({"error": "invalid JSON body"}, 400)
+                return
+            self._handle_auto(parsed.path[len("/api/auto/"):], body if isinstance(body, dict) else {})
             return
         if parsed.path not in ("/api/research", "/api/plan-review",
                                "/api/cancel-verification",

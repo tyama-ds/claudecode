@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>自動調査 — Deep Research Tool</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f3f6fa; --card: #ffffff; --text: #172b40; --muted: #62758a; --border: #dce4ed;
+  --accent: #147d87; --accent-soft: #eaf5f5; --on-accent: #ffffff;
+  --success: #16734f; --error: #b63843; --error-soft: #fceef0; --bar: #102338; --bar-text: #e6f0f7;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #0f1722; --card: #17212e; --text: #e3ebf3; --muted: #93a4b6; --border: #2a3848;
+    --accent: #4fc3cc; --accent-soft: #16303a; --on-accent: #06222a; --success: #58c99a; --error: #f08a94;
+    --error-soft: #3a1f24; --bar: #0a111a; --bar-text: #e6f0f7; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); padding-bottom: 96px;
+  font: 14px/1.65 "Segoe UI", "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", system-ui, sans-serif; }
+header { background: linear-gradient(110deg, #102338, #193b50); border-bottom: 3px solid #147d87; color: #fff;
+  padding: 18px max(20px, calc((100vw - 1200px) / 2)); display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; }
+header h1 { font-size: 20px; margin: 0; flex: 1 1 260px; }
+header h1 small { display: block; font-size: 12px; font-weight: 400; color: #bacbdc; }
+header a { color: #bff3f5; font-size: 13px; }
+main { max-width: 1200px; margin: 20px auto; padding: 0 16px; display: grid; gap: 18px;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); align-items: start; }
+@media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+.col { display: grid; gap: 18px; min-width: 0; }
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 16px 18px; min-width: 0; }
+.card h2 { font-size: 15px; margin: 0 0 4px; }
+.card h3 { font-size: 13px; margin: 14px 0 6px; color: var(--muted); font-weight: 700; }
+.hint { color: var(--muted); font-size: 12px; margin: 2px 0 8px; }
+button { font: inherit; color: var(--text); background: var(--card); border: 1.5px solid var(--border); border-radius: 9px;
+  padding: 6px 12px; cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: .5; cursor: not-allowed; }
+button.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 700; }
+button.small { font-size: 11.5px; padding: 2px 8px; border-radius: 7px; }
+input[type=text], input[type=number] { font: inherit; color: var(--text); background: var(--card); border: 1.5px solid var(--border);
+  border-radius: 9px; padding: 7px 10px; min-width: 0; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.row input[type=text] { flex: 1 1 220px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { border: 1px solid var(--border); background: var(--bg); border-radius: 999px; padding: 2px 10px; font-size: 12px; }
+.chip button { border: 0; background: transparent; padding: 0 0 0 6px; color: var(--muted); }
+.kw { font-size: 11px; color: var(--accent); border: 1px solid var(--accent); border-radius: 999px; padding: 0 7px; margin-right: 4px;
+  white-space: nowrap; }
+.kw.hit { background: var(--accent-soft); font-weight: 700; }
+.item { border-top: 1px solid var(--border); padding: 8px 0; overflow-wrap: anywhere; }
+.item:first-child { border-top: 0; }
+.item .t { font-weight: 600; }
+.item .m { font-size: 12px; color: var(--muted); }
+.item a { color: var(--accent); font-size: 12px; margin-right: 10px; }
+.st { display: inline-block; font-size: 11px; font-weight: 700; border-radius: 999px; padding: 0 8px; border: 1px solid var(--border);
+  color: var(--muted); white-space: nowrap; }
+.st[data-s="調査中"] { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+.st[data-s="完了"] { color: var(--success); border-color: var(--success); }
+.st[data-s="失敗"] { color: var(--error); border-color: var(--error); }
+details.folder { border: 1px solid var(--border); border-radius: 10px; padding: 6px 12px; margin-top: 6px; }
+details.folder summary { cursor: pointer; font-weight: 700; }
+.banner { display: none; margin: 8px 0 0; padding: 10px 12px; border-radius: 10px; font-size: 13px; background: var(--error-soft);
+  color: var(--error); white-space: pre-wrap; }
+.banner.show { display: block; }
+.scroll { max-height: 420px; overflow-y: auto; }
+/* 7. what it is doing right now (fixed at the bottom) */
+#activity { position: fixed; left: 0; right: 0; bottom: 0; background: var(--bar); color: var(--bar-text); z-index: 20;
+  padding: 10px max(16px, calc((100vw - 1200px) / 2)); display: grid; gap: 4px; border-top: 2px solid #147d87; }
+#activity .line { display: flex; gap: 10px; align-items: center; min-width: 0; }
+#themesFile { overflow-wrap: anywhere; }
+#actIcon { font-size: 18px; display: inline-block; }
+#activity.live #actIcon { animation: pulse 1.6s ease-in-out infinite; }
+@keyframes pulse { 0%, 100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.25); opacity: .65; } }
+@media (prefers-reduced-motion: reduce) { #activity.live #actIcon { animation: none; } }
+#actText { font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+@media (max-width: 700px) {
+  /* a phone: the whole 「…」を調査中 stays readable (two lines), count and time below it */
+  #activity .line { flex-wrap: wrap; row-gap: 2px; align-items: flex-start; }
+  #actText { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3;
+    line-clamp: 3; flex-basis: calc(100% - 40px); }
+  #actMeta { flex-basis: 100%; padding-left: 28px; }
+}
+#activity.live #actText::after { content: "…"; }
+#actMeta { font-size: 12px; color: #9fb4c8; white-space: nowrap; }
+#actDetail { font-size: 12px; color: #9fb4c8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#actBar { height: 3px; background: rgba(255,255,255,.14); border-radius: 2px; overflow: hidden; }
+#actBar i { display: block; height: 100%; width: 0; background: #4fc3cc; transition: width .6s; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🤖 自動調査 <small>テーマを自動で起案し、1 件終わるごとに次の調査を始めます（推奨設定で実行）</small></h1>
+  <a href="/" target="drt_main">← 調査画面（⚙ 設定・履歴・結果）</a>
+</header>
+
+<main>
+  <div class="col">
+    <!-- 3. 自動調査 -->
+    <section class="card" id="runCard">
+      <h2>自動調査</h2>
+      <p class="hint">予定のテーマを上から順に調査します。予定が少なくなると、Web 検索でトレンドを探して新しいテーマを起案します。
+        読者はビジネスパーソンと技術者を想定しています。LLM と検索を使うので、続けて調査する件数を決めて始めます。</p>
+      <div class="row">
+        <label for="maxRuns">続けて調査する件数</label>
+        <input type="number" id="maxRuns" min="1" max="20" value="3" style="width:80px">
+        <button class="primary" id="startBtn">▶ 自動調査を始める</button>
+        <button id="stopBtn" disabled>⏹ いまの調査で止める</button>
+      </div>
+      <p class="hint" id="runInfo"></p>
+      <div class="banner" id="runError" role="alert"></div>
+    </section>
+
+    <!-- 5. 希望 / 4. 調査予定テーマ -->
+    <section class="card">
+      <h2>テーマの希望</h2>
+      <p class="hint">「材料に関する話題がほしい」「産業のトレンド」「米国産業のトレンド」のように書くと、起案のときに反映します。</p>
+      <div class="row">
+        <input type="text" id="wishText" placeholder="例: 材料に関する話題がほしい" maxlength="200" aria-label="テーマの希望">
+        <button id="wishBtn">希望を追加</button>
+      </div>
+      <div class="chips" id="wishes" style="margin-top:8px"></div>
+      <div class="banner" id="wishError" role="alert"></div>
+    </section>
+
+    <section class="card">
+      <h2>調査予定テーマ</h2>
+      <p class="hint">一覧は Excel ファイルで管理しています（<span id="themesFile"></span>）。Excel で直接書き換えても反映されます。
+        <a href="/api/auto/themes.xlsx">Excel をダウンロード</a></p>
+      <div class="row">
+        <button id="proposeBtn">🧠 テーマを起案する（Web 検索＋LLM）</button>
+        <input type="text" id="themeText" placeholder="自分でテーマを足す" maxlength="200" aria-label="テーマを足す">
+        <button id="themeBtn">追加</button>
+      </div>
+      <div class="banner" id="themeError" role="alert"></div>
+      <div class="banner" id="storeWarning" role="status"></div>
+      <div id="themes" class="scroll" style="margin-top:8px"></div>
+    </section>
+  </div>
+
+  <div class="col">
+    <!-- 2. レコメンド -->
+    <section class="card">
+      <h2>いまの話題（Web 検索）</h2>
+      <p class="hint">希望に沿って Web を検索し、最近の話題を探します。気になるものは調査予定に足せます。</p>
+      <div class="row"><button id="trendBtn">🔎 トレンドを探す</button><span class="hint" id="trendsAt" style="margin:0"></span></div>
+      <div id="trends" class="scroll"></div>
+    </section>
+
+    <section class="card">
+      <h2>調査済みからのおすすめ</h2>
+      <p class="hint">調査済みのテーマと本文からキーワードを取り出し、希望と最近の調査に近いものを並べます。</p>
+      <div id="recommended"></div>
+      <h3>よく出てくるキーワード</h3>
+      <div id="keywords"></div>
+      <!-- 6. 分類ごとの調査済み -->
+      <h3>分類ごとの調査済み</h3>
+      <div id="folders"></div>
+    </section>
+
+    <section class="card">
+      <h2>これまでの動き</h2>
+      <div id="events" class="scroll" style="max-height:200px"></div>
+    </section>
+  </div>
+</main>
+
+<!-- 7. いま何をしているか -->
+<div id="activity" role="status" aria-live="polite">
+  <div class="line"><span id="actIcon">💤</span><span id="actText">読み込み中</span><span id="actMeta"></span></div>
+  <div id="actDetail"></div>
+  <div id="actBar"><i></i></div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+
+// the connection settings of the main page's ⚙ 設定 (same browser): the
+// provider, endpoints, proxy, and the keys (this tab's session or saved)
+const CONN_KEYS = ['openai_base_url', 'anthropic_base_url', 'local_base_url', 'local_backend', 'local_model', 'local_llm_role',
+  'local_timeout', 'local_concurrency', 'https_proxy', 'http_proxy', 'verify_ssl', 'local_llm_fallback'];
+function connection() {
+  let saved = {}, secrets = {}, persisted = {};
+  try { saved = JSON.parse(localStorage.getItem('drt_settings') || '{}') || {}; } catch (e) {}
+  try { secrets = JSON.parse(sessionStorage.getItem('drt_secrets_session') || '{}') || {}; } catch (e) {}
+  try { persisted = JSON.parse(localStorage.getItem('drt_secrets_persist') || '{}') || {}; } catch (e) {}
+  const conn = {provider: ['openai', 'anthropic', 'local'].includes(saved.simple_provider) ? saved.simple_provider : 'openai'};
+  CONN_KEYS.forEach(k => { if (saved[k] !== undefined && saved[k] !== '') conn[k] = saved[k]; });
+  return {...conn, ...persisted, ...secrets};
+}
+
+async function post(action, body) {
+  const res = await fetch('/api/auto/' + action, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body || {})});
+  let data = {};
+  try { data = await res.json(); } catch (e) {}
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+// Keys kept "for this session only" live in the research page's tab. This
+// tab got a copy when it was opened; a key entered or changed afterwards is
+// asked from the tab that opened this one (same origin, that window only),
+// so it never has to be typed twice.
+function freshConnection() {
+  let opener = null;
+  try { opener = window.opener && !window.opener.closed ? window.opener : null; } catch (e) {}
+  if (!opener) return Promise.resolve(connection());
+  return new Promise((resolve) => {
+    const done = () => { window.removeEventListener('message', onReply); clearTimeout(timer); resolve(connection()); };
+    const onReply = (ev) => {
+      if (ev.origin !== location.origin || ev.source !== opener) return;
+      const d = ev.data || {};
+      if (d.type !== 'drt-secrets' || typeof d.secrets !== 'string') return;
+      try {
+        const got = JSON.parse(d.secrets);
+        if (got && typeof got === 'object' && Object.keys(got).length) {      // never wipe a working copy
+          let mine = {};
+          try { mine = JSON.parse(sessionStorage.getItem('drt_secrets_session') || '{}') || {}; } catch (e) {}
+          sessionStorage.setItem('drt_secrets_session', JSON.stringify({...mine, ...got}));
+        }
+      } catch (e) {}
+      done();
+    };
+    const timer = setTimeout(done, 400);
+    window.addEventListener('message', onReply);
+    try { opener.postMessage({type: 'drt-ask'}, location.origin); } catch (e) { done(); }
+  });
+}
+function showError(id, msg) { const el = $(id); el.textContent = msg || ''; el.classList.toggle('show', !!msg); }
+
+function fmtAgo(since) {
+  const s = Math.max(0, Math.round(Date.now() / 1000 - since));
+  return s < 60 ? `${s}秒` : s < 3600 ? `${Math.floor(s / 60)}分${s % 60}秒` : `${Math.floor(s / 3600)}時間${Math.floor(s % 3600 / 60)}分`;
+}
+function fmtDate(ts) {
+  if (!ts) return '';
+  const d = new Date(ts * 1000);
+  return `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function pastItem(it, hits) {
+  const kws = (it.keywords || []).slice(0, 6).map(k => `<span class="kw${(hits || []).includes(k) ? ' hit' : ''}">${esc(k)}</span>`).join('');
+  const links = [];
+  if (it.report_path) links.push(`<a href="/api/report-file?path=${encodeURIComponent(it.report_path)}" target="_blank" rel="noopener">レポートを開く</a>`);
+  if (it.has_evidence) links.push(`<a href="/evidence?job_id=${encodeURIComponent(it.job_id)}" target="_blank" rel="noopener">根拠を開く</a>`);
+  return `<div class="item"><div class="t">${esc(it.query)}</div>
+    <div class="m">${esc(it.category)} ・ ${fmtDate(it.finished_at)}${it.auto ? ' ・ 🤖 自動' : ''}</div>
+    <div>${kws}</div><div>${links.join('')}</div></div>`;
+}
+
+let lastState = null;
+function render(s) {
+  lastState = s;
+  // 7. activity
+  const a = s.activity || {};
+  const live = s.running || s.busy;
+  $('activity').classList.toggle('live', !!live);
+  $('actIcon').textContent = a.icon || '💤';
+  $('actText').textContent = a.text || '';
+  const cur = s.current;
+  $('actMeta').textContent = (s.running ? `${Math.min(s.done_runs + 1, s.max_runs)} / ${s.max_runs} 件目 ・ ` : '') + (a.since ? fmtAgo(a.since) : '');
+  $('actDetail').textContent = cur && cur.detail ? cur.detail : '';
+  $('actBar').firstElementChild.style.width = cur && cur.progress ? `${cur.progress}%` : '0';
+  // run controls
+  $('startBtn').disabled = s.running;
+  $('stopBtn').disabled = !s.running || s.stopping;
+  $('maxRuns').max = s.max_runs_limit;
+  $('runInfo').textContent = s.running
+    ? `実行中: ${s.done_runs} 件終了 / ${s.max_runs} 件の予定${s.stopping ? '（いまの調査が終わったら止まります）' : ''}`
+    : '止まっています。AI の接続（APIキーなど）は調査画面の ⚙ 設定の値を使います。';
+  $('themesFile').textContent = s.themes_file || '';
+  showError('storeWarning', s.warning || '');
+  ['proposeBtn', 'trendBtn'].forEach(id => { $(id).disabled = s.busy; });
+  // wishes
+  $('wishes').innerHTML = (s.wishes || []).map(w =>
+    `<span class="chip">${esc(w.text)}<button type="button" data-wish="${esc(w.id)}" aria-label="この希望を消す">✕</button></span>`).join('')
+    || '<span class="hint">希望はまだありません（無くても起案できます）</span>';
+  // themes: running, planned, then the rest (newest finished first)
+  const order = {'調査中': 0, '予定': 1, '失敗': 2, '完了': 3, '除外': 4};
+  const themes = (s.themes || []).map((t, i) => ({...t, i})).sort((x, y) => (order[x.status] - order[y.status]) || (x.status === '予定' ? x.i - y.i : y.i - x.i));
+  $('themes').innerHTML = themes.map(t => {
+    const acts = [];
+    if (t.status === '予定') acts.push(['top', '先頭へ'], ['skip', '除外']);
+    if (t.status === '除外' || t.status === '失敗') acts.push(['restore', '予定に戻す']);
+    if (t.status !== '調査中') acts.push(['delete', '削除']);
+    return `<div class="item"><div class="t"><span class="st" data-s="${esc(t.status)}">${esc(t.status)}</span> ${t.pinned && t.status === '予定' ? '<span title="次に調査します">★</span> ' : ''}${esc(t.theme)}</div>
+      <div class="m">${esc(t.category)} ・ ${esc(t.source)}${t.wish ? `（希望: ${esc(t.wish)}）` : ''}${t.reason ? ' ・ ' + esc(t.reason) : ''}</div>
+      <div>${acts.map(([act, label]) => `<button type="button" class="small" data-theme="${esc(t.id)}" data-act="${act}">${label}</button>`).join(' ')}</div></div>`;
+  }).join('') || '<p class="hint">予定のテーマはまだありません。「テーマを起案する」を押すか、自動調査を始めると起案します。</p>';
+  // trends
+  $('trendsAt').textContent = s.trends_at ? `${s.trends_at} に検索` : '';
+  $('trends').innerHTML = (s.trends || []).map((t, i) =>
+    `<div class="item"><div class="t">${esc(t.title)}</div><div class="m">${esc(t.snippet || '')}</div>
+     <div>${/^https?:\/\//.test(t.url || '') ? `<a href="${esc(t.url)}" target="_blank" rel="noopener noreferrer">元のページ</a>` : ''}
+     <button type="button" class="small" data-trend="${i}">調査予定に足す</button></div></div>`).join('')
+    || '<p class="hint">「トレンドを探す」を押すと、ここに最近の話題が出ます。</p>';
+  // library
+  const lib = s.library || {};
+  $('recommended').innerHTML = (lib.recommended || []).map(it => pastItem(it, it.shared)).join('')
+    || '<p class="hint">調査済みのレポートができると、ここにおすすめが出ます。</p>';
+  $('keywords').innerHTML = (lib.keywords || []).map(k => `<span class="kw">${esc(k)}</span>`).join('') || '<span class="hint">—</span>';
+  const open = new Set([...document.querySelectorAll('#folders details[open]')].map(d => d.dataset.cat));
+  $('folders').innerHTML = (lib.folders || []).map(f =>
+    `<details class="folder" data-cat="${esc(f.category)}"${open.has(f.category) ? ' open' : ''}><summary>📁 ${esc(f.category)}（${f.items.length} 件）</summary>
+     ${f.items.map(it => pastItem(it)).join('')}</details>`).join('') || '<p class="hint">調査済みはまだありません。</p>';
+  $('events').innerHTML = (s.events || []).slice().reverse().map(e =>
+    `<div class="item"><span class="m">${esc(e.at)}</span> ${esc(e.icon)} ${esc(e.text)}</div>`).join('') || '<p class="hint">—</p>';
+}
+
+async function refresh() {
+  try {
+    const res = await fetch('/api/auto/state');
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    render(data);
+  } catch (e) {
+    $('actIcon').textContent = '⚠';
+    $('actText').textContent = `サーバーに接続できません（${e.message}）`;
+    $('activity').classList.remove('live');
+  }
+}
+// the elapsed time ticks between refreshes
+setInterval(() => { if (lastState && lastState.activity && lastState.activity.since) {
+  const s = lastState;
+  $('actMeta').textContent = (s.running ? `${Math.min(s.done_runs + 1, s.max_runs)} / ${s.max_runs} 件目 ・ ` : '') + fmtAgo(s.activity.since);
+} }, 1000);
+setInterval(refresh, 3000);
+
+async function act(errorId, fn) {
+  showError(errorId, '');
+  try { await fn(); } catch (e) { showError(errorId, e.message); }
+  refresh();
+}
+$('startBtn').addEventListener('click', () => act('runError', async () => {
+  const n = Math.max(1, Math.min(20, parseInt($('maxRuns').value, 10) || 3));
+  if (!confirm(`自動で ${n} 件の調査を続けて行います（LLM と Web 検索を使います）。始めますか？`)) return;
+  try { await post('start', {...await freshConnection(), max_runs: n}); }
+  catch (e) { throw new Error(e.message + '\n調査画面の ⚙ 設定で、使用するAIと APIキーを設定してからもう一度お試しください。'); }
+}));
+$('stopBtn').addEventListener('click', () => act('runError', () => post('stop')));
+$('wishBtn').addEventListener('click', () => act('wishError', async () => {
+  await post('wish', {text: $('wishText').value}); $('wishText').value = '';
+}));
+$('wishText').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('wishBtn').click(); });
+$('themeBtn').addEventListener('click', () => act('themeError', async () => {
+  await post('theme', {text: $('themeText').value}); $('themeText').value = '';
+}));
+$('themeText').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('themeBtn').click(); });
+$('proposeBtn').addEventListener('click', () => act('themeError', async () => post('propose', {...await freshConnection(), count: 5})));
+$('trendBtn').addEventListener('click', () => act('themeError', async () => post('trends', await freshConnection())));
+document.addEventListener('click', (e) => {
+  const t = e.target;
+  if (!(t instanceof HTMLElement)) return;
+  if (t.dataset.wish) act('wishError', () => post('wish', {delete: t.dataset.wish}));
+  else if (t.dataset.theme) act('themeError', () => post('theme', {id: t.dataset.theme, action: t.dataset.act}));
+  else if (t.dataset.trend !== undefined && lastState) {
+    const tr = (lastState.trends || [])[Number(t.dataset.trend)];
+    if (tr) act('themeError', () => post('theme', {text: tr.title}));
+  }
+});
+refresh();
+</script>
+</body>
+</html>
