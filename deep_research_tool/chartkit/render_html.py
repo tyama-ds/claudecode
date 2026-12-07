@@ -68,9 +68,22 @@ def panel_html(p: Dict[str, Any]) -> str:
                 f'<p class="cap">{e(str(p.get("caption", "")))}</p>'
                 f'<p class="jd">{e(str(p.get("judgment", "")))}</p></section>')
     if form == "scatter":
-        default_h = _SCATTER_HEIGHT
+        # the axis titles are text outside the canvas (the y title above the
+        # plot at the left, the x title below it at the right, as in the PNG):
+        # a long title wraps and is never cut, and keeps its unit
+        h = max(_px(p.get("height"), _SCATTER_HEIGHT), _SCATTER_HEIGHT)
+        style = "font-size:12px;line-height:1.4;color:var(--text-secondary);overflow-wrap:anywhere;margin:"
+        yt, xt = _axis_title(p.get("y_title"), p.get("y_unit")), _axis_title(p.get("x_title"), p.get("x_unit"))
+        return (f'<section class="panel"><p class="lb">{e(str(p.get("title", "")))}</p>'
+                f'<div class="lg" id="lg_{e(str(p["id"]))}"></div>'
+                + (f'<p id="yt_{e(str(p["id"]))}" style="{style}0 0 4px">{e(yt)}</p>' if yt else "")
+                + f'<div style="position:relative;width:100%;height:{h}px">'
+                f'<canvas id="cv_{e(str(p["id"]))}" role="img" aria-label="{e(str(p.get("title", "")))}"></canvas></div>'
+                + (f'<p id="xt_{e(str(p["id"]))}" style="{style}2px 0 0;text-align:right">{e(xt)}</p>' if xt else "")
+                + f'<p class="cap">{e(str(p.get("caption", "")))}</p>'
+                f'<p class="jd">{e(str(p.get("judgment", "")))}</p></section>')
     h = _px(p.get("height"), default_h)
-    if form in _NEW_FORMS:
+    if form in _STAGE1_FORMS:
         # these forms need their room (bands, end labels): never below the default
         h = max(h, default_h)
     if form == "hbar" and p.get("form") != "hbar":
@@ -83,6 +96,12 @@ def panel_html(p: Dict[str, Any]) -> str:
             f'<canvas id="cv_{e(str(p["id"]))}" role="img" aria-label="{e(str(p.get("title", "")))}"></canvas></div>'
             f'<p class="cap">{e(str(p.get("caption", "")))}</p>'
             f'<p class="jd">{e(str(p.get("judgment", "")))}</p></section>')
+
+
+def _axis_title(title: Any, unit: Any) -> str:
+    """"name（unit）"; either part may be missing."""
+    t = "" if title is None else str(title)
+    return t + (f"（{unit}）" if unit not in (None, "") else "")
 
 
 def _px(value: Any, default: int) -> int:

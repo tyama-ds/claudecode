@@ -199,6 +199,15 @@ class TestPage:
             return int(re.search(r"height:(\d+)px", RH.panel_html(p)).group(1))
         sc = RH.panel_html(scatter())
         assert '<canvas id="cv_s2_sc" role="img"' in sc and h(scatter()) == 340
+        # the axis titles are text outside the canvas, whole, with the unit:
+        # y above the plot (left), x below it (right)
+        assert re.search(r'<p id="yt_s2_sc" style="[^"]*">営業利益率 2024（%）</p><div style="position:relative', sc)
+        assert re.search(r'</canvas></div><p id="xt_s2_sc" style="[^"]*text-align:right">売上高 2024（億円）</p><p class="cap">', sc)
+        long_t = "調整後営業利益率（のれん償却前・一時費用控除後）2024年度通期実績"
+        assert f">{long_t}（%）</p>" in RH.panel_html(dict(scatter(), y_title=long_t))
+        bare = dict(scatter(), x_unit="", y_unit=None, x_title="売上高")
+        del bare["y_title"]
+        assert 'id="yt_' not in RH.panel_html(bare) and ">売上高</p>" in RH.panel_html(bare)
         # a written height never squeezes the labelled points; a larger one is kept
         assert h(dict(scatter(), height=120)) == 340 and h(dict(scatter(), height="420px")) == 420
         hm = RH.panel_html(heatmap())
@@ -275,7 +284,7 @@ for (const p of SPEC1) {
   out.panels[p.id] = { type: cfg.type, plugins: cfg.plugins.map(q => q.id), legend: lg, names: cfg.data.$names,
     legendPlugin: cfg.options.plugins.legend.display, n: cfg.data.datasets.length,
     scales: Object.fromEntries(Object.entries(sc).map(([k, v]) => [k, { type: v.type, min: v.min, max: v.max,
-      title: v.title.display ? v.title.text : null, bounds: v.ticks.includeBounds,
+      title: v.title.display, bounds: v.ticks.includeBounds,
       zero: v.grid.color({ tick: { value: 0 } }), other: v.grid.color({ tick: { value: 5 } }) }])),
     points: d.data.map((q, i) => ({ x: q.x, y: q.y, name: q.name, fill: d.pointBackgroundColor[i],
       edge: d.pointBorderColor[i], r: d.pointRadius[i] })),
@@ -326,7 +335,8 @@ class TestScatterConfig:
         assert (d["scales"]["y"]["min"], d["scales"]["y"]["max"]) == (0.0, 16.2)
         assert d["scales"]["x"]["type"] == d["scales"]["y"]["type"] == "linear"
         assert d["scales"]["x"]["bounds"] is False and d["scales"]["y"]["bounds"] is False
-        assert d["scales"]["x"]["title"] == "売上高 2024（億円）" and d["scales"]["y"]["title"] == "営業利益率 2024（%）"
+        # (the axis titles are page text, not canvas text that a long title would overflow)
+        assert d["scales"]["x"]["title"] is False and d["scales"]["y"]["title"] is False
         # one point per entity at (x, y); the emphasised one is last (drawn on top), blue, larger
         pts = {q["name"]: q for q in d["points"]}
         assert [q["name"] for q in d["points"]] == ["B社", "C社", "D社", "A社"]
@@ -377,9 +387,19 @@ class TestScatterConfig:
         p.update(x_unit="", y_unit=None, x_title="売上高", notes=["n1", "n2"])
         del p["y_title"]
         d = _node(tmp_path, [p])["panels"]["s2_sc"]
-        assert d["scales"]["x"]["title"] == "売上高" and d["scales"]["y"]["title"] is None
         assert d["tips"][-1]["label"] == ["売上高: 1,200", "12.5"]
         assert _spans(d["legend"]) == [NOTE_HOLLOW, "n1", "n2"]
+
+    def test_the_tooltip_shows_each_value_as_it_is(self, tmp_path):
+        p = scatter()
+        p["series"][0]["values"] = [1234567.891, 0.05, -1234.5, 1e-7]
+        p["series"][1]["values"] = [12.55, 0.123456, -0.00004, 100.0]
+        p.update(x_range=[-2000.0, 1300000.0], y_range=[-1.0, 110.0], emphasis=None)
+        tip = {q["title"]: q["label"] for q in _node(tmp_path, [p])["panels"]["s2_sc"]["tips"]}
+        assert tip["A社"] == ["売上高 2024: 1,234,567.891 億円", "営業利益率 2024: 12.55%"]
+        assert tip["B社"] == ["売上高 2024: 0.05 億円", "営業利益率 2024: 0.1235%"]      # at most 4 decimals
+        assert tip["C社"] == ["売上高 2024: -1,234.5 億円", "営業利益率 2024: 0%"]        # never "-0"
+        assert tip["D社"] == ["売上高 2024: 0 億円", "営業利益率 2024: 100%"]
 
     def test_a_broken_contract_is_refused_per_panel(self, tmp_path):
         one, none_, flat, short, text = scatter(), scatter(), scatter(), scatter(), scatter()
@@ -478,6 +498,27 @@ class TestHeatmapTable:
         rows, _, _ = _cells(_node(tmp_path, [p])["panels"]["s2_hm"]["table"])
         assert rows[1][0][2] == "1,234.6" and rows[0][0][2] == "100.0" and rows[0][3][2] == "(130.0)"
 
+    def test_rounding_is_half_away_from_zero_on_the_decimal_form(self, tmp_path):
+        # the PNG's rule (Decimal(repr(v)), ROUND_HALF_UP on the magnitude); a zero has no minus sign
+        p = heatmap_div()
+        p["series"] = [_ser("a", [0.125, 2.675, 1.005, -0.004]), _ser("b", [-0.0, -0.125, 1234.565, -1234.565]),
+                       _ser("c", [0.004, 0.005, -0.005, 0.995]), _ser("d", [-2.675, 1e-7, -1e-7, 999.995])]
+        p["v_range"] = [-1234.565, 1234.565]
+        d = _node(tmp_path, [p])["panels"]["s2_div"]
+        rows, _, _ = _cells(d["table"])
+        assert [[c[2] for c in r] for r in rows] == [["0.13", "2.68", "1.01", "0.00"],
+                                                      ["0.00", "-0.13", "1,234.57", "-1,234.57"],
+                                                      ["0.00", "0.01", "-0.01", "1.00"],
+                                                      ["-2.68", "0.00", "0.00", "1,000.00"]]
+        assert _spans(d["legend"]) == ["-1,234.5701,234.57（%）"]
+        for dec, want, ends in ((0, ["0", "3", "1", "0"], "003（%）"), (1, ["0.1", "2.7", "1.0", "0.0"], "0.002.7（%）")):
+            q = dict(p, decimals=dec, v_range=[-0.004, 2.675])
+            got = _node(tmp_path, [q])["panels"]["s2_div"]
+            assert [c[2] for c in _cells(got["table"])[0][0]] == want
+            assert _spans(got["legend"]) == [ends]
+        end = _node(tmp_path, [dict(p, v_range=[-0.004, 2.675])])["panels"]["s2_div"]["legend"]
+        assert re.sub(r"<[^>]+>", "", end) == "0.0002.68（%）"                    # the legend's ends too
+
     def test_twelve_by_twentyfour_and_a_flat_panel(self, tmp_path):
         flat = heatmap()
         flat.update(id="flat", v_range=[7.0, 7.0])
@@ -568,13 +609,47 @@ SCATTER_JS = """id => { const c = Chart.getChart('cv_' + id), cv = c.canvas, k =
   const between = els.slice(1).map((e, i) => at((e.x + els[i].x) / 2, (e.y + els[i].y) / 2));
   return { type: c.config.type, w: c.width, h: c.height, area: [a.left, a.top, a.right, a.bottom],
     x: [c.scales.x.min, c.scales.x.max], y: [c.scales.y.min, c.scales.y.max],
-    xt: c.scales.x.options.title.text, yt: c.scales.y.options.title.text,
+    xt: (document.getElementById('xt_' + id) || {}).innerText, yt: (document.getElementById('yt_' + id) || {}).innerText,
+    canvasTitles: [c.scales.x.options.title.display, c.scales.y.options.title.display],
     xticks: c.scales.x.ticks.map(t => t.value), yticks: c.scales.y.ticks.map(t => t.value),
     points: els.map((e, i) => ({ name: ds.data[i].name, x: e.x, y: e.y, vx: c.scales.x.getValueForPixel(e.x),
       vy: c.scales.y.getValueForPixel(e.y), centre: at(e.x, e.y), // (the darkest pixel across the point's left edge: its outline)
-      ring: [-7, -6, -5, -4, -3].map(d => at(e.x + d, e.y)).sort((p, q) => p[0] - q[0])[0] })),
+      ring: [-7, -6, -5, -4, -3].map(d => at(e.x + d, e.y)).filter(p => p[3] > 200).sort((p, q) => p[0] - q[0])[0] })),
     showLine: c.getDatasetMeta(0).controller.options.showLine, between,
     placed: c.$placed, legend: document.getElementById('lg_' + id).innerText }; }"""
+
+
+def _clean(f, placed):
+    """No name on another name or on another entity's point, every name inside
+    the plot, and every name tied to its own point: right next to it and
+    nearer to it than to any other point, or joined to it by a leader that
+    starts at the point and ends at the name."""
+    drawn = [q for q in placed if not q["omitted"]]
+    by = {pt["name"]: pt for pt in f["points"]}
+
+    def gap(b, pt):
+        return (max(b["l"] - pt["x"], 0, pt["x"] - b["r"]) ** 2 + max(b["t"] - pt["y"], 0, pt["y"] - b["b"]) ** 2) ** 0.5
+    for i, a in enumerate(drawn):
+        b = a["box"]
+        assert f["area"][0] <= b["l"] and b["r"] <= f["w"] and 0 <= b["t"] and b["b"] <= f["area"][3], a
+        assert all(_overlap(b, o["box"]) == 0 for o in drawn[i + 1:]), a
+        own, others = by[a["name"]], [pt for n, pt in by.items() if n != a["name"]]
+        assert all(_overlap(b, {"l": pt["x"] - 5, "r": pt["x"] + 5, "t": pt["y"] - 5, "b": pt["y"] + 5}) == 0
+                   for pt in others), a
+        if a["line"]:
+            x0, y0, x1, y1 = a["line"]
+            assert ((x0 - own["x"]) ** 2 + (y0 - own["y"]) ** 2) ** 0.5 <= 8, a          # from its own point
+            assert b["l"] - 3 <= x1 <= b["r"] + 3 and b["t"] - 3 <= y1 <= b["b"] + 3, a   # to its own name
+            # the leader runs across no other name
+            for o in drawn:
+                if o is not a:
+                    for k in range(21):
+                        px, py = x0 + (x1 - x0) * k / 20, y0 + (y1 - y0) * k / 20
+                        assert not (o["box"]["l"] < px < o["box"]["r"] and o["box"]["t"] < py < o["box"]["b"]), (a, o)
+        else:
+            assert gap(b, own) <= 16.5 and all(gap(b, pt) > gap(b, own) for pt in others), a
+    for q in placed:
+        assert q["omitted"] == (q["box"] is None)
 
 
 def _overlap(a, b):
@@ -596,6 +671,7 @@ class TestScatterBrowser:
             assert f["x"] == p["x_range"] and f["y"] == p["y_range"]               # exactly the spec's ranges
             assert all(p["x_range"][0] <= t <= p["x_range"][1] for t in f["xticks"])
             assert f["xt"] == "売上高 2024（億円）" and f["yt"] == "営業利益率 2024（%）"
+            assert f["canvasTitles"] == [False, False]
             # one point per entity, at its two values
             want = {n: (x, y) for n, x, y in zip(p["labels"], p["series"][0]["values"], p["series"][1]["values"])}
             assert {q["name"] for q in f["points"]} == set(want) and len(f["points"]) == len(want)
@@ -605,24 +681,19 @@ class TestScatterBrowser:
             # every point has its name, inside the canvas, right of the axis numbers, above the axis
             placed = f["placed"]
             assert sorted(q["name"] for q in placed) == sorted(p["labels"])
-            assert all(q["text"] == q["name"] for q in placed)                     # short names are never cut
+            assert all(q["text"] == q["name"] and not q["omitted"] for q in placed)   # short names: never cut, none left out
             for q in placed:
                 b = q["box"]
                 assert f["area"][0] <= b["l"] and b["r"] <= f["w"] and 0 <= b["t"] and b["b"] <= f["area"][3], q
-            # no name on another name, and none on another entity's point
-            assert all(_overlap(a["box"], b["box"]) == 0 for i, a in enumerate(placed) for b in placed[i + 1:])
-            for q in placed:
-                for pt in f["points"]:
-                    if pt["name"] != q["name"]:
-                        dot = {"l": pt["x"] - 5, "r": pt["x"] + 5, "t": pt["y"] - 5, "b": pt["y"] + 5}
-                        assert _overlap(q["box"], dot) == 0, (q, pt)
+            _clean(f, placed)
+            assert not any(q["line"] for q in placed) or width == 390   # room for every name next to its point
             # a name stays next to its own point
             by = {pt["name"]: pt for pt in f["points"]}
             for q in placed:
                 b, pt = q["box"], by[q["name"]]
                 dx = max(b["l"] - pt["x"], 0, pt["x"] - b["r"])
                 dy = max(b["t"] - pt["y"], 0, pt["y"] - b["b"])
-                assert (dx * dx + dy * dy) ** 0.5 <= 40, q
+                assert (dx * dx + dy * dy) ** 0.5 <= 40 or q["line"], q
         f = page.evaluate(SCATTER_JS, "s2_sc")
         pix = {q["name"]: q for q in f["points"]}
         assert pix["A社"]["centre"][:3] == [0x2a, 0x78, 0xd6]                      # emphasis blue, filled
@@ -661,15 +732,9 @@ class TestScatterBrowser:
         for p in (near, long, clump):
             f = page.evaluate(SCATTER_JS, p["id"])
             placed = f["placed"]
-            assert sorted(q["name"] for q in placed) == sorted(p["labels"])          # none is left out
-            for q in placed:
-                b = q["box"]
-                assert 0 <= b["l"] and b["r"] <= f["w"] and 0 <= b["t"] and b["b"] <= f["h"], q
-            # names never sit on each other badly: at most a sliver of any pair
-            for i, a in enumerate(placed):
-                for b in placed[i + 1:]:
-                    area = min((a["box"]["r"] - a["box"]["l"]), (b["box"]["r"] - b["box"]["l"])) * 13
-                    assert _overlap(a["box"], b["box"]) <= 0.15 * area, (a, b)
+            assert sorted(q["name"] for q in placed) == sorted(p["labels"])
+            assert not any(q["omitted"] for q in placed)                             # none is left out
+            _clean(f, placed)
             if p is long:
                 # a name too long for the plot is cut there and listed in full above it
                 cut = [q for q in placed if q["text"] != q["name"]]
@@ -678,6 +743,48 @@ class TestScatterBrowser:
                 assert (listed == p["labels"]) if cut else (listed == [""])
                 if width == 390:
                     assert cut
+        page.close()
+
+    @pytest.mark.parametrize("width,scheme", [(900, "light"), (390, "light"), (900, "dark"), (390, "dark")])
+    def test_a_tight_cluster_and_long_axis_titles(self, browser, tmp_path, width, scheme):
+        # 11 of 12 points within a few pixels of each other, in a corner of the plot
+        tight = scatter()
+        tight.update(id="tight", emphasis="SUBARU", x_range=[0.0, 0.551664], y_range=[0.0, 11.3292],
+                     labels=["SUBARU", "いすゞ自動車", "Volkswagen AG", "本田技研工業", "NTT", "KDDI", "Tesla",
+                             "株式会社ロングネーム・ホールディングス・ジャパン", "International Business Machines Corporation",
+                             "三井", "三菱自動車工業", "日野自動車"],
+                     series=[_ser("売上高 2024", [0.05, 0.4824, 0.5105, 0.5108, 0.5092, 0.5101, 0.4889, 0.4803, 0.4921,
+                                                 0.4702, 0.4707, 0.5059], ["公表", "推定"] + ["公表"] * 3 + ["推定"] + ["公表"] * 6),
+                             _ser("営業利益率 2024", [1.0, 10.48, 10.2, 10.44, 10.49, 10.41, 10.18, 10.49, 9.58, 10.08,
+                                                   9.59, 9.6])])
+        y_long = "調整後営業利益率（のれん償却前・一時費用控除後）2024年度通期実績"
+        x_long = "連結売上高（セグメント間取引消去後・為替影響調整後）2024年度通期実績"
+        titled = dict(scatter(), id="titled", y_title=y_long, x_title=x_long)
+        page, errors, _ = _open(browser, tmp_path, [tight, titled], width, scheme)
+        assert errors == []
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        f = page.evaluate(SCATTER_JS, "tight")
+        placed = f["placed"]
+        assert sorted(q["name"] for q in placed) == sorted(tight["labels"])
+        _clean(f, placed)
+        drawn = [q for q in placed if not q["omitted"]]
+        assert len(drawn) >= 10 and any(q["line"] for q in drawn)                    # the crowd's names stand off, on leaders
+        # a name that is cut or left out on the plot is in the list of full names
+        listed = f["legend"].split("\n")
+        if any(q["omitted"] or q["text"] != q["name"] for q in placed):
+            assert listed[:12] == tight["labels"]
+        else:
+            assert listed == [NOTE_HOLLOW]
+        # both axis titles are whole, with their unit, inside the panel, in readable type
+        t = page.evaluate("""() => ['yt_titled', 'xt_titled'].map(id => { const e = document.getElementById(id),
+          r = e.getBoundingClientRect(), s = e.closest('section').getBoundingClientRect(), cs = getComputedStyle(e);
+          const cv = document.getElementById('cv_titled').getBoundingClientRect();
+          return { text: e.innerText, inside: r.left >= s.left && r.right <= s.right + 0.5, clipped: e.scrollWidth > e.clientWidth + 1,
+            font: parseFloat(cs.fontSize), above: r.bottom <= cv.top + 1, below: r.top >= cv.bottom - 1,
+            hidden: cs.overflow !== 'visible' || cs.textOverflow === 'ellipsis' }; })""")
+        assert [x["text"] for x in t] == [y_long + "（%）", x_long + "（億円）"]
+        assert all(x["inside"] and not x["clipped"] and not x["hidden"] and x["font"] >= 12 for x in t)
+        assert t[0]["above"] and t[1]["below"]
         page.close()
 
     def test_tooltip_and_dark_mode(self, browser, tmp_path):

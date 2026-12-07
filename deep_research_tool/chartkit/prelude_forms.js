@@ -159,9 +159,24 @@ const bandNames = { id: 'bands', afterDatasetsDraw(c) {
 }};
 
 // ---- stage 2 ----
-// scatter: a value with its unit ("12.5%", "1,200 億円"); an axis title "name（unit）"
-const withUnit = (v, u) => num(v) + (u ? (u === '%' ? '%' : ' ' + u) : '');
-const axisTitle = (t, u) => (t == null ? '' : String(t)) + (u ? '（' + u + '）' : '');
+// a number with exactly d decimals and thousands separators, rounded half
+// away from zero on its shortest decimal form (0.125 -> 0.13, 1.005 -> 1.01,
+// -0.125 -> -0.13); a result that is zero has no minus sign (-0.004 -> 0.00).
+// The PNG rounds the same way.
+function fixedText(v, d) {
+  let s = String(Math.abs(v));
+  if (s.includes('e+')) return v.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+  if (s.includes('e')) s = '0';                       // below 1e-6: zero at any d used here
+  const [whole, frac = ''] = s.split('.');
+  let n = BigInt(whole + frac.slice(0, d).padEnd(d, '0'));
+  if (frac.charAt(d) >= '5') n += BigInt(1);
+  const t = n.toString().padStart(d + 1, '0'), at = t.length - d;
+  return (v < 0 && n !== BigInt(0) ? '-' : '') + t.slice(0, at).replace(/\B(?=(\d{3})+$)/g, ',') + (d ? '.' + t.slice(at) : '');
+}
+// scatter: a value as it is (up to 4 decimals, no padding zeros) with its
+// unit ("12.55%", "1,234,567.891 億円") — the tooltip is where the numbers are read
+const exact = (v) => { const t = fixedText(v, 4); return t.replace(/\.?0+$/, ''); };
+const withUnit = (v, u) => exact(v) + (u ? (u === '%' ? '%' : ' ' + u) : '');
 // the encoding notes of a scatter (one point = two values: hollow when either
 // is not 公表 or a forecast), then the spec's notes — a note is never printed twice
 function scatterLegend(p, items) {
@@ -174,47 +189,96 @@ function scatterLegend(p, items) {
   lg.innerHTML = items.join('');
 }
 // scatter: every point carries its entity name. A name goes to the first free
-// place around its point (right, left, above, below, the corners, then
-// further out); with no free place it takes the one that covers least. A name
-// never leaves the plot, and never sits on the axis numbers.
-const AROUND = [[1, 0], [-1, 0], [0, -1], [0, 1], [1, -1], [1, 1], [-1, -1], [-1, 1]];
+// place around its point: right, left, above, below, the corners, then step
+// by step further out. Free = inside the plot, on no other name, on no other
+// point, on no leader (and no leader runs across a name). A name next to its point (and nearer to it than to any
+// other point) needs nothing more; one further away is tied to its point by a
+// thin leader. A name with no free place anywhere is not drawn on the plot:
+// the full names are then listed in the legend box (as for a cut name).
+const AROUND = [[1, 0], [-1, 0], [0, -1], [0, 1], [1, -1], [1, 1], [-1, -1], [-1, 1]].map(([dx, dy]) => [dx / Math.hypot(dx, dy), dy / Math.hypot(dx, dy)]);
+// (further out a ring has more places: the 8 first, then the directions between them)
+const ring = (n) => AROUND.concat(Array.from({ length: n }, (_, k) => [Math.cos(2 * k * Math.PI / n), Math.sin(2 * k * Math.PI / n)]).filter((_, k) => k % (n / 8)));
+const RINGS = { 8: AROUND, 16: ring(16), 32: ring(32), 64: ring(64) };
 const cover = (a, b) => Math.max(0, Math.min(a.r, b.r) - Math.max(a.l, b.l)) * Math.max(0, Math.min(a.b, b.b) - Math.max(a.t, b.t));
-const pointNames = { id: 'names', afterDatasetsDraw(c) {
+const NEAR = 16;
+function placeNames(c) {
   const x = c.ctx, a = c.chartArea, ds = c.data.datasets[0], h = 13;
   const pts = c.getDatasetMeta(0).data.map((el, k) => Object.assign(el.getProps(['x', 'y'], true), { d: ds.data[k] }));
   const marks = pts.map(q => ({ l: q.x - 7, r: q.x + 7, t: q.y - 7, b: q.y + 7 }));
-  const room = Math.max(48, Math.round((a.right - a.left) * 0.42)), right = c.width - 2, placed = [];
-  let short = false;
-  x.save(); x.textBaseline = 'middle'; x.textAlign = 'left';
-  // the emphasised point chooses first, then left to right
-  pts.map((_, k) => k).sort((i, j) => (pts[j].d.em - pts[i].d.em) || (pts[i].x - pts[j].x)).forEach(k => {
+  const room = Math.max(48, Math.round((a.right - a.left) * 0.42)), right = c.width - 2;
+  const far = Math.hypot(right - a.left, a.bottom), grow = (b) => ({ l: b.l - 1, r: b.r + 1, t: b.t - 1, b: b.b + 1 });
+  const inside = (b, d) => d[0] > b.l && d[0] < b.r && d[1] > b.t && d[1] < b.b;
+  const gap = (b, q) => Math.hypot(Math.max(b.l - q.x, 0, q.x - b.r), Math.max(b.t - q.y, 0, q.y - b.b));
+  // a point in a crowd: how many points are around it, and the way out of the crowd
+  pts.forEach((q, k) => {
+    const near = pts.filter((o, i) => i !== k && Math.hypot(o.x - q.x, o.y - q.y) < 48);
+    const mx = near.reduce((t, o) => t + o.x, 0) / (near.length || 1), my = near.reduce((t, o) => t + o.y, 0) / (near.length || 1);
+    const d = Math.hypot(q.x - mx, q.y - my);
+    q.crowd = near.length; q.out = !near.length ? null : d > 0.5 ? [(q.x - mx) / d, (q.y - my) / d] : [Math.cos(k * 2.4), Math.sin(k * 2.4)];
+  });
+  // the emphasised point chooses first, then the most crowded (their names go
+  // furthest and need a clear way for the leader), then left to right
+  let order = pts.map((_, k) => k).sort((i, j) => (pts[j].d.em - pts[i].d.em) || (pts[j].crowd - pts[i].crowd) || (pts[i].x - pts[j].x));
+  const attempt = () => { const placed = [], dots = [], missing = []; let short = false; order.forEach(k => {
     const q = pts[k]; x.font = (q.d.em ? '600 ' : '') + '11px sans-serif';
     const t = cut(x, q.d.name, '', room); if (t !== q.d.name) short = true;
-    const w = Math.min(x.measureText(t).width, right - a.left - 2);
-    let best = null;
-    for (const g of [8, 15, 24, 35, 48, 64]) {
-      for (const [dx, dy] of AROUND) {
-        const cx = q.x + dx * (g * (dy ? 0.7 : 1) + w / 2), cy = q.y + dy * (g * (dx ? 0.7 : 1) + h / 2);
-        const box = { l: cx - w / 2, r: cx + w / 2, t: cy - h / 2, b: cy + h / 2 };
+    const w = x.measureText(t).width;
+    let got = null;
+    for (let g = 8; g <= far && !got; g += g < 22 ? 7 : 6) {
+      let dirs = RINGS[g < 22 ? 8 : g < 60 ? 16 : g < 140 ? 32 : 64];
+      // (out of the crowd first: the names spread around it and the leaders do not cross)
+      if (q.out && g >= 22) dirs = dirs.slice().sort((u, v) => (v[0] * q.out[0] + v[1] * q.out[1]) - (u[0] * q.out[0] + u[1] * q.out[1]));
+      for (const [ux, uy] of dirs) {
+        const sx = Math.abs(ux) < 0.3 ? 0 : Math.sign(ux), sy = Math.abs(uy) < 0.3 ? 0 : Math.sign(uy);
+        const cx = q.x + ux * g + sx * w / 2, cy = q.y + uy * g + sy * h / 2;
+        const box = { l: cx - w / 2, r: cx + w / 2, t: cy - h / 2, b: cy + h / 2 }, wide = grow(box);
         if (box.l < a.left + 1 || box.r > right || box.t < 1 || box.b > a.bottom - 1) continue;
-        const cost = placed.reduce((sum, o) => sum + cover(box, o.box), 0) + marks.reduce((sum, o, i) => sum + (i === k ? 0 : 2 * cover(box, o)), 0);
-        if (!best || cost < best.cost) best = { box, cost };
-        if (!cost) break;
+        if (placed.some(o => o.box && cover(wide, o.box) > 0) || marks.some((o, i) => i !== k && cover(wide, o) > 0)) continue;
+        if (dots.some(d => inside(wide, d))) continue;
+        const dist = gap(box, q);
+        let line = null, way = [];
+        if (dist > NEAR) {
+          // the leader: from the point's edge to the nearest spot of the name, across no other name
+          const ex = Math.max(box.l, Math.min(q.x, box.r)), ey = Math.max(box.t, Math.min(q.y, box.b));
+          const vx = (ex - q.x) / dist, vy = (ey - q.y) / dist;
+          line = [q.x + vx * 7, q.y + vy * 7, ex - vx * 2, ey - vy * 2];
+          for (let d = 7; d < dist - 1; d += 2) way.push([q.x + vx * d, q.y + vy * d]);
+          if (way.some(d => placed.some(o => o.box && inside(o.box, d)))) continue;
+        } else if (pts.some((o, i) => i !== k && gap(box, o) <= dist + 2)) continue;   // (it would read as the other point's name)
+        got = { box, line }; way.forEach(d => dots.push(d));
+        break;
       }
-      if (best && !best.cost) break;
     }
-    if (!best) {
-      // (a plot smaller than the name: beside the point, held inside the plot)
-      const l = Math.max(a.left + 1, Math.min(q.x + 8, right - w)), top = Math.max(1, Math.min(q.y - h / 2, a.bottom - 1 - h));
-      best = { box: { l, r: l + w, t: top, b: top + h }, cost: -1 };
-    }
-    placed.push({ name: q.d.name, text: t, box: best.box, cost: best.cost });
-    x.fillStyle = q.d.em ? q.d.color : label2;
-    x.fillText(t, best.box.l, (best.box.t + best.box.b) / 2);
+    if (!got) { short = true; missing.push(k); }
+    placed.push({ name: q.d.name, text: got ? t : null, box: got ? got.box : null, line: got ? got.line : null,
+      omitted: !got, em: q.d.em, color: q.d.color });
+  }); return { placed, short, missing }; };
+  // a name that found no place chooses first in the next try (a few tries; the
+  // try that leaves the fewest names out is kept)
+  let best = null;
+  for (let n = 0; n < 8; n++) {
+    const got = attempt();
+    if (!best || got.missing.length < best.missing.length) best = got;
+    if (!got.missing.length) break;
+    order = got.missing.concat(order.filter(k => !got.missing.includes(k)));
+  }
+  return best;
+}
+const pointNames = { id: 'names', afterDatasetsDraw(c) {
+  const x = c.ctx, a = c.chartArea, key = [c.width, c.height, a.left, a.right, a.bottom].join(' ');
+  x.save(); x.textBaseline = 'middle'; x.textAlign = 'left';
+  // (laid out once per size, from the points' final places)
+  if (!c.$layout || c.$layout.key !== key) c.$layout = Object.assign(placeNames(c), { key });
+  c.$layout.placed.forEach(o => {
+    if (!o.box) return;
+    if (o.line) { x.save(); x.globalAlpha = 0.6; x.strokeStyle = label2; x.lineWidth = 0.8; x.beginPath();
+      x.moveTo(o.line[0], o.line[1]); x.lineTo(o.line[2], o.line[3]); x.stroke(); x.restore(); }
+    x.font = (o.em ? '600 ' : '') + '11px sans-serif'; x.fillStyle = o.em ? o.color : label2;
+    x.fillText(o.text, o.box.l, (o.box.t + o.box.b) / 2);
   });
   x.restore();
-  c.$placed = placed;
-  fullNames(c, short);
+  c.$placed = c.$layout.placed;
+  fullNames(c, c.$layout.short);
 }};
 const label2 = dark ? '#c3c2b7' : '#52514e';
 
@@ -261,7 +325,7 @@ function heatmap(p) {
   if (!document.getElementById('hm_css')) {
     const st = document.createElement('style'); st.id = 'hm_css'; st.textContent = HEAT_CSS; document.head.appendChild(st);
   }
-  const text = (v) => v.toLocaleString('en-US', { minimumFractionDigits: p.decimals, maximumFractionDigits: p.decimals });
+  const text = (v) => fixedText(v, p.decimals);
   const n = p.labels.length;
   // the name column keeps the room of the longest name (up to 9.5em, then it wraps)
   const em = Math.min(9.5, Math.max(...p.series.map(s => Array.from(String(s.name == null ? '' : s.name))
@@ -365,10 +429,11 @@ function renderPanel1(p) {
       pointBackgroundColor: pts.map(q => q.open ? hollow : q.color), pointBorderColor: pts.map(q => q.color),
       pointHoverBackgroundColor: pts.map(q => q.open ? hollow : q.color), pointHoverBorderColor: pts.map(q => q.color) }] };
     // the ranges are the spec's, exactly; a zero line is drawn darker when the range crosses 0
-    const axis = (r, text) => ({ type: 'linear', min: r[0], max: r[1], border: { display: false },
+    // (the axis titles are text above and below the canvas: render_html writes them, whole)
+    const axis = (r) => ({ type: 'linear', min: r[0], max: r[1], border: { display: false },
       grid: { color: ctx => (r[0] < 0 && ctx.tick && ctx.tick.value === 0) ? ink : grid },
-      ticks: { includeBounds: false, maxRotation: 0 }, title: { display: !!text, text } });
-    options.scales = { x: axis(p.x_range, axisTitle(p.x_title, p.x_unit)), y: axis(p.y_range, axisTitle(p.y_title, p.y_unit)) };
+      ticks: { includeBounds: false, maxRotation: 0 }, title: { display: false } });
+    options.scales = { x: axis(p.x_range), y: axis(p.y_range) };
     options.layout = { padding: { top: 6, right: 12 } };
     options.plugins.tooltip = { displayColors: false, callbacks: { title: its => its.length ? its[0].raw.name : '',
       label: it => [(p.x_title == null ? '' : p.x_title + ': ') + withUnit(it.raw.x, p.x_unit),
