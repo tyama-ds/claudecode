@@ -1357,11 +1357,15 @@ def _single_source_composition(by_entity: Dict[str, List[Any]], parent_chosen: D
     whole (3-6 parts adding up to 100, all forecast or all actual, one
     period) — None when there is none, or when the comparison already
     is exactly that set. The source's own 'その他' row is an entity like
-    any other; no remainder is ever made up."""
+    any other; no remainder is ever made up. A value the program worked
+    out (導出 / 推定: a share computed from a part and a total) is not a
+    row the source reports and never joins a whole."""
     pol = _policy(primary_domains)
     by_source: Dict[str, Dict[str, List[Any]]] = {}
     for entity, pts in by_entity.items():
         for dp in pts:
+            if _point_basis(dp, pol) in (BASIS_DERIVED, BASIS_ESTIMATED):
+                continue
             sid = _point_source_id(dp)
             if sid:
                 by_source.setdefault(sid, {}).setdefault(entity, []).append(dp)

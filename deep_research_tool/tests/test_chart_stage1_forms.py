@@ -111,9 +111,39 @@ class TestPeriods:
             ["2023Q1", "2023Q2", "2023Q3", "2023Q4", "2024Q1"]
         # every second year: the lattice keeps the step, nothing is invented between
         assert forms.period_axis([["2018", "2020", "2024"]], fill=True) == ["2018", "2020", "2022", "2024"]
-        assert forms.period_axis([["2023-11", "2024-02"]], fill=True) == ["2023-11", "2024-02"]
-        assert forms.period_axis([["2023H2"], ["2024H2"]], fill=True) == ["2023H2", "2024H2"]
+        assert forms.period_axis([["2015", "2020", "2025"]], fill=True) == ["2015", "2020", "2025"]
         assert forms.period_axis([], fill=True) == []
+
+    def test_sub_year_axes_fill_every_period(self):
+        # evenly spaced missing quarters / months are still missing: the
+        # axis never becomes a coarser lattice (only years keep their step)
+        assert forms.period_axis([["2023Q1", "2023Q3", "2024Q1", "2024Q3"]], fill=True) == \
+            ["2023Q1", "2023Q2", "2023Q3", "2023Q4", "2024Q1", "2024Q2", "2024Q3"]
+        assert forms.period_axis([["2021Q1", "2022Q1", "2023Q1"]], fill=True) == \
+            [f"{y}Q{q}" for y in (2021, 2022) for q in (1, 2, 3, 4)] + ["2023Q1"]
+        assert forms.period_axis([["2023-01", "2023-03", "2023-05"]], fill=True) == \
+            ["2023-01", "2023-02", "2023-03", "2023-04", "2023-05"]
+        assert forms.period_axis([["2023-11", "2024-02"]], fill=True) == ["2023-11", "2023-12", "2024-01", "2024-02"]
+        assert forms.period_axis([["2023H2"], ["2024H2"]], fill=True) == ["2023H2", "2024H1", "2024H2"]
+        # unfilled (the slope's two periods) is as it was
+        assert forms.period_axis([["2023Q1", "2024Q1"]], fill=False) == ["2023Q1", "2024Q1"]
+
+    def test_evenly_spaced_missing_quarters_are_gaps_not_a_line(self):
+        every_second = ["2023Q1", "2023Q3", "2024Q1", "2024Q3"]
+        d = _data(q=_ts(every_second, [10, 14, 12, 18]), q1=_ts(["2021Q1", "2022Q1", "2023Q1"], [1, 2, 3]),
+                  m=_ts(["2023-01", "2023-03", "2023-05"], [1, 2, 3]),
+                  holed=_ts(["2023Q1", "2023Q2", "2023Q4", "2024Q1", "2024Q2", "2024Q4"], [1, 2, 3, 4, 5, 6]),
+                  **{f"r{i}": _ts(every_second, [1, 2, 3, 4], entity=f"E{i}") for i in range(3)})
+        for key in ("q", "q1", "m"):
+            assert forms.gate_line_period(d, [key]) == "too_sparse", key
+            assert forms.choose_form("line_period", [key], d) == ("line_period", None, "too_sparse")
+            assert "line_period" not in forms.drawable_forms(d)[key]["forms"]
+        assert forms.gate_ridge(d, ["r0", "r1", "r2"]) == "too_sparse"
+        # every Q3 missing: drawn, and the missing quarters are None (the line is cut)
+        assert forms.gate_line_period(d, ["holed"]) is None
+        p = _one(_panel("line_period", "holed"), d)
+        assert p["labels"][:4] == ["2023Q1", "2023Q2", "2023Q3", "2023Q4"] and len(p["labels"]) == 8
+        assert p["series"][0]["values"] == [1.0, 2.0, None, 3.0, 4.0, 5.0, None, 6.0]
 
     def test_axis_errors(self):
         with pytest.raises(ValueError, match="mixed_gran"):
@@ -178,7 +208,13 @@ class TestDonutGate:
         ("シェア｜国内", True), ("売上構成比", True), ("セグメント別売上内訳", True), ("revenue mix", True),
         ("Market Share", True),
         ("普及率", False), ("回答割合", False), ("シェアの変化", False), ("営業利益率", False),
-        ("share growth", False), ("", False), (None, False)])
+        ("share growth", False), ("", False), (None, False),
+        # 'シェア' inside a sharing service is not a market share; a rate
+        # of separate groups is not a composition
+        ("カーシェア利用率", False), ("カーシェア会員数構成", False), ("ライドシェア利用", False),
+        ("シェアリングサービス", False), ("シェアハウス入居", False), ("shareholder return", False),
+        ("サービス利用率の内訳", False), ("シェア別回答", False), ("女性比率の内訳", False),
+        ("usage share", False), ("カーシェア市場シェア", True), ("売上構成比率", True), ("EV新車販売シェア", True)])
     def test_only_compositions(self, metric, ok):
         assert forms.is_composition_metric(metric) is ok
         s = _cmp(["A", "B", "C"], [50, 30, 20], metric=metric)
@@ -188,6 +224,49 @@ class TestDonutGate:
         s = _cmp(*SHARE)
         del s["metric_key"]
         assert self._gate(s) == "not_composition"
+
+    @pytest.mark.parametrize("basis", [["導出"] * 3, ["公表", "導出", "公表"], ["推定"] * 3, ["公表", "公表", "換算"]])
+    def test_values_the_program_worked_out_are_not_a_reported_whole(self, basis):
+        s = _cmp(["A社", "B社", "C社"], [50, 30, 20], basis=basis)
+        assert self._gate(s) == "derived_values"
+        d = _data(c=s)
+        assert forms.choose_form("hbar", ["c"], d) == ("hbar", None, None)
+        assert forms.choose_form("donut", ["c"], d) == ("hbar", "donut_unfit:derived_values", None)
+        assert "donut" not in forms.drawable_forms(d)["c"]["forms"]
+        assert forms.candidate_counts(d)["donut"] == 0
+        assert self._gate(_cmp(["A社", "B社", "C社"], [50, 30, 20], basis=["公表", "二次", "公表"])) is None
+
+    @pytest.mark.parametrize("labels", [["上位3社", "A社", "その他"], ["A社", "B社", "合計"], ["Top 3", "A", "Others"],
+                                        ["大手3社", "A社", "B社"]])
+    def test_a_row_that_contains_other_rows_is_not_a_slice(self, labels):
+        d = _data(c=_cmp(labels, [60, 30, 10]))
+        assert forms.gate_donut(d, ["c"]) == "overlapping_rows"
+        assert forms.choose_form("hbar", ["c"], d) == ("hbar", None, None)
+        assert forms.choose_form("donut", ["c"], d) == ("hbar", "donut_unfit:overlapping_rows", None)
+
+    def test_a_product_name_is_not_a_top_n_row(self):
+        # 'Laptop 15' is not 'top 15'; 'シェア比率' is still a share
+        d = _data(c=_cmp(["Laptop 15", "Desktop 27", "Tablet 11"], [60, 30, 10]))
+        assert forms.gate_donut(d, ["c"]) is None
+        assert forms.is_composition_metric("市場シェア比率")
+        assert not forms.is_composition_metric("女性比率の内訳")
+
+    @pytest.mark.parametrize("labels, values, strict", [
+        (["ノルウェー", "中国", "米国"], [62, 27, 10], "weak_evidence"),        # 99: rates that happen to be near 100
+        (["20代", "30代", "40代"], [45, 35, 21], "weak_evidence"),              # 101
+        (["A", "B", "C"], [33.3, 33.3, 33.3], "weak_evidence"),                # 99.9 as written
+        (["A社", "B社", "C社"], [50, 30, 20], None),                            # exactly 100 as written
+        (["A", "B", "C"], [45.2, 30.1, 24.7], None),
+        (["A社", "B社", "その他"], [62, 27, 10], None),                         # the source's own remainder row
+        (["A", "B", "Others"], [62, 27, 10], None), (["A社", "B社", "C社", "その他"], SHARE[1], None)])
+    def test_a_ring_nobody_asked_for_needs_strong_evidence(self, labels, values, strict):
+        d = _data(c=_cmp(labels, values))
+        assert forms.gate_donut(d, ["c"]) is None                      # a donut the LLM asks for: about 100
+        assert forms.gate_donut(d, ["c"], strict=True) == strict
+        assert forms.choose_form("donut", ["c"], d) == ("donut", None, None)
+        for bars in ("bar", "hbar", "stacked_hbar"):
+            want = (bars, None, None) if strict else ("donut", "composition_100", None)
+            assert forms.choose_form(bars, ["c"], d) == want
 
 
 class TestSlopeGate:
@@ -322,18 +401,67 @@ class TestHints:
         assert forms.ridge_groups(d, ["t1", "t2", "q"]) == []          # fewer than 3 listed members
         assert forms.ridge_groups(d, ["t1", "t3", "t5", "c"]) == [["t1", "t3", "t5"]]
         nine = _data(**{f"t{i}": _ts(YEARS, [1, 2, 3, 4], entity=f"E{i}") for i in range(9)})
-        assert forms.ridge_groups(nine) == []                           # too many for one panel
+        # more than 8: the set is offered and a panel takes 3-8 of it (the
+        # gate refuses nine). Before: no hint at all for any of the nine
+        assert forms.ridge_groups(nine) == [[f"t{i}" for i in range(9)]]
+        assert forms.gate_ridge(nine, [f"t{i}" for i in range(9)]) == "series_count"
+        assert forms.gate_ridge(nine, [f"t{i}" for i in range(1, 9)]) is None
+        assert forms.candidate_counts(nine)["ridge"] == 1
+        assert all(h.get("ridge_group") == "r1" and "ridge" in h["forms"]
+                   for h in forms.drawable_forms(nine).values())
+
+    def test_a_series_that_cannot_be_a_band_does_not_cost_the_others_the_ridge(self):
+        years = ["2019", "2020", "2021", "2022", "2023", "2024"]
+        full = {f"ts{i}": _ts(years, [10 * i + j for j in range(6)], entity=f"E{i}") for i in range(1, 5)}
+        # E5 has two points only; E6 is every second year (dots on the yearly axis)
+        d = _data(**full, ts5=_ts(["2019", "2024"], [1, 2], entity="E5"))
+        four = ["ts1", "ts2", "ts3", "ts4"]
+        assert forms.gate_ridge(d, four + ["ts5"]) == "too_sparse"
+        assert forms.ridge_groups(d) == [four] and forms.candidate_counts(d)["ridge"] == 1
+        hints = forms.drawable_forms(d)
+        assert all(hints[k].get("ridge_group") == "r1" and "ridge" in hints[k]["forms"] for k in four)
+        assert "ridge" not in hints["ts5"]["forms"] and "ridge_group" not in hints["ts5"]
+        d = _data(**full, ts6=_ts(["2019", "2021", "2023"], [1, 2, 3], entity="E6"),
+                  ts7=_ts(["2020", "2022", "2024"], [1, 2, 3], entity="E7"))
+        assert forms.gate_ridge(d, four + ["ts6", "ts7"]) == "too_sparse"
+        assert forms.ridge_groups(d) == [four]
+        # whoever is left must still be 3 series that pass together
+        d = _data(ts1=full["ts1"], ts2=full["ts2"], ts5=_ts(["2019", "2024"], [1, 2], entity="E5"))
+        assert forms.ridge_groups(d) == []
+        even, odd = ["2018", "2020", "2022"], ["2019", "2021", "2023"]
+        d = _data(a=_ts(even, [1, 2, 3], entity="A"), b=_ts(even, [1, 2, 3], entity="B"),
+                  c=_ts(odd, [1, 2, 3], entity="C"))
+        assert forms.ridge_groups(d) == []
+        # a group that fails for another reason is not rescued
+        d = _data(**full, dup=_ts(years, [1, 2, 3, 4, 5, 6], entity="E1"))
+        assert forms.ridge_groups(d) == []
 
     def test_drawable_forms_table(self):
         hints = forms.drawable_forms(self._d())
         stacked = ["stacked_bar", "stacked_hbar"]
         assert hints["t1"] == {"forms": ["line_xy", "bar", "ridge"] + stacked, "ridge_group": "r1"}
-        assert hints["two"] == {"forms": ["slope"] + stacked}
+        assert hints["two"] == {"forms": ["slope", "bar"] + stacked}
         assert hints["q"] == {"forms": ["line_period", "bar"] + stacked}
         assert hints["c"] == {"forms": ["bar", "hbar", "donut"] + stacked}
         assert hints["big"] == {"forms": ["bar", "hbar"] + stacked}
-        assert hints["pair"] == {"forms": stacked}
+        # two items: a grouped bar of two such series is valid, so bars are listed
+        assert hints["pair"] == {"forms": ["bar", "hbar"] + stacked}
         assert not any(k.startswith(("L_", "_")) for k in hints)
+
+    def test_every_listed_bar_is_a_panel_validation_accepts(self):
+        d = _data(c20=_cmp(["A社", "B社"], [3, 2], unit="億円", metric="売上高", year=2020),
+                  c24=_cmp(["A社", "B社"], [5, 4], unit="億円", metric="売上高", year=2024),
+                  one=_cmp(["A社"], [3], unit="億円", metric="売上高", year=2019),
+                  ta=_ts(["2020", "2024"], [3, 5], entity="A社"), tb=_ts(["2020", "2024"], [2, 4], entity="B社"))
+        d["L_c24"] = d["L_c20"]
+        d["c24"]["labels_ref"] = "L_c20"
+        hints = forms.drawable_forms(d)
+        assert hints["c20"]["forms"][:2] == hints["c24"]["forms"][:2] == ["bar", "hbar"]
+        assert hints["ta"]["forms"][:2] == ["slope", "bar"]
+        assert hints["one"] == {"forms": []}
+        for form in ("bar", "hbar"):
+            valid, rejected = validate_panels([_panel(form, "c20", "c24")], d, style="enhanced", new_forms=True)
+            assert [p["form"] for p in valid] == [form] and not rejected
 
     def test_candidate_counts(self):
         assert forms.candidate_counts(self._d()) == {"donut": 1, "slope": 1, "line_period": 1, "ridge": 1}
@@ -408,6 +536,24 @@ class TestChooseForm:
     def test_a_crossing_judgment_keeps_the_lines_on_one_plot(self, text):
         keys = ["t1", "t2", "t3", "t4", "t5"]
         assert forms.choose_form("line_xy", keys, self._d(), text=text) == ("line_xy", None, None)
+
+    @pytest.mark.parametrize("text", ["E2がE1を追い越した時期を見る。", "E2とE1の順位の入れ替わりを見る。",
+                                      "E2がE1を追い抜く。", "E2がE1に並ぶ。", "E2 catches up with E1"])
+    def test_more_crossing_words(self, text):
+        keys = ["t1", "t2", "t3", "t4", "t5"]
+        assert forms.choose_form("line_xy", keys, self._d(), text=text) == ("line_xy", None, None)
+        assert forms.choose_form("line_xy", keys, self._d(), text="5社の推移を並べて見る。")[0] == "ridge"
+
+    def test_an_emphasised_series_that_changes_rank_keeps_the_lines(self):
+        d = _data(a=_ts(YEARS, [50, 50, 48, 47], entity="A社"), b=_ts(YEARS, [30, 40, 52, 60], entity="B社"),
+                  c=_ts(YEARS, [20, 21, 22, 23], entity="C社"), d=_ts(YEARS, [10, 11, 12, 13], entity="D社"),
+                  e=_ts(YEARS, [5, 6, 7, 8], entity="E社"))
+        keys = ["a", "b", "c", "d", "e"]
+        assert forms.choose_form("line_xy", keys, d) == ("ridge", "many_series", None)
+        for emphasis in ("a", "b"):                     # B社 passes A社 in 2022
+            assert forms.choose_form("line_xy", keys, d, emphasis=emphasis) == ("line_xy", None, None)
+        for emphasis in ("c", "e", "nope", None):
+            assert forms.choose_form("line_xy", keys, d, emphasis=emphasis) == ("ridge", "many_series", None)
 
     def test_a_gap_keeps_the_line(self):
         d = _data(**_five_series(), holed=_ts(["2020", "2021", "2023"], [1, 2, 3], entity="H社"))
@@ -641,6 +787,48 @@ class TestValidatePanels:
         assert [p["form"] for p in valid] == ["line_xy", "bar"]
         assert all("form_reason" not in p for p in valid)
 
+    def test_a_crossing_title_or_an_overtaking_emphasis_blocks_the_ridge(self):
+        keys = ("t1", "t2", "t3", "t4", "t5")
+        valid, _ = self._run(_panel("line_xy", *keys))
+        assert valid[0]["form"] == "ridge"
+        # the crossing is named in the title only
+        valid, _ = self._run(_panel("line_xy", *keys, title="E2がE1を逆転（億円）", judgment="2021年以降の伸びに注目。"))
+        assert valid[0]["form"] == "line_xy" and "form_reason" not in valid[0]
+        # nobody names it, but the emphasised series passes another in the data
+        d = _data(a=_ts(YEARS, [50, 50, 48, 47], entity="A社"), b=_ts(YEARS, [30, 40, 52, 60], entity="B社"),
+                  c=_ts(YEARS, [20, 21, 22, 23], entity="C社"), d=_ts(YEARS, [10, 11, 12, 13], entity="D社"),
+                  e=_ts(YEARS, [5, 6, 7, 8], entity="E社"))
+        valid, _ = validate_panels([_panel("line_xy", "b", "a", "c", "d", "e")], d, style="enhanced", new_forms=True)
+        assert valid[0]["form"] == "line_xy"
+        valid, _ = validate_panels([_panel("line_xy", "c", "a", "b", "d", "e")], d, style="enhanced", new_forms=True)
+        assert valid[0]["form"] == "ridge" and valid[0]["form_reason"] == "many_series"
+
+    def test_bars_of_separate_rates_stay_bars(self):
+        cases = [(["ノルウェー", "中国", "米国"], [62, 27, 10], "EV新車販売シェア"),
+                 (["上位3社", "A社", "その他"], [60, 30, 10], "国内シェア"),
+                 (["20代", "30代", "40代"], [45, 35, 21], "カーシェア利用率")]
+        for labels, values, metric in cases:
+            d = _data(c=_cmp(labels, values, metric=metric))
+            valid, rejected = validate_panels([_panel("hbar", "c", title="題（%）")], d, style="enhanced", new_forms=True)
+            assert [p["form"] for p in valid] == ["hbar"] and not rejected, metric
+            assert "form_reason" not in valid[0] and "center" not in valid[0]
+
+    def test_a_cross_source_slope_states_no_direction(self):
+        from deep_research_tool.chartkit import facts
+        d = _data(x=_ts(["2020", "2024"], [80, 60], entity="B社", basis=["二次", "二次"],
+                        sources=[_src("e1"), _src("e2")]),
+                  same=_ts(["2020", "2024"], [80, 60], entity="C社", basis=["二次", "二次"]))
+        (p,), _ = validate_panels([_panel("line_xy", "x")], d, style="enhanced", new_forms=True)
+        assert p["form"] == "slope" and p["series"][0]["direction"] == "mixed_source"
+        record = facts.apply_facts(p, "enhanced")
+        assert record["fact_added"] == "2020→2024で80億円→60億円（出典が異なるため増減は判定しない）"
+        assert p["judgment"].endswith(f"データ: {record['fact_added']}。")
+        assert not any(w in p["judgment"] for w in ("減少", "増加", "横ばい", "-25%"))
+        # one source: judged, as before
+        (p,), _ = validate_panels([_panel("line_xy", "same")], d, style="enhanced", new_forms=True)
+        assert p["series"][0]["direction"] == "down"
+        assert facts.apply_facts(p, "enhanced")["fact_added"] == "2020→2024で80億円→60億円（減少、-25%）"
+
     @pytest.mark.parametrize("style, new_forms", [("enhanced", False), ("classic", True), ("classic", False),
                                                   (None, True), (None, False)])
     def test_off_is_today(self, style, new_forms):
@@ -759,7 +947,7 @@ class TestCatalogPrompt:
         hinted = {it["name"]: it for it in cat.catalog_for_prompt(forms=True)}
         assert hinted["E1 売上高"]["forms"][:3] == ["line_xy", "bar", "ridge"]
         assert {hinted[f"E{e} 売上高"]["ridge_group"] for e in (1, 2, 3)} == {"r1"}
-        assert hinted["Z社 生産量"]["forms"] == ["slope", "stacked_bar", "stacked_hbar"]
+        assert hinted["Z社 生産量"]["forms"] == ["slope", "bar", "stacked_bar", "stacked_hbar"]
         assert "donut" in hinted["国内シェア 2024（単一出典）"]["forms"]
         assert "donut" not in hinted["国内シェア 2024"]["forms"]          # two sources
         assert all("values" not in it for it in hinted.values())
@@ -825,6 +1013,31 @@ class TestDataLayer:
         assert forms.gate_donut(data, [key]) is None
         assert forms.gate_donut(data, [parent_key]) == "sum_off"
         assert forms.candidate_counts(data)["donut"] == 1
+
+    def test_computed_shares_are_not_a_composition_a_source_reports(self):
+        # part / total x 100 worked out by the program (is_derived), filed
+        # under the parts' page: no source states these shares
+        derived = [_dp(e, "国内シェア", 2024, v, "%", FIRM, is_derived=True, raw_text="A / total")
+                   for e, v in (("A社", 50.0), ("B社", 30.0), ("C社", 20.0))]
+        cat = _build(derived, new_forms=True)
+        data = cat.to_data(extended=True)
+        (key,) = [k for k, s in cat.series.items() if s.kind == "comparison"]
+        assert cat.series[key].basis == ["導出"] * 3 and cat.stats["single_source_composition"] == 0
+        assert forms.gate_donut(data, [key]) == "derived_values"
+        assert forms.candidate_counts(data)["donut"] == 0
+        panel = {"id": "p", "form": "hbar", "title": "国内シェア（%）", "labels_ref": cat.series[key].labels_ref,
+                 "series": [{"name": "国内シェア 2024", "values_ref": key, "role": "emphasis"}],
+                 "caption": "出所", "judgment": "見る。"}
+        valid, _ = validate_panels([panel], data, style="enhanced", new_forms=True)
+        assert valid[0]["form"] == "hbar" and "form_reason" not in valid[0]
+        valid, _ = validate_panels([dict(panel, form="donut")], data, style="enhanced", new_forms=True)
+        assert valid[0]["form"] == "hbar" and valid[0]["form_reason"] == "donut_unfit:derived_values"
+        # computed rows next to another page's reported ones never make a
+        # single-source whole (here the firm's page would otherwise be one)
+        mixed = derived + [_dp(e, "国内シェア", 2024, v, "%", GOV, evidence_id="ev_gov")
+                           for e, v in (("A社", 48.0), ("B社", 29.0))]
+        cat = _build(mixed, new_forms=True)
+        assert cat.stats["single_source_composition"] == 0 and not any(k.endswith("s") for k in cat.series)
 
     def test_nothing_is_added_when_the_comparison_is_the_set(self):
         pts = [_dp(e, "国内シェア", 2024, v, "%", FIRM, evidence_id="ev_firm")
@@ -933,6 +1146,11 @@ class TestSwitch:
             return seen, res.output
         seen, out = run()
         assert seen["chart_new_forms"] is True and "new forms on" in out
+        # classic has no new forms: the summary does not say they are on
+        seen, out = run("--chart-style", "classic")
+        assert seen["chart_new_forms"] is True and "classic, max" in out and "new forms" not in out
+        seen, out = run("--chart-style", "classic", "--no-chart-new-forms")
+        assert "new forms" not in out
         seen, out = run("--no-chart-new-forms")
         assert seen["chart_new_forms"] is False and "new forms off" in out
         assert run("--chart-new-forms")[0]["chart_new_forms"] is True

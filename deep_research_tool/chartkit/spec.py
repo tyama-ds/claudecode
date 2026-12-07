@@ -713,9 +713,12 @@ def validate_panels(panels: List[Dict[str, Any]], data: Dict[str, Any],
                 requested, pid = p.get("form"), p.get("id")
                 keys = [s["values_ref"] for s in (p.get("series") or [])
                         if isinstance(s, dict) and isinstance(s.get("values_ref"), str)]
+                emphasis = [s.get("values_ref") for s in (p.get("series") or [])
+                            if isinstance(s, dict) and s.get("role") == "emphasis"]
                 final, why, fail = stage1.choose_form(
                     requested, keys, data, bool(p.get("highlight")),
-                    f"{p.get('caption') or ''}{p.get('judgment') or ''}")
+                    " ".join(str(p.get(k) or "") for k in ("title", "caption", "judgment")),
+                    emphasis=emphasis[0] if len(emphasis) == 1 else None)
                 if fail:
                     raise SpecError(f"{pid}: {requested} の条件を満たしません（{fail}）")
                 if final != requested:

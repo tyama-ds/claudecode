@@ -1060,12 +1060,78 @@ def _value_axis_like_line(ax, lo: float, hi: float) -> None:
         ax.set_ylim(bottom=_line_floor(lo, hi))
 
 
-def _period_ticks(ax, x: List[float], labels: List[Any], size: float) -> None:
+def _plain_value_ticks(ax, L: Dict[str, Any]) -> None:
+    """The existing line's value axis text: plain numbers with thousands
+    separators and the decimals the tick step needs (matplotlib's own
+    formatter printed '1.0 … 2.5' under a small '1e6')."""
+    import matplotlib.ticker as mticker
+    ax.yaxis.set_major_formatter(mticker.FuncFormatter(_step_formatter(ax.yaxis)))
+    ax.tick_params(axis="y", labelsize=L["tick"])
+
+
+def _period_ticks(ax, x: List[float], labels: List[Any], size: float, k: Optional[int] = None) -> None:
     """Ticks at the plotted positions, the text is the period label; only
     every k-th label from the first is printed (at most 8)."""
-    k = max(1, math.ceil(len(labels) / 8))
+    k = k or max(1, math.ceil(len(labels) / 8))
     ax.set_xticks([x[j] for j in range(0, len(labels), k)])
     ax.set_xticklabels([str(labels[j]) for j in range(0, len(labels), k)], fontsize=size)
+
+
+# neighbouring period labels: the space kept between them when they are
+# thinned, and the space below which the layout facts count them as run
+# together ('2019-012019-10'); both in units of the tick font size
+_TICK_GAP_FIT = 0.4
+_TICK_GAP_QA = 0.25
+
+
+def _tick_gaps(ax, renderer) -> List[float]:
+    """Horizontal space (px) between neighbouring drawn x tick labels."""
+    boxes = [t.get_window_extent(renderer=renderer) for t in _shown_ticks(ax.xaxis, ax.get_xlim())]
+    return [b.x0 - a.x1 for a, b in zip(boxes, boxes[1:])]
+
+
+def _fit_period_ticks(fig, ax, x: List[float], labels: List[Any], size: float, renderer) -> None:
+    """Thin the period labels further (every k-th from the first, k one
+    larger at a time) until neighbours are a clear space apart in the
+    final layout: 72 months under a narrow plot printed '2019-012019-10'."""
+    k = max(1, math.ceil(len(labels) / 8))
+    need = _TICK_GAP_FIT * size * fig.dpi / 72.0
+    while k < len(labels):
+        gaps = _tick_gaps(ax, renderer)
+        if not gaps or min(gaps) >= need:
+            return
+        k += 1
+        _period_ticks(ax, x, labels, size, k)
+        fig.canvas.draw()
+
+
+# a Latin word or a number longer than this may be cut by a line break
+# (a URL); shorter ones set the narrowest line of their label
+_WORD_KEPT = 24
+
+
+def _word_floor(text: str) -> int:
+    """Length of the longest Latin word / number in the text (at most
+    ``_WORD_KEPT``): a line at least this wide never cuts one."""
+    words = [len(m.group()) for m in _TOKEN.finditer(str(text)) if m.group()[0].isascii() and m.group()[0].isalnum()]
+    return min(_WORD_KEPT, max(words or [0]))
+
+
+def _wrap_to_fit(artist, text: str, widths, fits) -> bool:
+    """Set ``text`` wrapped at the first of ``widths`` (characters per
+    line) for which ``fits()`` holds; the last one stays when none does.
+    The fit is measured, not counted: half-width Latin text takes about
+    half the room of the same number of kana / kanji."""
+    last = None
+    for w in widths:
+        wrapped = _wrap(text, w)
+        if wrapped == last:
+            continue
+        artist.set_text(wrapped)
+        last = wrapped
+        if fits():
+            return True
+    return False
 
 
 def _two_ticks(lo: float, hi: float) -> List[float]:
@@ -1107,26 +1173,40 @@ def _draw_donut(fig, panel, L, unit, forecast):
         ax.set_xlim(-half_w, half_w); ax.set_ylim(-1.3, 1.3)
         unit_px = box.height / 2.6
         per_line = max(6, int((half_w - 1.2) * unit_px / (L["value"] * fig.dpi / 72.0)))
+        room = (half_w - 1.12) * unit_px - 4          # px from a label's anchor to the image edge
         sides: Dict[int, List[Any]] = {1: [], -1: []}
         for j, w in enumerate(wedges):
-            if vals[j] <= 0:
-                continue
+            # (a slice of 0 has no area but is still named: 'C社 0%' at its
+            # place on the ring, tied to it by a thin line)
             ang = math.radians((w.theta1 + w.theta2) / 2)
             side = 1 if math.cos(ang) >= 0 else -1
-            t = ax.text(0, 0, _wrap(f"{panel['labels'][j]} {_fmt(vals[j], unit)}", per_line),
-                        ha="left" if side > 0 else "right", va="center", fontsize=L["value"], color=INK)
-            sides[side].append((t, ang))
+            t = ax.text(0, 0, "", ha="left" if side > 0 else "right", va="center", fontsize=L["value"],
+                        color=INK)
+            text = f"{panel['labels'][j]} {_fmt(vals[j], unit)}"
+            # as wide as the side room allows (measured), never cutting a
+            # Latin word that has room; the counted width when nothing fits
+            floor = max(per_line, _word_floor(text))
+            if not _wrap_to_fit(t, text, range(2 * per_line, floor - 1, -1),
+                                lambda: t.get_window_extent(renderer=renderer).width <= room):
+                t.set_text(_wrap(text, per_line))
+            sides[side].append((t, ang, vals[j] <= 0))
         for side, items in sides.items():
             if not items:
                 continue
-            want = [1.12 * math.sin(a) for _t, a in items]
-            high = [t.get_window_extent(renderer=renderer).height / unit_px for t, _a in items]
+            want = [1.12 * math.sin(a) for _t, a, _z in items]
+            high = [t.get_window_extent(renderer=renderer).height / unit_px for t, _a, _z in items]
             ys = _spread(want, high, -1.28, 1.28, gap=0.02)
-            for (t, ang), y0, y in zip(items, want, ys):
-                # a label moved up or down stays outside the ring
-                x = side * max(abs(1.12 * math.cos(ang)), math.sqrt(max(0.0, 1.12 ** 2 - y * y)))
+            for (t, ang, zero), y0, y, h in zip(items, want, ys, high):
+                # a label moved up or down stays outside the ring — and so
+                # does every line of it: the corner nearest the ring's centre
+                # is kept clear too (a tall label near the top or the bottom
+                # printed its first lines over the ring)
+                near = max(0.0, abs(y) - h / 2)
+                x0 = abs(1.12 * math.cos(ang))
+                x = side * max(x0, math.sqrt(max(0.0, 1.12 ** 2 - y * y)),
+                               math.sqrt(max(0.0, 1.05 ** 2 - near * near)))
                 t.set_position((x, y))
-                if abs(y - y0) > 0.04:
+                if zero or abs(y - y0) > 0.04 or abs(x) - x0 > 0.15:
                     ax.plot([1.01 * math.cos(ang), x - side * 0.02], [1.01 * math.sin(ang), y],
                             color="#b9b8b1", linewidth=0.6, zorder=1)
     return [ax], [], place, (0.0, sum(vals))
@@ -1151,21 +1231,34 @@ def _draw_slope(fig, panel, L, unit, forecast, fmt):
     ax.set_xticks([0, 1]); ax.set_xticklabels([str(l) for l in panel["labels"]], fontsize=L["tick"])
     ax.set_ylabel(unit)
     _value_axis_like_line(ax, lo, hi)
+    _plain_value_ticks(ax, L)
     ax.grid(axis="y", color=GRID)
     ax.set_axisbelow(True)
 
     def place(renderer):
         # right labels ('name value') wrap until they fit the image (with
-        # the room a moved label needs)
+        # the room a moved label needs). Each label on its own, by its
+        # measured width, and not narrower than its longest Latin word
+        # ('Internatio / nal' was cut when a long kana name shared the chart)
         room = fig.bbox.x1 - 4 - 13 * fig.dpi / 72.0
-        per_line = 14
-        while True:
+
+        def wrap_all(cut_words: bool) -> float:
             for s, _l, r, value in ends:
-                r.set_text(_wrap(f"{s.get('name', '')} {value}", per_line))
-            if per_line <= 6 or max(r.get_window_extent(renderer=renderer).x1
-                                    for _s, _l, r, _v in ends) <= room:
-                break
-            per_line -= 2
+                text = f"{s.get('name', '')} {value}"
+                floor = 6 if cut_words else max(6, _word_floor(text))
+                widths = list(range(28, floor - 1, -2))
+                _wrap_to_fit(r, text, widths + [floor] * (widths[-1:] != [floor]),
+                             lambda: r.get_window_extent(renderer=renderer).x1 <= room)
+            return max(r.get_window_extent(renderer=renderer).x1 for _s, _l, r, _v in ends) - room
+        over = wrap_all(False)
+        if over > 0:
+            # a word wider than the room: the lines give way (the right
+            # end moves left, to the middle of the plot at most) …
+            width = ax.get_window_extent(renderer=renderer).width
+            at = width * 1.6 / 2.2 - over - 2          # px from the plot's left edge to the right end
+            ax.set_xlim(-0.6, 2.6 if at <= 0 else min(2.6, max(1.6, 1.6 * width / at - 0.6)))
+            if wrap_all(False) > 0:
+                wrap_all(True)                       # … and only then is a word cut
         # labels of close ends are spread to a minimum gap (none is dropped)
         box = ax.get_window_extent(renderer=renderer)
         for k in (1, 2):
@@ -1224,6 +1317,7 @@ def _draw_line_period(fig, panel, L, unit, forecast, fmt):
     _period_ticks(ax, x, panel["labels"], L["tick"])
     ax.set_ylabel(unit)
     _value_axis_like_line(ax, *_value_range(series, False))
+    _plain_value_ticks(ax, L)
     ax.grid(axis="y", color=GRID)
     ax.set_axisbelow(True)
     ranked = sorted(labels, key=lambda t: 0 if id(t) in protected else 1)
@@ -1328,12 +1422,12 @@ def _render_new_form(panel: Dict[str, Any], path: Path, form: str, L: Dict[str, 
             plot_h, kw = (lambda overhead: 2.3 + 0.12 * n), dict(ticks_in=0.4, fit_right=False)
         elif form == "line_period":
             axes, handles, place, value_lim = _draw_line_period(fig, panel, L, unit, forecast, fmt)
-            plot_h, kw = (lambda overhead: 2.5), {}
+            plot_h, kw = (lambda overhead: 2.5), dict(period_axis=axes[-1])
         else:
             axes, handles, place, value_lim = _draw_ridge(fig, panel, L, unit, forecast, fmt)
             # a band shrinks before the chart grows past a page (10.5 in)
             plot_h = lambda overhead: n * min(0.95, max(0.55, (10.5 - overhead) / n))  # noqa: E731
-            kw = dict(right=0.9, top_extra=0.2, hspace=0.14)
+            kw = dict(right=0.9, top_extra=0.2, hspace=0.14, period_axis=axes[-1])
         return _finish_new(fig, axes, panel, path, L, dpi, qa, embed_text, handles, forecast, plot_h, place,
                            value_lim, **kw)
     except Exception:
@@ -1343,7 +1437,8 @@ def _render_new_form(panel: Dict[str, Any], path: Path, form: str, L: Dict[str, 
 
 def _finish_new(fig, axes, panel, path, L, dpi, qa, embed_text, handles, forecast, plot_h, place, value_lim,
                 ticks_in: float = 0.45, left: float = 0.12, right: float = 0.98, top_extra: float = 0.0,
-                hspace: Optional[float] = None, line: bool = True, fit_right: bool = True) -> Path:
+                hspace: Optional[float] = None, line: bool = True, fit_right: bool = True,
+                period_axis=None) -> Path:
     """The shared tail of the stage-1 forms. Top-down in inches: title,
     plot (``plot_h(overhead)``), tick labels, legend with the encoding
     notes, the panel's own notes, caption, judgment. Then the labels are
@@ -1432,6 +1527,9 @@ def _finish_new(fig, axes, panel, path, L, dpi, qa, embed_text, handles, forecas
             fig.subplots_adjust(right=max(fig.subplotpars.left + 0.3, fig.subplotpars.right
                                           - over / fig.bbox.width))
             fig.canvas.draw()
+    if period_axis is not None:
+        # period labels: thinned once the plot has its final width
+        _fit_period_ticks(fig, period_axis, [float(v) for v in panel["x"]], panel["labels"], L["tick"], renderer)
     if qa is not None:
         qa.update(_facts_new(fig, axes, title, value_lim, dpi or L["dpi"]))
     path = Path(path)
@@ -1452,9 +1550,12 @@ def _facts_new(fig, axes, title, value_lim, dpi: int) -> Dict[str, Any]:
                    if _overlaps(boxes[i], boxes[j], pad=-1.0))
     xt = [_shown_ticks(ax.xaxis, ax.get_xlim()) for ax in axes]
     yt = [_shown_ticks(ax.yaxis, ax.get_ylim()) for ax in axes]
+    # neighbours closer than a quarter of the font size read as one string
+    # ('2019-012019-10'): counted, not only boxes that cross
     tick_overlaps = sum(1 for ticks in xt for a, b in zip(ticks, ticks[1:])
                         if _overlaps(a.get_window_extent(renderer=renderer),
-                                     b.get_window_extent(renderer=renderer), pad=-1.0))
+                                     b.get_window_extent(renderer=renderer),
+                                     pad=_TICK_GAP_QA * a.get_fontsize() * fig.dpi / 72.0))
     ticks = [t for group in xt + yt for t in group]
     texts = list(fig.texts) + labels + ticks + [ax.yaxis.label for ax in axes if ax.yaxis.label.get_text()]
     for leg in fig.legends:

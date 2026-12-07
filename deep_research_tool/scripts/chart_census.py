@@ -122,7 +122,7 @@ def census_chapter(data: Dict[str, Any]) -> Dict[str, int]:
 def census_stage1(data: Dict[str, Any]) -> Dict[str, int]:
     """How many series of one chapter's catalog pass the real gates of
     the enhanced style's new forms (donut, slope, line_period; ridge:
-    groups). Needs a catalog written with the new forms on (it carries
+    sets of series a panel takes 3-8 of). Needs a catalog written with the new forms on (it carries
     the metric keys); the chart step writes the same counts to
     chart_yield.json as ``candidates``."""
     from ..chartkit import forms

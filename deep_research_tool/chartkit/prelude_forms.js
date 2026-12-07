@@ -91,10 +91,27 @@ function cut(x, name, tail, room) {
   while (name.length > 1 && x.measureText(name + '…' + tail).width > room) name = name.slice(0, -1);
   return name + '…' + tail;
 }
+// a cut name is still readable on the page: while any name of the panel is
+// cut, the full names are listed in the legend box, in the drawn order
+function fullNames(c, on) {
+  const d = c.data; if (!d.$names || d.$named === on) return;
+  d.$named = on;
+  const lg = document.getElementById(d.$lg); if (lg) lg.innerHTML = (on ? d.$names : []).concat(d.$items).join('');
+}
+// ridge: the first and last round number inside the range, as the PNG's
+// _two_ticks (step = the largest of 5 / 2 / 1 x 10^n within 80% of the range)
+function twoTicks(lo, hi) {
+  const span = hi - lo, base = Math.pow(10, Math.floor(Math.log10(span * 0.8)));
+  const step = ([5, 2, 1].find(m => m * base <= span * 0.8) || 1) * base;
+  const at = (k) => Number((k * step).toPrecision(12));
+  const first = at(Math.ceil(lo / step - 1e-9)), last = at(Math.floor(hi / step + 1e-9));
+  return last <= first ? [first] : [first, last];
+}
 // slope: the value at the left end, "name value" at the right end; labels
 // that would touch are moved apart (none is left out)
 const endLabels = { id: 'ends', afterDatasetsDraw(c) {
   const x = c.ctx, area = c.chartArea, gap = 14; x.save(); x.font = '11px sans-serif'; x.textBaseline = 'middle';
+  let short = false;
   [0, 1].forEach(side => {
     const rows = c.data.datasets.map((ds, i) => { const el = c.getDatasetMeta(i).data[side];
       return { ds, x: el.x, y: el.y, text: ds.fmt(ds.data[side]) }; })
@@ -107,20 +124,27 @@ const endLabels = { id: 'ends', afterDatasetsDraw(c) {
     rows.forEach(r => {
       x.textAlign = side ? 'left' : 'right'; x.fillStyle = r.ds.borderColor;
       x.font = (r.ds.role === 'emphasis' ? '600 ' : '') + '11px sans-serif';
+      const full = r.ds.label + ' ' + r.ds.fmt(r.ds.data[1]);
       const t = side ? cut(x, r.ds.label, ' ' + r.ds.fmt(r.ds.data[1]), c.width - r.x - 12) : r.text;
+      if (side && t !== full) short = true;
       x.fillText(t, r.x + (side ? 10 : -10), r.y);
     });
   }); x.restore();
+  fullNames(c, short);
 }};
 // ridge: the series name at the right of its band (never on the line), the zero line
 const bandNames = { id: 'bands', afterDatasetsDraw(c) {
   const x = c.ctx, area = c.chartArea; x.save(); x.textBaseline = 'middle'; x.textAlign = 'left';
+  let short = false;
   c.data.datasets.forEach((ds, i) => { const sc = c.scales['y' + i];
     if (c.$zero) { const y0 = sc.getPixelForValue(0); x.strokeStyle = grid; x.lineWidth = 1; x.beginPath();
       x.moveTo(area.left, y0); x.lineTo(area.right, y0); x.stroke(); }
     x.font = (ds.role === 'emphasis' ? '600 ' : '') + '12px sans-serif'; x.fillStyle = ds.borderColor;
-    x.fillText(cut(x, ds.label, '', c.width - area.right - 10), area.right + 8, (sc.top + sc.bottom) / 2);
+    const t = cut(x, ds.label, '', c.width - area.right - 10);
+    if (t !== ds.label) short = true;
+    x.fillText(t, area.right + 8, (sc.top + sc.bottom) / 2);
   }); x.restore();
+  fullNames(c, short);
 }};
 
 function renderPanel1(p) {
@@ -129,7 +153,7 @@ function renderPanel1(p) {
   const options = { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } } };
   const valueAxis = { beginAtZero: lineFromZero(p), grace: '5%', grid: { color: grid }, border: { display: false },
     title: { display: !!p.unit, text: p.unit } };
-  let type = 'line', data, plugins = [], items = [];
+  let type = 'line', data, plugins = [], items = [], names = null;
   if (p.form === 'donut') {
     const s = p.series[0], fc = forecastOf(s), colors = p.labels.map((_, i) => CAT[i % CAT.length]);
     type = 'doughnut';
@@ -144,6 +168,9 @@ function renderPanel1(p) {
     options.scales = { x: { type: 'category', offset: true, grid: { display: false } }, y: valueAxis };
     options.layout = { padding: { right: nameRoom } };
     plugins = [endLabels];
+    // (listed only while a name is cut; the value tells same-coloured lines apart)
+    names = ['<span>右端の値が大きい順：</span>'].concat(data.datasets.slice().sort((a, b) => b.data[1] - a.data[1])
+      .map(d => swatch(d.borderColor, d.label + ' ' + fmt(d.data[1]))));
   } else if (p.form === 'line_period') {
     const colors = seriesColors(p), several = p.series.length > 1, r = p.x.length > 24 ? 3 : 5;
     data = { datasets: p.series.map((s, i) => lineSet(s, i, colors[i],
@@ -160,22 +187,28 @@ function renderPanel1(p) {
       { yAxisID: 'y' + i, backgroundColor: tint(colors[i], 0.15), fill: p.fill ? { value: 0 } : false })) };
     options.scales = { x: periodScale(p) };
     // (stacked scales are laid out bottom-up: the last series is added first)
-    // two ticks per band, the upper one clear of the band above
-    const [lo, hi] = p.y_range, twoTicks = axis => {
-      const t = axis.ticks.filter(k => k.value <= hi - 0.15 * (hi - lo));
-      axis.ticks = t.length > 2 ? [t[0], t[t.length - 1]] : t; };
+    // two ticks per band, the same on every band. The bands touch: when the
+    // upper tick of one band and the lower tick of the band above would
+    // print on each other, the upper text goes below its line and the lower
+    // text above it (a two-line label with one empty line)
+    const [lo, hi] = p.y_range, marks = twoTicks(lo, hi);
+    const close = marks.length > 1 && (marks[0] - lo + hi - marks[1]) / (hi - lo) < 0.2;
+    const tickText = v => !close ? num(v) : v === marks[0] ? [num(v), ''] : ['', num(v)];
     for (let i = p.series.length - 1; i >= 0; i--) options.scales['y' + i] = { stack: 'bands', stackWeight: 1, min: lo, max: hi,
-      grid: { color: grid }, border: { display: false }, afterBuildTicks: twoTicks,
-      ticks: { includeBounds: false, maxTicksLimit: 4, callback: v => num(v) } };
+      grid: { color: grid }, border: { display: false },
+      afterBuildTicks: axis => { axis.ticks = marks.map(v => ({ value: v })); },
+      ticks: { autoSkip: false, callback: tickText } };
     options.layout = { padding: { right: nameRoom } };
     options.plugins.tooltip = periodTitle(p);
     plugins = [bandNames];
+    names = ['<span>帯は上から順：</span>'].concat(data.datasets.map(d => swatch(d.legendColor, d.label)));
     if (p.unit) items = ['<span>単位：' + esc(p.unit) + '</span>'];
   } else {
     throw new Error('この形式は描画できません（' + p.form + '）');
   }
+  buildLegend1(p, items, p.form !== 'donut');
+  if (names) Object.assign(data, { $names: names, $items: items, $lg: 'lg_' + p.id });
   const chart = new Chart(document.getElementById('cv_' + p.id), { type, data, options, plugins });
   chart.$unit = p.unit; chart.$center = p.center; chart.$zero = p.form === 'ridge' && p.y_range[0] < 0;
-  buildLegend1(p, items, p.form !== 'donut');
 }
 SPEC1.forEach(p => { try { renderPanel1(p); } catch (e) { console.error('panel ' + p.id, e); } });

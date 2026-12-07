@@ -122,6 +122,9 @@ def panel_facts(panel: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "kind": "time" if time else "comparison",
         "unit": unit,
+        # a slope whose two points come from different sources: the chart
+        # does not judge the change, so the sentence does not either
+        "not_judged": panel.get("form") == "slope" and series[0].get("direction") == "mixed_source",
         "points": pts,
         "forecast": {l for l, _v, f in raw if f},
         "first": first, "last": last,
@@ -224,6 +227,8 @@ def fact_sentence(facts: Dict[str, Any]) -> str:
     if facts.get("kind") == "time":
         (fl, fv), (ll, lv) = facts["first"], facts["last"]
         fl, ll = mark(fl), mark(ll)
+        if facts.get("not_judged"):
+            return f"{fl}→{ll}で{_fmt(fv, unit)}→{_fmt(lv, unit)}（出典が異なるため増減は判定しない）"
         if "位" in unit:                         # a rank: a smaller number is a rise
             word = {"up": "順位を下げた", "down": "順位を上げた", "flat": "ほぼ同じ順位"}[facts["direction"]]
             return f"{fl}→{ll}で{_fmt(fv, unit)}→{_fmt(lv, unit)}（{word}）"

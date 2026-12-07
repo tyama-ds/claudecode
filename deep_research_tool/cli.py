@@ -58,9 +58,10 @@ def print_config_summary(config: Config):
     if config.report.auto_figures:
         rp = config.report
         total = rp.chart_max_total or "unlimited"
-        new_forms = "on" if getattr(rp, "chart_new_forms", True) else "off"
-        table.add_row("Charts", f"{rp.chart_style}, max {rp.chart_max_per_section}/chapter, "
-                                f"{total} in total, new forms {new_forms}")
+        charts = f"{rp.chart_style}, max {rp.chart_max_per_section}/chapter, {total} in total"
+        if rp.chart_style == "enhanced":            # the new forms exist for this style only
+            charts += f", new forms {'on' if getattr(rp, 'chart_new_forms', True) else 'off'}"
+        table.add_row("Charts", charts)
 
     console.print(table)
     console.print()

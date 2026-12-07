@@ -14,6 +14,10 @@ at gaps; direction, y_range, fill, center and notes written by the spec).
   long Japanese names still fit
 - classic refuses the four forms; the existing forms never take the new
   code path
+- review fixes: the value axis of slope / line_period prints plain numbers
+  with separators (no '1e6'); a donut slice of 0 is still named; period
+  labels never run together (and the layout facts count it when they do);
+  a donut label never covers the ring; a Latin word is not cut in a label
 No paid API, no network.
 """
 
@@ -199,6 +203,58 @@ def _markers(ax):
     return [ln for ln in ax.lines if ln.get_linestyle() == "None" and ln.get_marker() not in ("", "None", None)]
 
 
+def _y_ticks(ax):
+    lo, hi = ax.get_ylim()
+    return [t.get_text() for loc, t in zip(ax.get_yticks(), ax.get_yticklabels()) if lo <= loc <= hi]
+
+
+def _x_tick_gaps(fig, ax):
+    """Horizontal space (px) between neighbouring printed x tick labels."""
+    renderer = fig._get_renderer()
+    boxes = [t.get_window_extent(renderer=renderer) for t in ax.get_xticklabels()
+             if t.get_visible() and t.get_text()]
+    assert len(boxes) > 1
+    return [b.x0 - a.x1 for a, b in zip(boxes, boxes[1:])]
+
+
+def _months(n, k, value=lambda m, i: round(40 + 20 * i + 10 * math.sin(m / 6 + i), 1), form="line_period"):
+    panel = {"id": f"s1_{form}_{n}", "form": form, "title": "月次の推移", "unit": "千台", "caption": "c",
+             "judgment": "j", "labels": [f"{2019 + m // 12}-{m % 12 + 1:02d}" for m in range(n)],
+             "x": [2019 + m / 12 for m in range(n)], "notes": [],
+             "series": [{"name": f"{'ABCDEFGH'[i]}社", "role": "emphasis" if i == 0 else "context",
+                         "values": [value(m, i) for m in range(n)], "basis": ["公表"] * n, "sources": _src(n)}
+                        for i in range(k)]}
+    if form == "ridge":
+        top = max(v for s in panel["series"] for v in s["values"])
+        panel.update(y_range=[0.0, top * 1.3], fill=True)
+    return panel
+
+
+def _words_kept(fig, names):
+    """Every printed label line is made of whole words of its name (no
+    'Internatio / nal')."""
+    words = {w for name in names for w in name.split()}
+    for t in fig.axes[0].texts:
+        for line in t.get_text().split("\n"):
+            for w in line.split():
+                assert w in words or not any(c.isalpha() and c.isascii() for c in w), (w, t.get_text())
+
+
+def _nearest_to_centre(fig, text):
+    """Distance (ring radii) from the donut's centre to the nearest point
+    of a label's box."""
+    ax = fig.axes[0]
+    box = text.get_window_extent(renderer=fig._get_renderer()).transformed(ax.transData.inverted())
+    dx = max(box.x0, -box.x1, 0.0)
+    dy = max(box.y0, -box.y1, 0.0)
+    return math.hypot(dx, dy)
+
+
+LONG_LATIN = ["International Business Machines Corporation (IBM) and subsidiaries",
+              "Microsoft Corporation Cloud and AI division", "Amazon Web Services Incorporated",
+              "Cloud Infrastructure", "Alphabet Incorporated Google Cloud Platform", "Other vendors"]
+
+
 def _hollow_points(ax):
     return sorted((float(x), float(y)) for ln in _markers(ax) if to_hex(ln.get_markerfacecolor()) == "#ffffff"
                   for x, y in zip(ln.get_xdata(), ln.get_ydata()))
@@ -288,13 +344,79 @@ class TestDonut:
         y0, y1 = ax.get_ylim()
         assert (x1 - x0) / box.width == pytest.approx((y1 - y0) / box.height, rel=1e-6)
 
-    def test_a_zero_slice_is_drawn_without_a_label(self, draw):
-        panel = donut()
+    def test_a_zero_slice_is_still_named(self, draw):
+        # (changed by the review: the label used to be left out, so the PNG
+        # dropped an item the source lists and the HTML legend names)
+        panel = dict(donut(), center=None)
         panel["series"][0]["values"] = [60.0, 40.0, 0, 0.0]
         fig, qa, _ = draw(panel)
         _clean(qa)
-        assert len(fig.axes[0].patches) == 4
-        assert not any("C社" in t.get_text() for t in fig.axes[0].texts)
+        ax = fig.axes[0]
+        assert len(ax.patches) == 4
+        texts = {t.get_text(): t for t in ax.texts if t.get_text()}
+        assert set(texts) == {"A社 60%", "B社 40%", "C社 0%", "その他 0%"}
+        # each of the two is tied to its place on the ring by a thin line
+        ties = [ln for ln in ax.lines if to_hex(ln.get_color()) == "#b9b8b1"]
+        assert len(ties) == 2
+        for ln in ties:
+            assert math.hypot(ln.get_xdata()[0], ln.get_ydata()[0]) == pytest.approx(1.01)
+        assert all(_nearest_to_centre(fig, t) > 1.0 for t in texts.values())
+
+    def test_a_zero_slice_between_two_others(self, draw):
+        panel = dict(donut(), labels=["石炭", "原子力", "再エネ", "ガス"], center=None)
+        panel["series"][0]["values"] = [55, 0, 25, 20]
+        fig, qa, _ = draw(panel)
+        _clean(qa)
+        zero = next(t for t in fig.axes[0].texts if t.get_text() == "原子力 0%")
+        # at the seam between 石炭 and 再エネ (55% clockwise from the top)
+        seam = math.radians(90 - 0.55 * 360)
+        x, y = zero.get_position()
+        assert math.atan2(y, x) == pytest.approx(math.atan2(math.sin(seam), math.cos(seam)), abs=0.2)
+
+    def test_a_tall_label_never_covers_the_ring(self, draw):
+        for values in ([40, 30, 20, 10], [30, 20, 15, 13, 12, 10]):
+            names = LONG_LATIN[:3] + LONG_LATIN[-1:] if len(values) == 4 else LONG_LATIN
+            panel = dict(donut(), labels=names, center=None)
+            panel["series"][0].update(values=values, basis=["公表"] * len(values), sources=_src(len(values)))
+            fig, qa, _ = draw(panel)
+            _clean(qa)
+            for t in fig.axes[0].texts:
+                assert _nearest_to_centre(fig, t) >= 1.02, t.get_text()
+        # five lines at the bottom (the label's centre alone used to be kept clear)
+        tall = ["International Business Machines Corporation (IBM) and its consolidated subsidiaries worldwide",
+                "Microsoft Corporation Cloud and AI division including LinkedIn and GitHub and Nuance "
+                "Communications", "Amazon Web Services Incorporated and affiliated companies in North America "
+                "and Europe", "産業用ロボット・自動化機器事業およびその関連サービスならびに保守点検事業（国内および海外向けを含む）"]
+        panel = dict(donut(), labels=tall, center=None)
+        panel["series"][0]["values"] = [32, 28, 10, 30]
+        fig, qa, _ = draw(panel)
+        _clean(qa)
+        assert max(t.get_text().count("\n") for t in fig.axes[0].texts) >= 4
+        for t in fig.axes[0].texts:
+            assert _nearest_to_centre(fig, t) >= 1.02, t.get_text()
+
+    def test_a_latin_word_is_not_cut(self, draw):
+        names = ["Enterprise Software", "Cloud Infrastructure", "Pharmaceuticals", "Semiconductors",
+                 "Telecommunications", "Other"]
+        panel = dict(donut(), labels=names, center=None)
+        panel["series"][0].update(values=[30, 12, 20, 15, 13, 10], basis=["公表"] * 6, sources=_src(6))
+        fig, qa, _ = draw(panel)
+        _clean(qa)
+        _words_kept(fig, [f"{n} {v}%" for n, v in zip(names, [30, 12, 20, 15, 13, 10])])
+        assert "Cloud Infrastructure 12%" in [t.get_text().replace("\n", " ") for t in fig.axes[0].texts]
+        # long Latin names take the width they measure, not one kana per letter
+        panel = dict(donut(), labels=LONG_LATIN, center=None)
+        panel["series"][0].update(values=[30, 20, 15, 13, 12, 10], basis=["公表"] * 6, sources=_src(6))
+        fig, qa, _ = draw(panel)
+        _clean(qa)
+        _words_kept(fig, [f"{n} {v}%" for n, v in zip(LONG_LATIN, [30, 20, 15, 13, 12, 10])])
+        assert max(t.get_text().count("\n") for t in fig.axes[0].texts) <= 2
+
+    def test_long_japanese_names_still_wrap_inside_the_image(self, draw):
+        fig, qa, _ = draw(donut_max())
+        _clean(qa)
+        wrapped = [t.get_text() for t in fig.axes[0].texts if "\n" in t.get_text()]
+        assert wrapped and all(len(line) <= 16 for text in wrapped for line in text.split("\n"))
 
 
 class TestSlope:
@@ -366,6 +488,66 @@ class TestSlope:
         _clean(qa)
         assert _legend_texts(fig) == [SLOPE_NOTE]
 
+    def test_the_value_axis_prints_plain_numbers(self, draw):
+        panel = slope()
+        panel["unit"] = "百万円"
+        panel["series"] = panel["series"][:2]
+        panel["series"][0]["values"] = [1234567, 2345678]
+        panel["series"][1]["values"] = [1250000, 1100000]
+        fig, qa, _ = draw(panel)
+        _clean(qa)
+        ax = fig.axes[0]
+        ticks = _y_ticks(ax)
+        assert ax.yaxis.get_offset_text().get_text() == ""          # no '1e6' above the axis
+        assert len(ticks) >= 3 and all("," in t and t.replace(",", "").isdigit() for t in ticks)
+        assert "2,000,000" in ticks
+        assert {"1,234,567", "A社 2,345,678", "1,250,000", "B社 1,100,000"} == \
+            {t.get_text().replace("\n", "") for t in ax.texts if t.get_text()}
+        # thousands, and a step that needs decimals
+        panel["series"] = panel["series"][:1]
+        panel["series"][0]["values"] = [12000, 18250]
+        fig, _qa, _ = draw(panel)
+        assert "14,000" in _y_ticks(fig.axes[0])
+        panel["series"][0]["values"] = [1.25, 1.5]
+        fig, _qa, _ = draw(panel)
+        ticks = _y_ticks(fig.axes[0])
+        assert len(set(ticks)) == len(ticks) and "1.25" in ticks
+
+    NAMES = ["International Business Machines Corporation (IBM)",
+             "Microsoft Corporation Cloud and AI division incl. LinkedIn",
+             "アルファ・ホールディングス株式会社グループ全体", "株式会社エイチ・テクノロジーズ・ジャパン連結"]
+
+    def _named(self, names):
+        panel = dict(slope(), unit="%", notes=[SLOPE_NOTE])
+        values = [[20, 22], [18, 25], [15, 12], [10, 16]]
+        panel["series"] = [{"name": n, "role": "context", "direction": "up", "values": v,
+                            "basis": ["公表", "公表"], "sources": _src(2)} for n, v in zip(names, values)]
+        return panel
+
+    def test_a_latin_word_is_not_cut_beside_long_japanese_names(self, draw):
+        fig, qa, _ = draw(self._named(self.NAMES))
+        _clean(qa)
+        _words_kept(fig, [f"{n} {v}%" for n, v in zip(self.NAMES, [22, 25, 12, 16])])
+        texts = [t.get_text() for t in fig.axes[0].texts if t.get_text()]
+        assert any(t.replace("\n", " ") == "International Business Machines Corporation (IBM) 22%" for t in texts)
+        # each label wraps on its own: the Latin ones stay short stacks
+        assert max(t.count("\n") for t in texts if "Corporation" in t) <= 3
+        assert fig.axes[0].get_xlim() == (-0.6, 1.6)
+
+    def test_a_word_wider_than_the_label_room_moves_the_lines_not_the_word(self, draw):
+        names = ["Pharmaceuticalsmarketing Holdings", "B社"]
+        fig, qa, _ = draw(self._named(names))
+        _clean(qa)
+        ax = fig.axes[0]
+        _words_kept(fig, [f"{names[0]} 22%", "B社 25%"])
+        assert "Pharmaceuticalsmarketing\nHoldings 22%" in [t.get_text() for t in ax.texts]
+        lo, hi = ax.get_xlim()
+        assert lo == -0.6 and 1.6 < hi <= 2.6
+        assert list(ax.get_xticks()) == [0, 1]
+        # a URL longer than any line is still cut (and fits)
+        fig, qa, _ = draw(self._named(["https://www.example.com/a/very/long/path/to/a/page.html", "B社"]))
+        _clean(qa)
+
 
 class TestLinePeriod:
     def test_points_sit_at_x_and_ticks_show_the_labels(self, draw):
@@ -425,6 +607,36 @@ class TestLinePeriod:
         assert shown == panel["labels"][::9] and len(shown) == 8
         assert list(ax.get_xticks()) == pytest.approx(panel["x"][::9])
         assert qa["value_lim"][0] < 0                # a negative value: the axis is not pinned at 0
+
+    def test_the_value_axis_prints_plain_numbers(self, draw):
+        big = [1234567, 1300000, 1400000, 1550000, 1700000, 1800000, 1900000, 2001234]
+        panel = {"id": "s1_big", "form": "line_period", "title": "売上高（百万円）", "unit": "百万円",
+                 "caption": "c", "judgment": "j", "labels": [f"{2019 + q // 4}Q{q % 4 + 1}" for q in range(8)],
+                 "x": [2019 + q / 4 for q in range(8)], "notes": [],
+                 "series": [{"name": "A社", "role": "emphasis", "values": big, "basis": ["公表"] * 8,
+                             "sources": _src(8)}]}
+        fig, qa, _ = draw(panel)
+        _clean(qa)
+        ax = fig.axes[0]
+        ticks = _y_ticks(ax)
+        assert ax.yaxis.get_offset_text().get_text() == ""          # no '1e6' above the axis
+        assert len(ticks) >= 3 and all("," in t and t.replace(",", "").isdigit() for t in ticks)
+        assert "2,000,000" in ticks
+        panel["series"][0]["values"] = [12000 + 892 * q for q in range(8)]
+        fig, _qa, _ = draw(panel)
+        assert "14,000" in _y_ticks(fig.axes[0])
+
+    def test_72_months_under_wide_value_ticks_keep_the_labels_apart(self, draw):
+        # '1,800,000' on the value axis narrows the plot: eight labels no longer fit
+        panel = _months(72, 3, lambda m, i: round(1250000 + 200000 * i + 100000 * math.sin(m / 6 + i)))
+        fig, qa, _ = draw(panel)
+        _clean(qa)
+        ax = fig.axes[0]
+        shown = [t.get_text() for t in ax.get_xticklabels()]
+        k = panel["labels"].index(shown[1])
+        assert shown == panel["labels"][::k] and k > 9 and 6 <= len(shown) <= 8
+        assert list(ax.get_xticks()) == pytest.approx(panel["x"][::k])
+        assert min(_x_tick_gaps(fig, ax)) >= 0.4 * 8.5 * fig.dpi / 72
 
     def test_half_year_labels(self, draw):
         panel = {"id": "s1_h", "form": "line_period", "title": "受注高（億円）", "unit": "億円", "caption": "c",
@@ -497,6 +709,36 @@ class TestRidge:
             [RP.ROLE["emphasis"], RP.ROLE["context"], RP.ROLE["context"]]
         fig, _qa, _ = draw(ridge_max())
         assert [to_hex(_lines(ax)[0].get_color()) for ax in fig.axes] == RP.CAT
+
+    @pytest.mark.parametrize("n,k", [(72, 3), (64, 3), (58, 5), (72, 8)])
+    def test_many_months_never_run_together(self, draw, n, k):
+        panel = _months(n, k, form="ridge")
+        fig, qa, _ = draw(panel)
+        _clean(qa)
+        ax = fig.axes[-1]
+        shown = [t.get_text() for t in ax.get_xticklabels()]
+        step = panel["labels"].index(shown[1])
+        assert shown == panel["labels"][::step] and 6 <= len(shown) <= 8
+        assert list(ax.get_xticks()) == pytest.approx(panel["x"][::step])
+        # a clear space between neighbours (it was 0.6 px: '2019-012019-10')
+        assert min(_x_tick_gaps(fig, ax)) >= 0.4 * 8.5 * fig.dpi / 72
+        assert not any(t.get_visible() and t.get_text() for a in fig.axes[:-1] for t in a.get_xticklabels())
+
+    def test_few_periods_keep_every_label(self, draw):
+        panel = _months(8, 3, form="ridge")
+        fig, qa, _ = draw(panel)
+        _clean(qa)
+        assert [t.get_text() for t in fig.axes[-1].get_xticklabels()] == panel["labels"]
+
+    def test_the_layout_facts_count_labels_that_run_together(self, draw, monkeypatch):
+        # (with the thinning switched off the old layout comes back: the
+        # facts must report it — they counted crossing boxes only)
+        monkeypatch.setattr(RP, "_fit_period_ticks", lambda *a, **k: None, raising=False)
+        fig, qa, _ = draw(_months(72, 3, form="ridge"))
+        assert min(_x_tick_gaps(fig, fig.axes[-1])) < 2
+        assert qa["tick_overlaps"] >= 7
+        with pytest.raises(AssertionError):
+            _clean(qa)
 
     def test_eight_bands_fit_a_page_and_shrink_under_long_text(self, draw):
         panel = ridge_max()

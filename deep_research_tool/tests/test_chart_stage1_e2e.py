@@ -288,6 +288,19 @@ class TestRecording:
         assert all("forms" in it for it in cat)
         assert any(it.get("ridge_group") for it in cat)
 
+    def test_a_cross_source_slope_is_not_judged_in_the_text_either(self, run):
+        # B社: 2020 from one research firm, 2024 from another (both 二次)
+        r = run([("one", "line_xy", "B社 売上高"), ("own", "line_xy", "A社 売上高")])
+        assert r.records["s1_one"]["form"] == "slope" and r.records["s1_one"]["slope_cross_source"] == 1
+        assert forms.SLOPE_XSRC_NOTE in r.panels["s1_one"]["notes"]
+        by = {f.figure_id: f for f in r.figs}
+        for text in (by["s1_one"].caption, by["s1_one"].alt_text, r.panels["s1_one"]["judgment"]):
+            assert "2020→2024で80億円→60億円（出典が異なるため増減は判定しない）" in text
+            assert not any(w in text for w in ("減少", "増加", "横ばい", "-25%"))
+        # one source for both points: the direction is stated, as the colour shows it
+        assert r.panels["s1_own"]["series"][0]["direction"] == "up"
+        assert "2020→2024で100億円→130億円（増加、+30%）" in by["s1_own"].caption
+
     def test_a_form_asked_for_by_name_has_no_reason(self, run):
         r = run(ASKED)
         assert {pid[3:]: (p["form_requested"], p["form"], p["form_reason"]) for pid, p in r.records.items()} == \

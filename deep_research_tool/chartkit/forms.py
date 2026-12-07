@@ -31,11 +31,24 @@ FISCAL_NOTE = "会計年度ベースの期（暦年とずれる場合あり）"
 
 _PERIOD = re.compile(r"^((?:19|20)\d{2})(?:Q([1-4])|H([12])|-(0[1-9]|1[0-2]))?$")
 _PER_YEAR = {"annual": 1, "half": 2, "quarter": 4, "month": 12}
-_COMPOSITION = re.compile(r"シェア|構成比|構成割合|内訳|占有率|share|composition|breakdown|mix")
+# 'シェア' the market share — not the sharing services (カーシェア, シェアハウス)
+_COMPOSITION = re.compile(r"(?<!カー)(?<!ライド)(?<!ルーム)(?<!ワーク)(?<!タイム)(?<!サイクル)(?<!バイク)"
+                          r"シェア(?!リング|ハウス|オフィス|サイクル|ード|バイク|カー)"
+                          r"|構成比|構成割合|内訳|占有率|share(?!holder|d)|composition|breakdown|mix")
+# rates of separate groups (a usage rate by age, answers to a survey):
+# each has its own whole, whatever they add up to
 _NOT_COMPOSITION = re.compile(r"成長|前年比|前期比|増減|伸び|変化|利益率|普及率|稼働率"
-                              r"|cagr|growth|yoy|change|margin")
-# the judgment needs the lines on one plot (who overtook whom)
-_CROSSING = re.compile(r"逆転|上回|下回|抜|交差|首位|overtak|surpass|cross", re.I)
+                              r"|利用率|使用率|保有率|所有率|認知率|加入率|導入率|浸透率|採用率|実施率|達成率"
+                              r"|回答|(?<!構成)(?<!シェア)比率"
+                              r"|cagr|growth|yoy|change|margin|usage|adoption|penetration|respon[ds]")
+# a row that contains other rows (top 3 = A + B + C): not a slice
+_AGGREGATE_ROW = re.compile(r"^(?:合計|総計|総数|全体|計|total|all)$|上位\s*[0-9]+|大手\s*[0-9]+|(?<![a-z])top\s*-?\s*[0-9]+")
+# the source's own remainder row: it reported the whole
+_OTHER_ROW = re.compile(r"その他|そのほか|^他$|^others?\b|\bothers?$")
+_NOT_REPORTED = ("導出", "換算", "推定")           # a value the program worked out
+# the panel needs the lines on one plot (who overtook whom)
+_CROSSING = re.compile(r"逆転|上回|下回|抜|追い越|追越|入れ替|入れ代|順位|並ぶ|並ん|肩を並|交差|首位"
+                       r"|overtak|surpass|cross|outpac|catch(?:es|ing)? up|caught up", re.I)
 
 
 def _num(v: Any) -> bool:
@@ -80,9 +93,12 @@ def period_x(label: str) -> float:
 
 def period_axis(label_lists: List[List[str]], fill: bool) -> List[str]:
     """The common, ascending axis of several label arrays of ONE
-    granularity. ``fill`` adds the periods no series has, on the lattice
-    of the smallest step (gcd of the gaps), so a missing period shows as
-    a gap. ValueError: 'not_period', 'mixed_gran', 'axis_too_long'."""
+    granularity. ``fill`` adds the periods no series has, so a missing
+    period shows as a gap: every half-year / quarter / month between the
+    first and the last (quarters with every second one missing are not a
+    half-yearly axis), and for years the lattice of the smallest step
+    (gcd of the gaps: a five-yearly statistic stays five-yearly).
+    ValueError: 'not_period', 'mixed_gran', 'axis_too_long'."""
     grans, indices = set(), set()
     for labels in label_lists:
         for label in labels:
@@ -97,7 +113,9 @@ def period_axis(label_lists: List[List[str]], fill: bool) -> List[str]:
         return []
     axis = sorted(indices)
     if fill and len(axis) > 1:
-        step = reduce(gcd, (b - a for a, b in zip(axis, axis[1:])))
+        step = 1
+        if grans == {"annual"}:
+            step = reduce(gcd, (b - a for a, b in zip(axis, axis[1:])))
         if (axis[-1] - axis[0]) // step + 1 > MAX_AXIS:
             raise ValueError("axis_too_long")
         axis = list(range(axis[0], axis[-1] + 1, step))
@@ -133,6 +151,16 @@ def donut_tolerance(values: List[float]) -> float:
     """How far from 100 the sum may be: half a unit of the last printed
     digit per item (rounding), never more than 1.5."""
     return min(DONUT_TOL_MAX, 0.5 * len(values) * 10 ** -donut_decimals(values) + 0.05)
+
+
+def donut_sum_exact(values: List[float]) -> bool:
+    """The values add up to 100 at the precision they are written in
+    (45.2 + 30.1 + 24.7; not 62 + 27 + 10)."""
+    return round(sum(values), donut_decimals(values)) == 100
+
+
+def _norm(text: Any) -> str:
+    return unicodedata.normalize("NFKC", str(text or "")).strip().lower()
 
 
 def donut_numbers_ok(values: List[Optional[float]]) -> Optional[str]:
@@ -273,15 +301,19 @@ def _total(gate):
 
 
 @_total
-def gate_donut(data: Any, keys: Any) -> Optional[str]:
-    """One comparison in %, of one dated whole, from one source, adding
-    up to 100: None, else the first failing condition."""
+def gate_donut(data: Any, keys: Any, strict: bool = False) -> Optional[str]:
+    """One comparison in %, of one dated whole, from one source that
+    reports every value itself, adding up to 100: None, else the first
+    failing condition. ``strict`` (a donut nobody asked for, put in
+    place of bars): the source must show that the rows are one whole —
+    they add up to exactly 100 as written, or it has its own 'その他'
+    row; about 100 is not enough ('weak_evidence')."""
     rows = _rows(data, keys)
     if rows is None:
         return "unresolved"
     if len(rows) != 1:
         return "multi_series"
-    _key, d, _labels = rows[0]
+    _key, d, labels = rows[0]
     if d.get("kind") != "comparison":
         return "not_comparison"
     if d.get("year") is None:
@@ -302,6 +334,14 @@ def gate_donut(data: Any, keys: Any) -> Optional[str]:
         return "multi_source"
     if len({bool(s.get("forecast")) for s in sources}) != 1:
         return "mixed_forecast"
+    basis = d.get("basis") if isinstance(d.get("basis"), list) else []
+    if any(b in _NOT_REPORTED for b in basis):
+        return "derived_values"                     # no source states these shares
+    names = [_norm(label) for label in labels]
+    if any(_AGGREGATE_ROW.search(name) for name in names):
+        return "overlapping_rows"
+    if strict and not (donut_sum_exact(d["values"]) or any(_OTHER_ROW.search(name) for name in names)):
+        return "weak_evidence"
     return None
 
 
@@ -358,6 +398,11 @@ def gate_ridge(data: Any, keys: Any, strict: bool = False) -> Optional[str]:
         return "unresolved"
     if not RIDGE_SERIES[0] <= len(rows) <= RIDGE_SERIES[1]:
         return "series_count"
+    return _ridge_rows(rows, strict)
+
+
+def _ridge_rows(rows, strict: bool = False) -> Optional[str]:
+    """gate_ridge without the series count."""
     t = _Time(rows)
     if not t.ok:
         return "not_time"
@@ -384,21 +429,38 @@ _GATES = {"donut": gate_donut, "slope": gate_slope, "line_period": gate_line_per
 # ----------------------------------------------------------------------
 
 def ridge_groups(data: Any, keys: Any = None) -> List[List[str]]:
-    """The sets of series that may be one ridge panel (r1, r2, … in this
-    order): time series of one metric, base unit, granularity and
-    display unit, 3-8 of them, passing the gate."""
+    """The sets of series a ridge panel may be made of (r1, r2, … in
+    this order): time series of one metric, base unit, granularity and
+    display unit that can each be a band (3 periods, not isolated dots)
+    and pass the gate together. A series that cannot (two points among
+    six-year series) is left out; it does not cost the others the form.
+    A set may have more than 8 members: every 3-8 of them pass the gate,
+    and a panel takes 3-8 (the gate refuses more)."""
     groups: Dict[Tuple[str, str, str, str], List[str]] = {}
     for key in _series_keys(data, keys):
         d = data[key]
         if d.get("kind") != "time" or not d.get("metric_key"):
             continue
-        t = _Time(_rows(data, [key]))
-        if not t.ok or len(t.grans) != 1:
+        row = _rows(data, [key])
+        t = _Time(row)
+        if not t.ok or len(t.grans) != 1 or _ridge_rows(row) is not None:
             continue
         group = (str(d["metric_key"]), str(d.get("base_unit") or ""), t.gran, str(d.get("unit") or ""))
         groups.setdefault(group, []).append(key)
-    return [members for _g, members in sorted(groups.items())
-            if gate_ridge(data, members) is None]
+    out = []
+    for _g, members in sorted(groups.items()):
+        members = list(members)
+        while len(members) >= RIDGE_SERIES[0]:
+            code = _ridge_rows(_rows(data, members))
+            if code != "too_sparse":
+                break
+            # on the common axis somebody is dots: the series with the
+            # fewest periods goes (the later key on a tie)
+            sizes = [sum(1 for v in data[k]["values"] if _num(v)) for k in members]
+            members.pop(max(i for i, n in enumerate(sizes) if n == min(sizes)))
+        if len(members) >= RIDGE_SERIES[0] and code is None:
+            out.append(members)
+    return out
 
 
 def drawable_forms(data: Any, keys: Any = None) -> Dict[str, Dict[str, Any]]:
@@ -413,17 +475,21 @@ def drawable_forms(data: Any, keys: Any = None) -> Dict[str, Dict[str, Any]]:
         d = data[key]
         points = sum(1 for v in d["values"] if _num(v))
         forms: List[str] = []
+        # bars from 2 points on: two series over two labels are a valid
+        # grouped bar (a single series under 3 items is refused later)
         if d.get("kind") == "time":
             t = _Time(_rows(data, [key]))
             if t.ok and t.grans == {"annual"} and points >= 3:
-                forms += ["line_xy", "bar"]
+                forms.append("line_xy")
             elif gate_line_period(data, [key]) is None:
-                forms += ["line_period", "bar"]
+                forms.append("line_period")
             if gate_slope(data, [key]) is None:
                 forms.append("slope")
+            if points >= 2:
+                forms.append("bar")
             if key in group_of:
                 forms.append("ridge")
-        elif d.get("kind") == "comparison" and points >= 3:
+        elif d.get("kind") == "comparison" and points >= 2:
             forms += ["bar", "hbar"]
             if gate_donut(data, [key]) is None:
                 forms.append("donut")
@@ -436,7 +502,8 @@ def drawable_forms(data: Any, keys: Any = None) -> Dict[str, Dict[str, Any]]:
 
 
 def candidate_counts(data: Any) -> Dict[str, int]:
-    """How many series (ridge: groups) of a chapter fit each new form."""
+    """How many series (ridge: sets of series, see ridge_groups) of a
+    chapter fit each new form."""
     counts = dict.fromkeys(("donut", "slope", "line_period", "ridge"), 0)
     for key in _series_keys(data):
         kind = data[key].get("kind")
@@ -463,8 +530,25 @@ def _line_fallback(data: Any, keys: Any, min_periods: int = 0) -> Optional[str]:
     return "line_period" if gate_line_period(data, keys) is None else None
 
 
+def _emphasis_changes_rank(data: Any, keys: Any, emphasis: Any) -> bool:
+    """The emphasised series is above another series in one period and
+    below it in another: the overtaking is what the panel shows."""
+    rows = _rows(data, keys)
+    if rows is None or emphasis not in keys:
+        return False
+    at = [{label: v for label, v in zip(labels, d["values"]) if _num(v)} for _k, d, labels in rows]
+    mine = at[list(keys).index(emphasis)]
+    for i, other in enumerate(at):
+        if keys[i] == emphasis:
+            continue
+        signs = {(mine[p] > other[p]) - (mine[p] < other[p]) for p in mine if p in other}
+        if {1, -1} <= signs:
+            return True
+    return False
+
+
 def _choose(requested: Any, keys: Any, data: Any, has_highlight: bool,
-            text: str) -> Tuple[Any, Optional[str], Optional[str]]:
+            text: str, emphasis: Any = None) -> Tuple[Any, Optional[str], Optional[str]]:
     keep = (requested, None, None)
     if _rows(data, keys) is None:
         return keep
@@ -488,26 +572,33 @@ def _choose(requested: Any, keys: Any, data: Any, has_highlight: bool,
         if gate_slope(data, keys) is None:
             return "slope", "two_periods", None
         if (len(keys) >= RIDGE_AUTO_MIN and gate_ridge(data, keys, strict=True) is None
-                and not _CROSSING.search(str(text or ""))):
+                and not _CROSSING.search(unicodedata.normalize("NFKC", str(text or "")))
+                and not _emphasis_changes_rank(data, keys, emphasis)):
             return "ridge", "many_series", None
         if gate_line_period(data, keys) is None:
             return "line_period", "subyear_labels", None
     elif requested in ("bar", "hbar", "stacked_hbar"):
-        if len(keys) == 1 and not has_highlight and gate_donut(data, keys) is None:
+        # a ring nobody asked for needs the source's own sign of one whole
+        if len(keys) == 1 and not has_highlight and gate_donut(data, keys, strict=True) is None:
             return "donut", "composition_100", None
     return keep
 
 
 def choose_form(requested: Any, keys: Any, data: Any, has_highlight: bool = False,
-                text: str = "") -> Tuple[Any, Optional[str], Optional[str]]:
+                text: str = "", emphasis: Any = None) -> Tuple[Any, Optional[str], Optional[str]]:
     """(final form, why it replaces the requested one, failing gate code).
 
     A new form whose gate fails falls back to the form that still shows
     the data (donut → hbar, slope / ridge → a line) or, when there is
     none, fails with the gate's code. An old form is replaced only where
     the data has the new form's exact shape. Unresolved keys and unknown
-    forms come back unchanged (resolve / validate report those)."""
+    forms come back unchanged (resolve / validate report those).
+
+    ``text`` (title, caption and judgment) and ``emphasis`` (the key of
+    the emphasised series) keep a many-series line as it is when the
+    panel is about lines crossing: a crossing word, or the emphasised
+    series changing rank with another in the data."""
     try:
-        return _choose(requested, keys, data, bool(has_highlight), text)
+        return _choose(requested, keys, data, bool(has_highlight), text, emphasis)
     except Exception:                               # malformed data: never the gate's problem
         return requested, None, None

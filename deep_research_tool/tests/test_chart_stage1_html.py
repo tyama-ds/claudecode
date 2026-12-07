@@ -224,6 +224,10 @@ for (const p of SPEC1) {
     ticks = axis.ticks.map(t => sx.ticks.callback(t.value)); }
   out.panels[p.id] = { type: cfg.type, cutout: cfg.options.cutout, plugins: cfg.plugins.map(q => q.id),
     legend: elements['lg_' + p.id].innerHTML, ticks, xType: sx.type, xRange: [sx.min, sx.max],
+    // the value-axis ticks a band sets itself (ridge): [value, text lines]
+    bandTicks: Object.entries(scales).filter(([k, v]) => k !== 'x' && v.afterBuildTicks).map(([k, v]) => {
+      const axis = { ticks: [] }; v.afterBuildTicks(axis);
+      return axis.ticks.map(t => [t.value, [].concat(v.ticks.callback(t.value))]); }),
     scales: Object.fromEntries(Object.entries(scales).map(([k, v]) =>
       [k, { min: v.min, max: v.max, stack: v.stack, beginAtZero: v.beginAtZero, title: v.title && v.title.text }])),
     datasets: cfg.data.datasets.map(d => {
@@ -335,6 +339,34 @@ class TestConfigs:
         assert all(x["fill"] is False for x in n["datasets"])
         assert all(v["min"] == 30.0 and v["max"] == 126.4 for k, v in n["scales"].items() if k != "x")
         assert n["legend"].endswith("<span>会計年度ベースの期（暦年とずれる場合あり）</span>")
+
+    def test_ridge_ticks_are_the_two_round_numbers_of_the_png(self, tmp_path):
+        # the ticks come from y_range with the PNG's rule (not from what the
+        # library happens to place in a short band, which left one tick)
+        from deep_research_tool.chartkit.render_png import _two_ticks
+        ranges = [[-62.8, 122.8], [97.8, 123.76], [54.5, 60.4], [-8.56, 0.56], [0.0, 126.4], [0.0, 0.956],
+                  [0.0, 5736.0], [14.55, 19.86], [0.0, 100.0], [-4.36, 15.36]]
+        panels = [dict(ridge(), id=f"t{k}", y_range=r, fill=r[0] <= 0 <= r[1]) for k, r in enumerate(ranges)]
+        out = _node(tmp_path, panels)
+        assert out["errors"] == []
+        got = {}
+        for k, r in enumerate(ranges):
+            bands = out["panels"][f"t{k}"]["bandTicks"]
+            assert len(bands) == 3 and bands[0] == bands[1] == bands[2]         # one scale, every band
+            assert [v for v, _ in bands[0]] == pytest.approx(_two_ticks(*r)), r
+            got[tuple(r)] = ["".join(lines) for _, lines in bands[0]]
+            # the text is the tick's number on one line (an empty line only moves it off its line)
+            assert all(sorted(lines)[0] in ("", lines[0]) and len(lines) <= 2 for _, lines in bands[0])
+        assert got[(-62.8, 122.8)] == ["0", "100"]
+        assert got[(97.8, 123.76)] == ["100", "120"]
+        assert got[(54.5, 60.4)] == ["56", "60"]
+        assert got[(-8.56, 0.56)] == ["-5", "0"]
+        assert got[(0.0, 0.956)] == ["0", "0.5"]
+        assert got[(0.0, 5736.0)] == ["0", "4,000"]
+        # ticks at both ends of the range: the bands touch, so the lower text
+        # goes above its line and the upper text below it (never on each other)
+        assert out["panels"]["t8"]["bandTicks"][0] == [[0, ["0", ""]], [100, ["", "100"]]]
+        assert out["panels"]["t0"]["bandTicks"][0] == [[0, ["0"]], [100, ["100"]]]
 
     def test_a_broken_contract_is_refused_per_panel(self, tmp_path):
         no_x, no_range, no_dir, short = line_period(), ridge(), slope(), donut()
@@ -499,4 +531,64 @@ class TestBrowser:
         assert all((facts["s1_r"]["scales"][f"y{i}"]["min"], facts["s1_r"]["scales"][f"y{i}"]["max"]) == (-30, 126.4)
                    for i in range(3))
         assert facts["s1_d"]["inked"] > 0
+        page.close()
+
+    @pytest.mark.parametrize("width", [900, 390])
+    def test_ridge_bands_show_two_ticks_for_any_range(self, browser, tmp_path, width):
+        from deep_research_tool.chartkit.render_png import _two_ticks
+        ranges = [[-62.8, 122.8], [97.8, 123.76], [54.5, 60.4], [-8.56, 0.56], [0.0, 100.0]]
+        want = [["0", "100"], ["100", "120"], ["56", "60"], ["-5", "0"], ["0", "100"]]
+        panels = []
+        for k, r in enumerate(ranges):
+            for n in (3, 8):
+                p = dict(ridge(), id=f"t{k}_{n}", y_range=r, fill=r[0] <= 0 <= r[1])
+                p["series"] = [dict(ridge()["series"][1], name=f"s{i}",
+                                    values=[r[0] + (r[1] - r[0]) * f for f in (0.2, 0.4, 0.6, 0.8)])
+                               for i in range(n)]
+                panels.append(p)
+        page, errors, _ = _open(browser, tmp_path, panels, width)
+        assert errors == []
+        shown = page.evaluate("""() => Object.fromEntries(SPEC1.map(p => { const c = Chart.getChart('cv_' + p.id);
+          return [p.id, Object.keys(c.scales).filter(k => k !== 'x').map(k => { const s = c.scales[k];
+            return { top: s.top, bottom: s.bottom, items: s.getLabelItems().map(it => ({
+              text: [].concat(it.label).join(''), lines: [].concat(it.label),
+              y: it.options.translation[1] + it.textOffset })) }; })]; }))""")
+        for k, r in enumerate(ranges):
+            assert len(_two_ticks(*r)) == 2
+            for n in (3, 8):
+                bands = sorted(shown[f"t{k}_{n}"], key=lambda b: b["top"])
+                assert len(bands) == n
+                assert all([i["text"] for i in b["items"]] == want[k] for b in bands), (r, n, bands)
+                # no tick text prints on the text of the band above (12 px type)
+                centres = sorted(i["y"] + (i["lines"].index(i["text"]) if len(i["lines"]) > 1 else 0) * 14.4
+                                 for b in bands for i in b["items"])
+                assert all(b - a >= 12 for a, b in zip(centres, centres[1:])), (r, n, centres)
+        page.close()
+
+    @pytest.mark.parametrize("width", [900, 390])
+    def test_cut_names_are_listed_in_full(self, browser, tmp_path, width):
+        long_r, long_s = dict(ridge(), id="long_r"), dict(slope(), id="long_s")
+        long_r["series"] = [dict(ridge()["series"][1], name=f"長い名前の事業セグメント系列その{i}") for i in range(8)]
+        long_s["series"] = [dict(slope()["series"][0], name=f"とても長い会社名ホールディングス{i}", role="context",
+                                 values=[100 + i, 101 + 1.5 * i]) for i in range(8)]
+        page, errors, _ = _open(browser, tmp_path, [long_r, long_s, ridge(), slope()], width)
+        assert errors == []
+        lg = lambda i: page.evaluate("id => document.getElementById('lg_' + id).innerText", i).split("\n")
+        # ridge: 8 names with a common head do not fit beside the bands at either width
+        assert lg("long_r") == ["帯は上から順："] + [s["name"] for s in long_r["series"]] + ["単位：億円"]
+        # slope: on a phone the names are cut -> full name + value, top line first
+        names = ["右端の値が大きい順："] + [f"とても長い会社名ホールディングス{i} {v}" for i, v in
+                                 zip(range(7, -1, -1), ["111.5", "110", "108.5", "107", "105.5", "104", "102.5", "101"])]
+        assert lg("long_s") == (names if width == 390 else []) + [SLOPE_NOTE, SLOPE_XSRC_NOTE]
+        # names that fit are on the chart only: the legend is what it was
+        assert lg("s1_r") == ["単位：億円", NOTE_HOLLOW]
+        assert lg("s1_s") == [NOTE_HOLLOW, NOTE_FORECAST, SLOPE_NOTE, SLOPE_XSRC_NOTE]
+        if width == 900:
+            # the list follows the room: it appears when the page gets narrow and goes when it is wide again
+            page.set_viewport_size({"width": 390, "height": 900})
+            page.wait_for_timeout(700)
+            assert lg("long_s") == names + [SLOPE_NOTE, SLOPE_XSRC_NOTE]
+            page.set_viewport_size({"width": 900, "height": 900})
+            page.wait_for_timeout(700)
+            assert lg("long_s") == [SLOPE_NOTE, SLOPE_XSRC_NOTE]
         page.close()
