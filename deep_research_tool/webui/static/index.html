@@ -701,7 +701,7 @@ body[data-ui-mode="simple"] #viewNew.sel { grid-template-columns: minmax(0, 640p
 .ui-mode-toggle button:focus-visible { outline-color: #96dde1; outline-offset: -3px; }
 @media (max-width: 640px) {
   .ui-mode-toggle { margin-left: auto; }
-  .ui-mode-toggle + .settings-btn { margin-left: 0; }
+  .ui-mode-toggle + .settings-btn, .settings-btn + .settings-btn { margin-left: 0; }
   .ui-mode-toggle button { padding: 7px 11px; }
 }
 .mode-cards-2 { grid-template-columns: repeat(2, 1fr); }
@@ -798,6 +798,7 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
     <button type="button" role="radio" data-set-mode="simple" aria-checked="true" title="調査テーマを入れるだけで、推奨設定で調査します">シンプル</button>
     <button type="button" role="radio" data-set-mode="pro" aria-checked="false" title="すべての設定を表示します">プロ</button>
   </div>
+  <button id="autoBtn" class="settings-btn" title="テーマの起案から調査までを自動で繰り返します（別タブで開きます）">🤖 自動調査</button>
   <button id="settingsBtn" class="settings-btn">⚙ 設定</button>
 </header>
 
@@ -2248,6 +2249,9 @@ document.querySelectorAll('.lang-chip input').forEach(cb =>
   cb.addEventListener('change', syncLangUI));
 
 $('settingsBtn').addEventListener('click', () => { $('settingsModal').style.display = 'flex'; });
+// 自動調査: its own tab. Opened without noopener so this tab's ⚙設定 keys
+// (sessionStorage) are available there too.
+$('autoBtn').addEventListener('click', () => { window.open('/auto', 'drt_auto'); });
 // a run uses the modal's CURRENT values even when they were not saved,
 // so the delegation notice follows every change / close of the modal
 $('settingsCloseBtn').addEventListener('click', () => { $('settingsModal').style.display = 'none'; renderDelegationNotice(); });
@@ -4718,7 +4722,7 @@ function renderHistory(records) {
     const canReout = !!saved.session;
     return `<div class="hist-row" data-job="${escapeHtml(r.job_id)}">
       <div class="q">${escapeHtml(r.query || '(無題)')}</div>
-      <div class="meta">${HIST_STATE[r.state] || escapeHtml(r.state || '')} ・ ${fmtDate(r.started_at || r.created_at)} ・ ${fmtSec(r.elapsed_seconds)}${uiModeBadge(ps.ui_mode)}
+      <div class="meta">${HIST_STATE[r.state] || escapeHtml(r.state || '')} ・ ${fmtDate(r.started_at || r.created_at)} ・ ${fmtSec(r.elapsed_seconds)}${uiModeBadge(ps.auto_research ? 'auto' : ps.ui_mode)}
         ${ps.parent_job_id ? `<div style="margin-top:2px">↳ フィードバック再調査（元: ${escapeHtml((records.find(x => x.job_id === ps.parent_job_id) || {}).query || ps.parent_job_id)}${res.revision ? '・' + escapeHtml(res.revision.mode_label || res.revision.mode) : ''}）</div>` : ''}
         ${axes.verification ? '<div>' + statusBadges(axes, res) + '</div>' : ''}</div>
       ${historyParams(ps, res)}
@@ -5272,6 +5276,7 @@ $('set_provider').addEventListener('change', () => {
 // the history: which mode a run was started from (older records: nothing)
 function uiModeBadge(mode) {
   if (mode === 'simple') return ' ・ <span class="mode-badge simple" title="シンプルモード（推奨設定）で実行">シンプル</span>';
+  if (mode === 'auto') return ' ・ <span class="mode-badge simple" title="自動調査（推奨設定）で実行">🤖 自動</span>';
   if (mode === 'pro') return ' ・ <span class="mode-badge" title="プロモード（フォームの設定）で実行">プロ</span>';
   return '';
 }
