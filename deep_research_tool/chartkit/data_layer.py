@@ -893,10 +893,13 @@ class Series:
     year: Optional[int] = None
     note: str = ""
     # set only for the new chart forms (build_section_catalog(new_forms=True)):
-    # the grouping key of the metric, and per value whether its period is
-    # a fiscal one ('FY2024 Q2')
+    # the grouping key of the metric, per value whether its period is
+    # a fiscal one ('FY2024 Q2'), and the period of a comparison
+    # ('2024', '2024Q1': two measures of one year are not always of one
+    # point in time)
     metric_key: str = ""
     fiscal: List[bool] = field(default_factory=list)
+    period: str = ""
 
     @property
     def n_points(self) -> int:
@@ -914,7 +917,8 @@ class Series:
 
     def to_data(self, extended: bool = False) -> Dict[str, Any]:
         """``extended`` adds what the new forms' eligibility gates read
-        (metric_key, base_unit, fiscal); every other key is the same."""
+        (metric_key, base_unit, fiscal, period); every other key is the
+        same."""
         data = {
             "unit": self.unit,
             # what this series is (the legend name check uses it)
@@ -931,7 +935,7 @@ class Series:
         }
         if extended:
             data.update({"metric_key": self.metric_key, "base_unit": self.base_unit,
-                         "fiscal": list(self.fiscal)})
+                         "fiscal": list(self.fiscal), "period": self.period})
         return data
 
 
@@ -959,8 +963,9 @@ class SectionCatalog:
     def catalog_for_prompt(self, max_items: int = 40, forms: bool = False) -> List[Dict[str, Any]]:
         """What the LLM sees: keys, meaning, unit, labels, certainty kinds,
         source count — never the values. ``forms`` adds, per series, the
-        forms it fits and its ridge group (hints computed over the listed
-        series only, so a group is named only when its members are shown)."""
+        forms it fits, its ridge group and its scatter partners (hints
+        computed over the listed series only, so a group or a partner is
+        named only when it is shown)."""
         items = []
         ordered = sorted(self.series.values(),
                          key=lambda s: (-s.n_points, s.kind, s.key))
@@ -1142,7 +1147,8 @@ def build_section_catalog(points: Iterable[Any], section_id: str,
     without a single year) is left out instead of drawn side by side.
 
     ``new_forms`` (the enhanced style's new chart forms): every series
-    carries its metric key and fiscal-period flags, and a % composition
+    carries its metric key and fiscal-period flags (a comparison also
+    its period), and a % composition
     that ONE source reports in full is added as its own series
     ('cmp<n>s', next to the comparison 'cmp<n>' it comes from, which
     stays as it is) — the only data a donut is drawn from."""
@@ -1299,6 +1305,7 @@ def build_section_catalog(points: Iterable[Any], section_id: str,
             if new_forms:
                 series.metric_key = metric
                 series.fiscal = [False] * len(labels)
+                series.period = tl or ""
                 if base_unit == "%" and tl and _forms.is_composition_metric(metric):
                     compositions.append((key, metric, by_entity2, chosen))
             cat.series[key] = series
@@ -1326,6 +1333,7 @@ def build_section_catalog(points: Iterable[Any], section_id: str,
         series.year = parent.year
         series.name = parent.name + "（単一出典）"
         series.metric_key, series.fiscal = metric, [False] * len(labels)
+        series.period = parent.period
         cat.series[key] = series
         st["series"] = len(cat.series)
         st["single_source_composition"] += 1

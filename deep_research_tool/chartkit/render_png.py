@@ -449,6 +449,9 @@ def _plain_number(v, _pos=None) -> str:
 _DRAWN_FORMS = ("bar", "hbar", "stacked_bar", "stacked_hbar", "line_xy")
 # stage 1: drawn for the enhanced style only (classic refuses them)
 _STAGE1_FORMS = ("donut", "slope", "ridge", "line_period")
+# stage 2: two more, under the same rule (enhanced only)
+_STAGE2_FORMS = ("scatter", "heatmap")
+_NEW_FORMS = _STAGE1_FORMS + _STAGE2_FORMS
 # a slope line's colour comes from the direction the spec wrote, never
 # from comparing the two values here
 _SLOPE_COLOR = {"up": ROLE["emphasis"], "down": ROLE["negative"], "flat": ROLE["context"],
@@ -504,10 +507,10 @@ def _render_locked(panel: Dict[str, Any], path: Path, language: str, dpi: Option
                              "ytick.color": INK, "font.size": 10 if style == "classic" else 8.5,
                              "figure.facecolor": "white"})
         form = _pick_form(panel, style)
-        if form not in _DRAWN_FORMS + (_STAGE1_FORMS if style == "enhanced" else ()):
+        if form not in _DRAWN_FORMS + (_NEW_FORMS if style == "enhanced" else ()):
             # never drawn as bars by default: the caller counts it as failed
             raise ValueError(f"{panel.get('id')}: この形式は描画できません（{form!r}）")
-        if form in _STAGE1_FORMS:
+        if form in _NEW_FORMS:
             return _render_new_form(panel, path, form, L, dpi, style, qa, embed_text)
         series = panel.get("series") or []
         labels = list(panel.get("labels") or [])
@@ -966,6 +969,26 @@ def _check_new(panel: Dict[str, Any], form: str) -> None:
             bad("2 時点の数値が必要です")
         if any(s.get("direction") not in _SLOPE_COLOR for s in series):
             bad("direction がありません")
+    elif form == "scatter":
+        if len(series) != 2 or not all(_is_num(v) for s in series for v in s["values"]):
+            bad("2 系列・欠損のない数値が必要です")
+        for key in ("x_range", "y_range"):
+            r = panel.get(key)
+            if not (isinstance(r, (list, tuple)) and len(r) == 2 and all(_is_num(v) for v in r) and r[0] < r[1]):
+                bad(f"{key} がありません")
+        if not (panel.get("emphasis") is None or isinstance(panel.get("emphasis"), str)):
+            bad("emphasis が文字列ではありません")
+    elif form == "heatmap":
+        if not any(_is_num(v) for s in series for v in s["values"]):
+            bad("数値がありません")
+        r = panel.get("v_range")
+        if not (isinstance(r, (list, tuple)) and len(r) == 2 and all(_is_num(v) for v in r) and r[0] <= r[1]):
+            bad("v_range がありません")
+        if not isinstance(panel.get("diverging"), bool):
+            bad("diverging がありません")
+        d = panel.get("decimals")
+        if not (isinstance(d, int) and not isinstance(d, bool) and 0 <= d <= 6):
+            bad("decimals がありません")
     else:
         x = panel.get("x")
         if not isinstance(x, list) or len(x) != n or not all(_is_num(v) for v in x):
@@ -1375,6 +1398,392 @@ def _draw_ridge(fig, panel, L, unit, forecast, fmt):
     return axes, [], None, None
 
 
+# ---------------------------------------------------------------------------
+# stage-2 forms (enhanced only): scatter and heatmap. They use the stage-1
+# tail (``_finish_new``). Ranges, emphasis, decimals and notes arrive in the
+# panel; nothing is computed from the data here (no trend line, no totals).
+
+def _axis_title(title: Any, unit: Any) -> str:
+    title, unit = str(title or ""), str(unit or "")
+    return f"{title}（{unit}）" if title and unit else (title or unit)
+
+
+def _box_hit(a, b, gap: float = 0.0) -> bool:
+    return not (a[2] + gap <= b[0] or b[2] + gap <= a[0] or a[3] + gap <= b[1] or b[3] + gap <= a[1])
+
+
+def _box_dist(p, b) -> float:
+    """Distance (px) from a point to the nearest point of a box."""
+    return math.hypot(max(b[0] - p[0], 0.0, p[0] - b[2]), max(b[1] - p[1], 0.0, p[1] - b[3]))
+
+
+def _place_point_labels(fig, ax, renderer, texts: List[Any], points: List[Any], radius: float,
+                        first: Optional[int]) -> int:
+    """Scatter: every point keeps its name, without a leader line. A label
+    takes the free place nearest to its point (right of it first): inside
+    the plot, clear of the labels already placed and of every marker, and
+    not nearer to another point than to its own. The crowded points choose
+    first (after the emphasised one); the rules give way one at a time only
+    when no place is left. Returns how many labels ended on another
+    point's marker."""
+    box = ax.get_window_extent(renderer=renderer)
+    pts = [tuple(p) for p in ax.transData.transform(points)]
+    sizes = []
+    for t in texts:
+        b = t.get_window_extent(renderer=renderer)
+        sizes.append((b.width, b.height))
+    marks = [(x - radius, y - radius, x + radius, y + radius) for x, y in pts]
+    crowd = [sum(1 for q in pts if math.hypot(q[0] - p[0], q[1] - p[1]) < 60.0) for p in pts]
+    order = sorted(range(len(pts)), key=lambda i: (i != first, -crowd[i], i))
+    line_h = min(h for _w, h in sizes) if sizes else 1.0
+    placed: List[Any] = []
+    chosen: Dict[int, Any] = {}
+    for i in order:
+        (w, h), (px, py) = sizes[i], pts[i]
+        clear = radius + 3.0
+        xs = sorted({0.0, w / 4, -w / 4, w / 2, -w / 2}
+                    | {side * (w / 2 + clear + a * 8.0) for side in (1, -1) for a in range(40)})
+        reach = int(box.height / max(1.0, line_h / 2)) + 1
+        cands = []
+        for dx in xs:
+            for k in range(-reach, reach + 1):
+                dy = k * line_h / 2
+                b = (px + dx - w / 2, py + dy - h / 2, px + dx + w / 2, py + dy + h / 2)
+                d = _box_dist((px, py), b)
+                if d < clear - 0.01:
+                    continue                         # on its own marker
+                if b[0] < box.x0 + 1 or b[2] > box.x1 - 1 or b[1] < box.y0 + 1 or b[3] > box.y1 - 1:
+                    continue
+                cands.append((round(d, 1), 0 if dx > 0 else 1, abs(dy), 0 if dy >= 0 else 1, b))
+        cands.sort(key=lambda c: c[:4])
+        others = [m for j, m in enumerate(marks) if j != i]
+        best = None
+        for level in range(3):
+            for c in cands:
+                b = c[4]
+                if level <= 2 and any(_box_hit(b, q, 1.5) for q in placed):
+                    continue
+                if level <= 1 and any(_box_hit(b, m) for m in others):
+                    continue
+                if level == 0 and any(_box_dist(q, b) < c[0] - 0.5 for j, q in enumerate(pts) if j != i):
+                    continue
+                best = b
+                break
+            if best is not None:
+                break
+        if best is None and cands:
+            # nowhere free in the whole plot: the place that covers the least
+            def covered(c):
+                b = c[4]
+                return sum(max(0.0, min(b[2], q[2]) - max(b[0], q[0])) * max(0.0, min(b[3], q[3]) - max(b[1], q[1]))
+                           for q in placed)
+            best = min(cands, key=lambda c: (covered(c), c[:4]))[4]
+        if best is None:
+            continue                                 # (a label larger than the plot stays at its point)
+        placed.append(best)
+        chosen[i] = best
+        scale = 72.0 / fig.dpi
+        texts[i].xyann = (((best[0] + best[2]) / 2 - px) * scale, ((best[1] + best[3]) / 2 - py) * scale)
+    return sum(1 for i, b in chosen.items()
+               if any(_box_hit(b, m, -1.0) for j, m in enumerate(marks) if j != i and pts[j] != pts[i]))
+
+
+def _draw_scatter(fig, panel, L, forecast):
+    import matplotlib.ticker as mticker
+    ax = fig.add_subplot(111)
+    sx, sy = panel["series"]
+    labels = list(panel["labels"])
+    emphasis = panel.get("emphasis") if panel.get("emphasis") in labels else None
+    ms = 5.5
+    points: List[Any] = []
+    texts: List[Any] = []
+    for j, label in enumerate(labels):
+        x, y = float(sx["values"][j]), float(sy["values"][j])
+        emph = emphasis is not None and label == emphasis
+        color = CAT[0] if emphasis is None else ROLE["emphasis"] if emph else ROLE["context"]
+        # hollow when EITHER value is not 公表 (or is a forecast)
+        hollow = (not _published(sx["basis"][j]) or not _published(sy["basis"][j])
+                  or forecast[0][j] or forecast[1][j])
+        if hollow:
+            ax.plot([x], [y], linestyle="none", marker="o", markersize=ms + 1, markerfacecolor="white",
+                    markeredgecolor=color, markeredgewidth=1.4, zorder=4 if emph else 3, clip_on=False)
+        else:
+            ax.plot([x], [y], linestyle="none", marker="o", markersize=ms, color=color,
+                    zorder=4 if emph else 3, clip_on=False)
+        points.append((x, y))
+        texts.append(ax.annotate(str(label), (x, y), textcoords="offset points", xytext=(0, 0), ha="center",
+                                 va="center", multialignment="center", fontsize=L["value"],
+                                 color="#0b0b0b" if emph else INK, annotation_clip=False, zorder=5))
+    # both ranges exactly as the spec wrote them
+    x0, x1 = float(panel["x_range"][0]), float(panel["x_range"][1])
+    y0, y1 = float(panel["y_range"][0]), float(panel["y_range"][1])
+    ax.set_xlim(x0, x1)
+    ax.set_ylim(y0, y1)
+    for axis in (ax.xaxis, ax.yaxis):
+        axis.set_major_locator(mticker.MaxNLocator(nbins=6))
+        axis.set_major_formatter(mticker.FuncFormatter(_step_formatter(axis)))
+    ax.tick_params(labelsize=L["tick"])
+    ax.grid(color=GRID)
+    ax.set_axisbelow(True)
+    if x0 < 0 < x1:
+        ax.axvline(0, color="#b9b8b1", linewidth=0.8, zorder=1.5)
+    if y0 < 0 < y1:
+        ax.axhline(0, color="#b9b8b1", linewidth=0.8, zorder=1.5)
+    # axis titles, upright: the y measure above the axis, the x measure under it
+    y_title = ax.annotate(_wrap(_axis_title(panel.get("y_title"), panel.get("y_unit") or panel.get("unit")), 44),
+                          (0, 1), xycoords="axes fraction", textcoords="offset points", xytext=(0, 6),
+                          ha="left", va="bottom", fontsize=L["tick"], color=INK, annotation_clip=False)
+    x_title = ax.annotate(_wrap(_axis_title(panel.get("x_title"), panel.get("x_unit")), 44),
+                          (1, 0), xycoords="axes fraction", textcoords="offset points", xytext=(0, -20),
+                          ha="right", va="top", fontsize=L["tick"], color=INK, annotation_clip=False)
+    facts: Dict[str, Any] = {"label_on_marks": 0, "x_lim": (x0, x1), "y_lim": (y0, y1)}
+
+    def place(renderer):
+        _thin_value_ticks(fig, ax, True)
+        _fit_axis_edges(fig, ax)
+        _thin_value_ticks(fig, ax, True)
+        box = ax.get_window_extent(renderer=renderer)
+        # the x title sits under the tick labels, whatever their height
+        ticks = [t.get_window_extent(renderer=renderer).y0 for t in _shown_ticks(ax.xaxis, ax.get_xlim())]
+        x_title.xyann = (0, -((box.y0 - min(ticks or [box.y0])) * 72.0 / fig.dpi + 4))
+        # a long name is wrapped (measured; a Latin word is kept whole)
+        room = min(1.05 * fig.dpi, 0.45 * box.width)
+        for t, label in zip(texts, labels):
+            name = str(label)
+            floor = max(6, _word_floor(name))
+            widths = [w for w in (40, 32, 28, 24, 20, 16, 14, 12, 10, 8, 6) if w > floor] + [floor]
+            _wrap_to_fit(t, name, widths, lambda: t.get_window_extent(renderer=renderer).width <= room)
+        radius = ((ms + 1) / 2 + 0.7) * fig.dpi / 72.0
+        first = labels.index(emphasis) if emphasis is not None else None
+        facts["label_on_marks"] = _place_point_labels(fig, ax, renderer, texts, points, radius, first)
+    return [ax], [], place, (y0, y1), facts
+
+
+# heatmap colours: ONE hue from light to dark over v_range; with values on
+# both sides of 0, red below and blue above, white at 0, the same depth for
+# the same distance from 0
+# (the HTML page uses the same stops)
+_HEAT_SEQ = ("#dcebfa", "#3f86dc", "#0b3d7a")
+_HEAT_POS = ("#ffffff", "#0b3d7a")
+_HEAT_NEG = ("#ffffff", "#8f1d1c")
+_HEAT_GAP = "–"
+# (the renderer's own remark, printed only when the numbers had to lose
+# their decimals to fit the cells)
+_HEAT_ROUNDED = "セルの数値は整数に丸めて表示"
+
+
+def _ramp(stops, t: float):
+    """The colour at t (0..1) on evenly spaced hex stops, as (r, g, b)."""
+    t = min(1.0, max(0.0, t)) * (len(stops) - 1)
+    k = min(len(stops) - 2, int(t))
+    a, b = ([int(h[i:i + 2], 16) / 255.0 for i in (1, 3, 5)] for h in (stops[k], stops[k + 1]))
+    return tuple(a[i] + (b[i] - a[i]) * (t - k) for i in range(3))
+
+
+def _heat_color(v: float, lo: float, hi: float, diverging: bool):
+    if diverging:
+        top = max(abs(lo), abs(hi)) or 1.0
+        return _ramp(_HEAT_POS if v >= 0 else _HEAT_NEG, abs(v) / top)
+    return _ramp(_HEAT_SEQ, (v - lo) / (hi - lo) if hi > lo else 0.5)
+
+
+def _heat_ink(rgb) -> str:
+    """Text colour on a cell: white on a dark cell, near-black otherwise."""
+    lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
+    return "#ffffff" if 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2] < 0.3 else "#0b0b0b"
+
+
+def _has_bold() -> bool:
+    """Does the chart font come with a bold face? (IPA Gothic does not:
+    matplotlib would print a warning and draw the regular one.)"""
+    import matplotlib.pyplot as plt
+    import matplotlib.font_manager as fm
+    family = plt.rcParams["font.family"]
+    name = family[0] if isinstance(family, (list, tuple)) and family else family
+    key = f"bold:{name}"
+    if key not in _font_cache:
+        def heavy(w) -> bool:
+            return (w >= 600) if isinstance(w, (int, float)) else str(w).lower() in (
+                "bold", "semibold", "demibold", "demi", "heavy", "extra bold", "black")
+        try:
+            _font_cache[key] = "y" if any(f.name == name and heavy(f.weight) for f in fm.fontManager.ttflist) else None
+        except Exception:
+            _font_cache[key] = None
+    return bool(_font_cache[key])
+
+
+def _heat_text(v: float, decimals: int, published: bool) -> str:
+    text = f"{v:,.{decimals}f}"
+    if not text.strip("-0.,"):
+        text = f"{0:.{decimals}f}"                   # never '-0'
+    return text if published else f"({text})"
+
+
+def _draw_heatmap(fig, panel, L, forecast):
+    from matplotlib.patches import Rectangle
+    from matplotlib.patheffects import withStroke
+    ax = fig.add_subplot(111)
+    series = panel["series"]
+    labels = [str(l) for l in panel["labels"]]
+    n, m = len(series), len(labels)
+    lo, hi = float(panel["v_range"][0]), float(panel["v_range"][1])
+    diverging = bool(panel["diverging"])
+    decimals = int(panel["decimals"])
+    unit = str(panel.get("unit") or "")
+    renderer = fig.canvas.get_renderer()
+    px = fig.dpi / 72.0
+
+    def measure(text: str, size: float):
+        t = fig.text(0, 0, text, fontsize=size)
+        b = t.get_window_extent(renderer=renderer)
+        t.remove()
+        return b.width, b.height
+
+    # row names at the left: wrapped until they take at most a third of the width
+    names = [str(s.get("name", "")) for s in series]
+    cap = 0.32 * fig.bbox.width
+    for width in (16, 14, 12, 10, 8):
+        wrapped = [_wrap(name, max(width, _word_floor(name))) for name in names]
+        sizes = [measure(w or " ", L["cat"]) for w in wrapped]
+        if max(s[0] for s in sizes) <= cap:
+            break
+    name_w, name_h = max(s[0] for s in sizes), max(s[1] for s in sizes)
+    left = max(0.05, (name_w + 12.0) / fig.bbox.width)
+    right = 0.98
+    col_w = (right - left) * fig.bbox.width / m
+
+    # cells
+    cells: List[Any] = []                            # (text artist, value, published)
+    frames: List[Any] = []                           # (dashed frame, column, row)
+    for i, s in enumerate(series):
+        for j, v in enumerate(s["values"]):
+            if not _is_num(v):
+                # a gap: no colour, a dash (never an interpolated value)
+                ax.add_patch(Rectangle((j - 0.5, i - 0.5), 1, 1, facecolor="white", edgecolor=GRID,
+                                       linewidth=0.6, zorder=1))
+                ax.text(j, i, _HEAT_GAP, ha="center", va="center", fontsize=L["value"] + 1, color="#898781",
+                        zorder=4)
+                continue
+            rgb = _heat_color(float(v), lo, hi, diverging)
+            ax.add_patch(Rectangle((j - 0.5, i - 0.5), 1, 1, facecolor=rgb, edgecolor=GRID, linewidth=0.6,
+                                   zorder=2))
+            if forecast[i][j]:
+                # dashed frame, readable on a light and on a dark cell
+                for style, color in (("-", "white"), (FORECAST_DASH, "#0b0b0b")):
+                    frames.append((ax.add_patch(Rectangle((j - 0.44, i - 0.44), 0.88, 0.88, fill=False,
+                                                          edgecolor=color, linewidth=0.9, linestyle=style,
+                                                          zorder=3)), j, i))
+            t = ax.text(j, i, "", ha="center", va="center", fontsize=L["value"], color=_heat_ink(rgb),
+                        zorder=4)
+            cells.append((t, float(v), _published(s["basis"][j])))
+    ax.set_xlim(-0.5, m - 0.5)
+    ax.set_ylim(n - 0.5, -0.5)                       # panel order = top to bottom
+    ax.set_yticks(range(n))
+    ax.set_yticklabels(wrapped, fontsize=L["cat"])
+    for tick, s in zip(ax.get_yticklabels(), series):
+        if s.get("role") == "emphasis":
+            # bold; a font without a bold face gets a thin outline instead
+            tick.set_color("#0b0b0b")
+            if _has_bold():
+                tick.set_fontweight("bold")
+            else:
+                tick.set_path_effects([withStroke(linewidth=0.3, foreground="#0b0b0b")])
+    # period labels under the grid: upright when they fit a column, else turned
+    tick_size, turned = L["tick"], False
+    label_w = max(measure(l or " ", tick_size)[0] for l in labels)
+    if label_w + _TICK_GAP_FIT * tick_size * px > col_w:
+        turned = True
+        for tick_size in (L["tick"], 8, 7.5, 7, 6.5, 6, 5.5, 5):
+            if measure("0", tick_size)[1] + (_TICK_GAP_FIT + 0.1) * tick_size * px <= col_w:
+                break
+        label_w = max(measure(l or " ", tick_size)[0] for l in labels)
+    ax.set_xticks(range(m))
+    ax.set_xticklabels(labels, fontsize=tick_size, rotation=90 if turned else 0)
+    ax.tick_params(length=0)
+    for sp in ax.spines.values():
+        sp.set_visible(False)
+
+    # the numbers: every cell prints its value. Smaller type first, then
+    # turned upright in taller rows; the decimals go only when nothing else fits
+    def texts(d: int) -> List[str]:
+        return [_heat_text(v, d, pub) for _t, v, pub in cells]
+    measured: Dict[int, Any] = {}
+
+    def extent(d: int):
+        if d not in measured:
+            sizes10 = [measure(text, 10.0) for text in sorted(set(texts(d)))] or [(1.0, 1.0)]
+            measured[d] = (max(s[0] for s in sizes10), max(s[1] for s in sizes10))
+        return measured[d]
+    facts: Dict[str, Any] = {}
+    # room around a number (px); a dashed frame takes its share
+    inset = 2.5
+    pad = 7.0 if frames else 4.0
+
+    def fit(overhead: float):
+        budget = max(n * 0.3, 10.5 - overhead) * fig.dpi
+        floor = max(name_h + 5.0, 0.26 * fig.dpi)
+        tries = [decimals] + ([0] if decimals > 0 else [])
+        for d in tries:
+            w10, h10 = extent(d)
+            for size in (L["value"], 7, 6.5, 6, 5.5):
+                if w10 * size / 10 + pad <= col_w:
+                    row = max(floor, h10 * size / 10 + pad, min(0.5, max(0.3, 1.9 / n)) * fig.dpi)
+                    return d, size, 0, row
+            for size in (7, 6.5, 6, 5.5, 5):
+                row = max(floor, w10 * size / 10 + pad + 2)
+                if h10 * size / 10 + pad <= col_w and n * row <= budget:
+                    return d, size, 90, row
+        w10, _h10 = extent(tries[-1])
+        return tries[-1], 5, 90, max(floor, min(w10 * 0.5 + pad, budget / n))
+
+    def plot_h(overhead: float) -> float:
+        d, size, turn, row = fit(overhead)
+        for (t, _v, _pub), text in zip(cells, texts(d)):
+            t.set_text(text)
+            t.set_fontsize(size)
+            t.set_rotation(turn)
+        for frame, j, i in frames:                   # just inside the cell's edge
+            dx, dy = inset / col_w, inset / row
+            frame.set_bounds(j - 0.5 + dx, i - 0.5 + dy, 1 - 2 * dx, 1 - 2 * dy)
+        facts.update(cell_font=size, cell_rotation=turn, cell_decimals=d, cells=len(cells))
+        # (the image height is a whole number of pixels: no half row of pixels is cut)
+        return math.ceil((overhead + n * row / fig.dpi) * 100 - 1e-6) / 100 - overhead
+
+    # the colour scale, top right above the grid: lo [light → dark] hi（unit）
+    cax = fig.add_axes([0.5, 0.5, 0.1, 0.02])
+    steps = 128
+    cax.imshow([[_heat_color(lo + (hi - lo) * k / (steps - 1), lo, hi, diverging) for k in range(steps)]],
+               aspect="auto", extent=(0, 1, 0, 1), interpolation="nearest")
+    cax.set_xticks([]); cax.set_yticks([])
+    for sp in cax.spines.values():
+        sp.set_visible(True)
+        sp.set_color(GRID)
+        sp.set_linewidth(0.5)
+    small = L["tick"] - 1
+    kw = dict(transform=cax.transAxes, va="center", fontsize=small, color=INK)
+    cax.text(-0.05, 0.5, _heat_text(lo, decimals, True), ha="right", **kw)
+    hi_text = cax.text(1.05, 0.5, "", ha="left", **kw)
+    if diverging and lo < 0 < hi:
+        zero = -lo / (hi - lo)
+        cax.plot([zero, zero], [0, 1.35], color=INK, linewidth=0.6, clip_on=False, transform=cax.transAxes)
+        cax.text(zero, 1.5, "0", transform=cax.transAxes, ha="center", va="bottom", fontsize=small, color=INK)
+
+    def place(renderer):
+        text = _heat_text(hi, decimals, True) + (f"（{unit}）" if unit else "")
+        if facts.get("cell_decimals", decimals) != decimals:
+            text += "  " + _HEAT_ROUNDED
+        hi_text.set_text(text)
+        pos = ax.get_position()
+        w_in, h_in = fig.get_size_inches()
+        bar_w, bar_h = 1.0 / w_in, 0.085 / h_in
+        x1 = pos.x1 - (hi_text.get_window_extent(renderer=renderer).width + 0.05 * fig.dpi + 2) / fig.bbox.width
+        cax.set_position([x1 - bar_w, pos.y1 + 0.07 / h_in, bar_w, bar_h])
+    ticks_in = (label_w / fig.dpi + 0.12) if turned else 0.3
+    return [ax, cax], [], place, (lo, hi), plot_h, dict(
+        ticks_in=ticks_in, left=left, right=right, top_extra=0.34 if diverging else 0.22, fit_right=False,
+        auto_notes=False, extra_facts=facts)
+
+
 def _fit_legend(fig, handles: List[Any], L: Dict[str, Any], ncol: int, **kw):
     """A legend at the bottom centre that fits the image width: fewer
     columns, then wrapped names. Returns (legend, rows)."""
@@ -1402,7 +1811,7 @@ def _fit_legend(fig, handles: List[Any], L: Dict[str, Any], ncol: int, **kw):
 
 def _render_new_form(panel: Dict[str, Any], path: Path, form: str, L: Dict[str, Any], dpi: Optional[int],
                      style: str, qa: Optional[Dict[str, Any]], embed_text: bool) -> Path:
-    """Draw a stage-1 panel (called inside the render lock and rc context)."""
+    """Draw a stage-1 / stage-2 panel (called inside the render lock and rc context)."""
     import matplotlib.pyplot as plt
     _check_new(panel, form)
     series = panel["series"]
@@ -1423,6 +1832,13 @@ def _render_new_form(panel: Dict[str, Any], path: Path, form: str, L: Dict[str, 
         elif form == "line_period":
             axes, handles, place, value_lim = _draw_line_period(fig, panel, L, unit, forecast, fmt)
             plot_h, kw = (lambda overhead: 2.5), dict(period_axis=axes[-1])
+        elif form == "scatter":
+            axes, handles, place, value_lim, facts = _draw_scatter(fig, panel, L, forecast)
+            # (3.1 in, rounded up so that the image is a whole number of pixels high)
+            plot_h = lambda overhead: math.ceil((overhead + 3.1) * 100 - 1e-6) / 100 - overhead  # noqa: E731
+            kw = dict(ticks_in=0.62, top_extra=0.24, fit_right=False, extra_facts=facts)
+        elif form == "heatmap":
+            axes, handles, place, value_lim, plot_h, kw = _draw_heatmap(fig, panel, L, forecast)
         else:
             axes, handles, place, value_lim = _draw_ridge(fig, panel, L, unit, forecast, fmt)
             # a band shrinks before the chart grows past a page (10.5 in)
@@ -1438,7 +1854,7 @@ def _render_new_form(panel: Dict[str, Any], path: Path, form: str, L: Dict[str, 
 def _finish_new(fig, axes, panel, path, L, dpi, qa, embed_text, handles, forecast, plot_h, place, value_lim,
                 ticks_in: float = 0.45, left: float = 0.12, right: float = 0.98, top_extra: float = 0.0,
                 hspace: Optional[float] = None, line: bool = True, fit_right: bool = True,
-                period_axis=None) -> Path:
+                period_axis=None, auto_notes: bool = True, extra_facts: Optional[Dict[str, Any]] = None) -> Path:
     """The shared tail of the stage-1 forms. Top-down in inches: title,
     plot (``plot_h(overhead)``), tick labels, legend with the encoding
     notes, the panel's own notes, caption, judgment. Then the labels are
@@ -1481,11 +1897,11 @@ def _finish_new(fig, axes, panel, path, L, dpi, qa, embed_text, handles, forecas
     any_estimated = any(v is not None and not _published(b) and not (j < len(f) and f[j])
                         for s, f in zip(series, forecast)
                         for j, (v, b) in enumerate(zip(s["values"], s["basis"])))
-    if any_estimated:
+    if any_estimated and auto_notes:
         handles.append(Line2D([0], [0], linestyle="none", marker="o", markersize=7, markerfacecolor="white",
                               markeredgecolor=INK, markeredgewidth=1.4, label=HOLLOW_NOTE) if line
                        else Patch(facecolor="white", edgecolor=INK, hatch="////", label=STRIPE_NOTE))
-    if any_forecast:
+    if any_forecast and auto_notes:
         handles.append(Line2D([0], [0], color=INK, linestyle=FORECAST_DASH, marker="o", markersize=7,
                               markerfacecolor="white", markeredgecolor=INK, markeredgewidth=1.4,
                               label=FORECAST_NOTE) if line
@@ -1532,6 +1948,7 @@ def _finish_new(fig, axes, panel, path, L, dpi, qa, embed_text, handles, forecas
         _fit_period_ticks(fig, period_axis, [float(v) for v in panel["x"]], panel["labels"], L["tick"], renderer)
     if qa is not None:
         qa.update(_facts_new(fig, axes, title, value_lim, dpi or L["dpi"]))
+        qa.update(extra_facts or {})
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=dpi or L["dpi"], facecolor="white")
