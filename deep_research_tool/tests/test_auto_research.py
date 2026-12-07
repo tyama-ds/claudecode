@@ -1,5 +1,5 @@
 """
-Auto research (v1.16.0): the theme queue in Excel, drafting from trends
+Auto research (v1.16.0, review fixes in v1.16.1): the theme queue in Excel, drafting from trends
 and wishes, the runner that researches one theme after another, the
 recommendations / folders over finished research, the activity line, and
 the page. Fake LLM, fake search and a job manager that never runs a job:
@@ -377,6 +377,369 @@ def test_the_page(ui, tmp_path):
         main, errors2, _ = _load(browser, _url(ui, "/#history"), None)
         assert main.is_visible("#autoBtn") and "自動" in main.inner_text("#historyList .hist-row .meta")
         assert errors == [] and errors2 == []
+    finally:
+        browser.close()
+        pw.stop()
+
+
+# ---- v1.16.1: findings of the review of the first version -----------------
+
+class BlockingLLM(FakeLLM):
+    """Drafting that takes as long as the test wants."""
+
+    def __init__(self):
+        super().__init__()
+        self.entered, self.release = threading.Event(), threading.Event()
+
+    def generate(self, prompt, **kw):
+        self.entered.set()
+        self.release.wait(5)
+        return super().generate(prompt, **kw)
+
+
+class TestTextFixes:
+    def test_urls_and_file_names_are_not_keywords(self):
+        got = ar.terms("5G と 6G、3D を https://www.meti.go.jp/press/a.html で確認。a.html grew. Node.js")
+        assert got == ["5g", "6g", "3d", "確認", "grew", "node.js"]
+
+    @pytest.mark.parametrize("text,want", [
+        ("supply chain review in Thailand", "製造・ものづくり"),       # not AI (chain / Thailand), not EV (review)
+        ("Windows update の配信", "その他"),                            # not wind
+        ("職場環境の改善と生産性向上", "その他"),                        # not 環境 / 生産
+        ("生成AIの活用", "AI・デジタル"),
+        ("EVの普及", "製造・ものづくり"),
+    ])
+    def test_category_words_stand_alone(self, text, want):
+        assert ar.categorize(text) == want
+
+    def test_a_different_region_or_year_is_a_different_theme(self):
+        assert not ar.is_duplicate("中国の半導体産業の動向", ["米国の半導体産業の動向"])
+        assert not ar.is_duplicate("2026年の国内EV市場の動向", ["2025年の国内EV市場の動向"])
+        assert not ar.is_duplicate("炭素繊維の最新動向と主要プレイヤー、今後の見通し",
+                                   ["洋上風力の最新動向と主要プレイヤー、今後の見通し"])
+        # the same thing in other words is still the same theme
+        assert ar.is_duplicate("米国半導体産業の動向と今後の見通し", ["米国の半導体産業の動向"])
+        assert ar.is_duplicate("炭素繊維複合材料の国内市場の動向", ["国内の炭素繊維複合材料の市場動向"])
+
+    def test_an_llm_reply_with_prose_and_trailing_commas_is_read(self):
+        assert ar.parse_json_list('候補 [1] は次です。\n[{"theme": "a",}, {"theme": "b"},]\n以上 [終]') == [
+            {"theme": "a"}, {"theme": "b"}]
+        assert ar.parse_json_list("[" * 5000) == [] and ar.parse_json_list("なし") == []
+
+
+class TestStoreFixes:
+    def _store(self, tmp_path):
+        return ThemeStore(tmp_path / "auto_research")
+
+    def test_control_characters_and_formulas_are_stored_as_plain_text(self, tmp_path):
+        from openpyxl import load_workbook
+        store = self._store(tmp_path)
+        rec = store.add_theme("=HYPERLINK(\"http://x\",\"y\") の\x07動向を調べる", ar.SOURCE_MANUAL, reason="=1+1\x01")
+        store.themes[0]["source"] = {"not": "text"}                  # whatever ends up in memory is written
+        store.wishes.append({"id": "w", "text": "=SUM(A1)\x02", "added": ""})
+        assert store.save() and store.warning == ""
+        ws = load_workbook(store.path)["調査テーマ"]
+        assert ws.cell(row=2, column=2).data_type == "s" and ws.cell(row=2, column=2).value == rec["theme"]
+        assert "\x07" not in rec["theme"] and ws.cell(row=2, column=6).value == "=1+1"
+        assert ws.cell(row=2, column=6).data_type == "s"
+        assert load_workbook(store.path)["希望"].cell(row=2, column=2).data_type == "s"
+        assert ThemeStore(tmp_path / "auto_research").themes[0]["theme"] == rec["theme"]
+
+    def test_columns_and_sheets_a_person_added_are_kept(self, tmp_path):
+        from openpyxl import load_workbook
+        store = self._store(tmp_path)
+        store.add_theme("国内の炭素繊維市場の動向", ar.SOURCE_MANUAL)
+        store.add_theme("洋上風力発電の政策動向", ar.SOURCE_MANUAL)
+        store.save()
+        wb = load_workbook(store.path)
+        ws = wb["調査テーマ"]
+        ws.cell(row=1, column=13).value = "メモ"
+        ws.cell(row=3, column=13).value = "部長に確認"
+        ws.cell(row=3, column=4).value = "完了 "                       # a stray space
+        wb.create_sheet("覚え書き")["A1"] = "消さないで"
+        wb.save(store.path)
+        store.load()
+        assert store.themes[1]["status"] == "完了"
+        store.themes[0]["status"] = ar.STATUS_SKIPPED
+        assert store.save()
+        wb = load_workbook(store.path)
+        assert wb["覚え書き"]["A1"].value == "消さないで"
+        assert wb["調査テーマ"].cell(row=1, column=13).value == "メモ"
+        assert wb["調査テーマ"].cell(row=3, column=13).value == "部長に確認"
+        assert [r[3] for r in wb["調査テーマ"].iter_rows(min_row=2, values_only=True)] == ["除外", "完了"]
+
+    def test_a_copied_row_is_its_own_theme(self, tmp_path):
+        from openpyxl import load_workbook
+        store = self._store(tmp_path)
+        rec = store.add_theme("国内の炭素繊維市場の動向", ar.SOURCE_MANUAL)
+        rec.update(status=ar.STATUS_DONE, job_id="job-1")
+        store.save()
+        wb = load_workbook(store.path)
+        row = [c.value for c in wb["調査テーマ"][2]]
+        row[1] = "洋上風力発電の政策動向"
+        wb["調査テーマ"].append(row)
+        wb.save(store.path)
+        store.load()
+        first, copy = store.themes
+        assert first["id"] == rec["id"] and copy["id"] != rec["id"]
+        assert (copy["status"], copy["job_id"]) == ("予定", "")
+        ids = [t["id"] for t in ThemeStore(tmp_path / "auto_research").themes]
+        assert ids == [first["id"], copy["id"]]                       # the same id on every read
+
+    def test_an_unreadable_file_is_kept_as_a_copy(self, tmp_path):
+        store = self._store(tmp_path)
+        store.add_theme("国内の炭素繊維市場の動向", ar.SOURCE_MANUAL)
+        store.save()
+        broken = store.path.read_bytes()[:200]
+        store.path.write_bytes(broken)
+        again = self._store(tmp_path)
+        assert again.load_failed and "読めませんでした" in again.warning and again.themes == []
+        again.load()                                                  # not parsed again and again
+        assert store.path.read_bytes() == broken
+        again.add_theme("洋上風力発電の政策動向", ar.SOURCE_MANUAL)
+        assert again.save() and not again.load_failed
+        kept = list(store.folder.glob("themes.unreadable-*.xlsx"))
+        assert len(kept) == 1 and kept[0].read_bytes() == broken
+        assert [t["theme"] for t in self._store(tmp_path).themes] == ["洋上風力発電の政策動向"]
+
+    def test_edits_made_in_excel_while_a_write_failed_are_merged(self, tmp_path, monkeypatch):
+        from openpyxl import load_workbook
+        from pathlib import Path
+        store = self._store(tmp_path)
+        a = store.add_theme("国内の炭素繊維市場の動向", ar.SOURCE_MANUAL)
+        b = store.add_theme("洋上風力発電の政策動向", ar.SOURCE_MANUAL)
+        c = store.add_theme("全固体電池の量産化の技術課題", ar.SOURCE_MANUAL)
+        assert store.save()
+        # Excel holds the file: the program's changes cannot be written
+        real = Path.replace
+        monkeypatch.setattr(Path, "replace", lambda self, target: (_ for _ in ()).throw(PermissionError("locked")))
+        a["status"] = ar.STATUS_DONE
+        store.themes.remove(c)
+        new = store.add_theme("物流の自動化とロボット導入", ar.SOURCE_AUTO)
+        assert not store.save() and "Excel で開いている" in store.warning
+        monkeypatch.setattr(Path, "replace", real)
+        # the person edits and saves in Excel, then closes it
+        wb = load_workbook(store.path)
+        ws = wb["調査テーマ"]
+        ws.cell(row=3, column=2).value = "洋上風力発電の政策動向と入札制度"
+        ws.append([None, "米国の関税政策が鉄鋼業に与える影響"])
+        time.sleep(0.02)
+        wb.save(store.path)
+        store.load()
+        assert store.save() and store.warning == ""
+        got = {t["theme"]: t["status"] for t in self._store(tmp_path).themes}
+        assert got == {"国内の炭素繊維市場の動向": "完了", "洋上風力発電の政策動向と入札制度": "予定",
+                       "米国の関税政策が鉄鋼業に与える影響": "予定", new["theme"]: "予定"}
+        assert b["id"] in [t["id"] for t in store.themes]
+
+
+class TestRunnerFixes:
+    def test_stop_while_drafting_starts_no_research(self, tmp_path):
+        llm = BlockingLLM()
+        a, m, _, _ = _auto(tmp_path, llm=llm)
+        assert a.start(CONN, 2)["ok"]
+        assert llm.entered.wait(5)
+        assert a.state()["busy"] and not a.run_in_background("propose", CONN)    # one drafting at a time
+        a.stop()
+        assert "次の調査は始めません" in a.state()["activity"]["text"]
+        llm.release.set()
+        assert _wait(lambda: not a.running)
+        assert m.started == [] and not a.state()["busy"]
+
+    def test_the_runner_waits_for_a_search_asked_for_on_the_page(self, tmp_path):
+        llm = BlockingLLM()
+        a, m, _, search = _auto(tmp_path, llm=llm)
+        assert a.run_in_background("propose", CONN, 5)
+        assert llm.entered.wait(5)
+        assert a.start(CONN, 1)["ok"]
+        time.sleep(0.3)
+        assert m.started == [] and len(llm.prompts) == 0 and len(search.queries) == 2   # no second drafting
+        llm.release.set()
+        assert _wait(lambda: len(m.started) == 1)
+        m.finish_all()
+        assert _wait(lambda: not a.running)
+
+    def test_a_theme_left_in_progress_by_a_restart_can_be_used_again(self, tmp_path):
+        store = ThemeStore(tmp_path / "auto_research")
+        for theme, job in (("国内の炭素繊維市場の動向", "gone"), ("洋上風力発電の政策動向", "job-ok"),
+                           ("全固体電池の量産化の技術課題", "job-ng"), ("物流の自動化とロボット導入", "")):
+            store.add_theme(theme, ar.SOURCE_AUTO).update(status=ar.STATUS_RUNNING, job_id=job, started="x")
+        store.save()
+        records = [{"job_id": "job-ok", "state": "completed", "query": "q", "params_summary": {}, "result": {}},
+                   {"job_id": "job-ng", "state": "error", "query": "q", "params_summary": {}, "result": {}}]
+        a, m, _, _ = _auto(tmp_path, manager=Manager(tmp_path, records))
+        assert [t["status"] for t in a.state()["themes"]] == ["予定", "完了", "失敗", "予定"]
+        assert a.theme_action(a.store.themes[0]["id"], "delete")
+        # typed by hand in Excel while nothing runs: the same
+        a.store.themes[0]["status"] = ar.STATUS_RUNNING
+        a.store.save()
+        assert ar.STATUS_RUNNING not in [t["status"] for t in a.state()["themes"]]
+
+    def test_the_running_theme_cannot_be_deleted(self, tmp_path):
+        a, m, _, _ = _auto(tmp_path)
+        assert a.start(CONN, 1)["ok"]
+        assert _wait(lambda: a.current is not None)
+        assert not a.theme_action(a.current["id"], "delete")
+        assert a.state()["themes"] and a.state()["current"]["id"] == a.current["id"]
+        m.finish_all()
+        assert _wait(lambda: not a.running)
+
+    def test_top_goes_before_the_themes_from_wishes(self, tmp_path):
+        a, m, _, _ = _auto(tmp_path)
+        auto_made = a.store.add_theme("洋上風力発電の政策動向", ar.SOURCE_AUTO)
+        a.store.add_theme("国内の炭素繊維市場の動向", ar.SOURCE_MANUAL)
+        a.store.add_theme("全固体電池の量産化の技術課題", ar.SOURCE_WISH)
+        a.store.save()
+        assert a._next_theme()["source"] == ar.SOURCE_MANUAL
+        assert a.theme_action(auto_made["id"], "top")
+        assert a._next_theme()["id"] == auto_made["id"]
+        assert ThemeStore(tmp_path / "auto_research").themes[0]["pinned"] == ar.PINNED     # kept in the file
+        a._mark(auto_made["id"], ar.STATUS_DONE)
+        assert a._next_theme()["source"] == ar.SOURCE_MANUAL and not a.store.themes[0]["pinned"]
+
+    def test_an_llm_reply_with_wrong_types_cannot_break_the_file(self, tmp_path):
+        llm = FakeLLM(themes=[
+            {"theme": {"x": 1}, "reason": "r"}, {"theme": 12345},
+            {"theme": "国内の炭素繊維複合材料の市場\x07動向と\n主要メーカー", "source": {"x": 1}, "reason": ["a"],
+             "category": ["材料・素材"], "wish": 3},
+            {"theme": "=cmd|' /C calc'!A0 を含む見出しの検証", "source": "手入力"}])
+        a, _, _, _ = _auto(tmp_path, llm=llm)
+        added = a.draft_themes(CONN, 5)
+        assert [t["theme"] for t in added] == ["国内の炭素繊維複合材料の市場動向と 主要メーカー",
+                                               "=cmd|' /C calc'!A0 を含む見出しの検証"]
+        assert {t["source"] for t in added} == {ar.SOURCE_AUTO} and a.store.warning == ""
+        assert len(ThemeStore(tmp_path / "auto_research").themes) == 2
+
+    def test_new_wishes_reach_the_trend_search_and_headlines_get_no_priority(self, tmp_path):
+        a, _, _, search = _auto(tmp_path, llm=FakeLLM(fail=True))
+        for w in ("材料の話題", "産業のトレンド", "欧州の規制", "米国産業のトレンド"):
+            a.add_wish(w)
+        added = a.draft_themes(CONN, 6)
+        assert [q.split(" ")[0] for q in search.queries[:2]] == ["米国産業のトレンド", "欧州の規制"]
+        assert len(search.queries) == 3 and "トレンド" in search.queries[2]         # one general look around
+        from_web = [t for t in added if t["source"] == ar.SOURCE_TREND]
+        assert from_web and all(not t["wish"] for t in from_web)
+        assert added[0]["source"] == ar.SOURCE_WISH and added[0]["wish"] == "米国産業のトレンド"
+
+
+class TestLibraryFixes:
+    def test_the_plan_of_a_real_research_and_a_word_report(self, tmp_path):
+        from docx import Document
+        report = tmp_path / "job-w" / "reports" / "r.docx"
+        report.parent.mkdir(parents=True)
+        doc = Document()
+        for _ in range(6):
+            doc.add_paragraph("ペロブスカイト太陽電池の耐久性と量産コスト。ペロブスカイトの変換効率。")
+        doc.save(str(report))
+        rec = {"job_id": "job-w", "query": "次世代太陽電池の開発動向", "state": "completed", "finished_at": 5.0,
+               "params_summary": {"auto_research": "t1"},
+               "result": {"report_path": str(report),
+                          "plan": {"title": "t", "summary": "s", "table_of_contents": {"items": [
+                              {"title": "タンデム構造の技術", "subsections": [{"title": "封止材の選定"}]}, "市場規模"]}}}}
+        a, m, _, _ = _auto(tmp_path, manager=Manager(tmp_path, [rec]))
+        item = a.library()["folders"][0]["items"][0]
+        assert "ペロブスカイト" in item["keywords"] and "変換効率" in item["keywords"]      # the Word report
+        text = a._record_text(rec)
+        assert "タンデム構造の技術" in text and "封止材の選定" in text and "市場規模" in text
+        # odd shapes never break the page
+        for plan in ("text", {"table_of_contents": "x"}, {"items": {"a": 1}}, {"table_of_contents": {"items": None}}):
+            m.records = [dict(rec, job_id=f"j{len(str(plan))}", result={"plan": plan})]
+            assert a.library()["count"] == 1
+
+    def test_the_category_in_the_theme_list_wins_and_latin_wishes_match_whole_words(self, tmp_path):
+        recs = [{"job_id": "job-1", "query": "supply chain retail review", "state": "completed", "finished_at": 2.0,
+                 "params_summary": {}, "result": {}},
+                {"job_id": "job-2", "query": "生成AIの製造業での活用事例", "state": "completed", "finished_at": 1.0,
+                 "params_summary": {}, "result": {}}]
+        a, m, _, _ = _auto(tmp_path, manager=Manager(tmp_path, recs))
+        a.add_wish("AIの話題")
+        lib = a.library()
+        assert [r["job_id"] for r in lib["recommended"]] == ["job-2"]             # not "chain" / "retail"
+        t = a.store.add_theme("生成AIの製造業での活用", ar.SOURCE_MANUAL)
+        t.update(status=ar.STATUS_DONE, job_id="job-2", category="製造・ものづくり")
+        a.store.save()
+        folders = {f["category"]: [i["job_id"] for i in f["items"]] for f in a.library()["folders"]}
+        assert folders["製造・ものづくり"] == ["job-1", "job-2"]
+
+    def test_the_library_is_not_recomputed_on_every_poll(self, tmp_path, monkeypatch):
+        a, m, _, _ = _auto(tmp_path, manager=Manager(tmp_path, _records(tmp_path)))
+        calls = []
+        real = ar.extract_keywords
+        monkeypatch.setattr(ar, "extract_keywords", lambda docs, top=8: calls.append(1) or real(docs, top))
+        first = a.library()
+        assert a.library() is first and len(calls) == 1
+        a.add_wish("材料の話題")
+        assert a.library() is not first and len(calls) == 2
+        m.records = m.records[1:]
+        assert a.library()["count"] == 2 and len(calls) == 3
+
+
+class TestApiFixes:
+    def test_odd_numbers_and_bodies_get_a_plain_answer(self, ui):
+        raw = lambda path, data: urllib.request.Request(_url(ui, path), method="POST", data=data,
+                                                        headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(raw("/api/auto/propose", b'{"count": 1e999}'), timeout=10) as res:
+            assert res.status == 202
+        assert _wait(lambda: not _state(ui)["busy"])
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(raw("/api/auto/wish", b"[" * 200000), timeout=10)
+        assert e.value.code == 400
+        with urllib.request.urlopen(raw("/api/auto/start", b'{"provider": "openai", "openai_api_key": "sk-test", '
+                                                           b'"max_runs": 1e999}'), timeout=10) as res:
+            assert json.loads(res.read())["max_runs"] == ar.DEFAULT_MAX_RUNS
+
+    def test_the_download_never_replaces_a_file_it_could_not_read(self, ui, tmp_path):
+        assert _post(ui, "/api/auto/theme", {"text": "鉄鋼業の脱炭素投資の動向"})[0] == 200
+        path = ui.auto_research.store.path
+        broken = path.read_bytes()[:150]
+        time.sleep(0.02)
+        path.write_bytes(broken)
+        assert "読めませんでした" in _state(ui)["warning"]
+        with urllib.request.urlopen(_url(ui, "/api/auto/themes.xlsx"), timeout=10) as res:
+            assert res.read() == broken
+        assert path.read_bytes() == broken and not list(path.parent.glob("themes.unreadable-*"))
+
+
+def test_page_messages_narrow_screen_and_session_keys(ui):
+    pw, browser = _browser()
+    try:
+        context = browser.new_context()                                # two tabs of one browser
+        page, errors = context.new_page(), []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(_url(ui, "/auto"))
+        page.wait_for_selector("#themeBtn")
+        # a refused theme: the reason stays on the screen (it used to vanish at once)
+        page.fill("#themeText", "短")
+        page.click("#themeBtn")
+        page.wait_for_selector("#themeError.show")
+        page.wait_for_timeout(3500)                                    # one more refresh of the page
+        assert "短すぎる" in page.inner_text("#themeError") and page.input_value("#themeText") == "短"
+        assert not page.is_visible("#storeWarning")
+        # no key in this tab yet: it is asked from the research page's tab
+        assert _post(ui, "/api/auto/theme", {"text": "国内の炭素繊維複合材料の市場動向と主要メーカーの戦略と今後の投資計画"})[0] == 200
+        main = context.new_page()
+        main.goto(_url(ui, "/"))
+        main.wait_for_selector("#autoBtn")
+        assert main.evaluate("window.name") == "drt_main"
+        main.evaluate("sessionStorage.setItem('drt_secrets_session', JSON.stringify({openai_api_key: 'sk-later'}))")
+        page.on("dialog", lambda d: d.accept())
+        page.fill("#maxRuns", "1")
+        page.click("#startBtn")
+        page.wait_for_function("document.getElementById('actText').textContent.includes('を調査中')", timeout=8000)
+        assert not page.is_visible("#runError")
+        assert page.evaluate("JSON.parse(sessionStorage.getItem('drt_secrets_session')).openai_api_key") == "sk-later"
+        # a phone: the whole line 「…」を調査中 is readable
+        page.set_viewport_size({"width": 390, "height": 800})
+        page.wait_for_timeout(200)
+        fits = page.evaluate("(() => { const e = document.getElementById('actText');"
+                             " return e.scrollWidth <= e.clientWidth + 1 && e.scrollHeight <= e.clientHeight + 1; })()")
+        assert fits and "を調査中" in page.inner_text("#actText")
+        wide = page.evaluate("""(() => { const w = innerWidth, out = [];
+          document.querySelectorAll('body *').forEach(e => { const r = e.getBoundingClientRect();
+            if (r.right > w + 1 && r.width > 0) out.push(e.tagName + '#' + e.id + ' ' + Math.round(r.right)); });
+          return out; })()""")
+        assert wide == [], wide
+        assert errors == [], errors
     finally:
         browser.close()
         pw.stop()

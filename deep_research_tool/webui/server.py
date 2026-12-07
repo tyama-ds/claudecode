@@ -1821,7 +1821,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
         if action == "start":
             try:
                 max_runs = int(params.get("max_runs") or 0) or None
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 max_runs = None
             out = auto.start(conn, max_runs) if max_runs else auto.start(conn)
             self._send_json(out, 200 if out.get("ok") else (400 if out.get("missing") else 409))
@@ -1848,7 +1848,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
         elif action in ("propose", "trends"):
             try:
                 count = max(1, min(10, int(params.get("count") or 5)))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 count = 5
             ok = auto.run_in_background("trends" if action == "trends" else "propose", conn, count)
             self._send_json({"ok": ok, **({} if ok else {"error": "いま別の処理（検索・起案）が動いています"})},
@@ -1975,7 +1975,9 @@ class WebUIHandler(BaseHTTPRequestHandler):
             auto = self._auto()
             with auto._lock:
                 auto.store.load()
-                auto.store.save()                      # the file as of now
+                # a download never replaces a file that could not be read
+                if not auto.store.load_failed and (auto.store._dirty or not auto.store.path.is_file()):
+                    auto.store.save()
             if auto.store.path.is_file():
                 self._send_file(auto.store.path,
                                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", download=True)
@@ -2097,7 +2099,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
             try:
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length) or b"{}")
-            except (ValueError, json.JSONDecodeError):
+            except (ValueError, RecursionError):
                 self._send_json({"error": "invalid JSON body"}, 400)
                 return
             self._handle_auto(parsed.path[len("/api/auto/"):], body if isinstance(body, dict) else {})

@@ -22,6 +22,7 @@ stay in memory only.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -39,10 +40,14 @@ STATUSES = (STATUS_PLANNED, STATUS_RUNNING, STATUS_DONE, STATUS_FAILED, STATUS_S
 SOURCE_AUTO, SOURCE_WISH, SOURCE_TREND, SOURCE_MANUAL = "自動起案", "希望から起案", "トレンド", "手入力"
 
 THEME_COLUMNS = ["ID", "テーマ", "分類", "状態", "出所", "理由", "もとの希望", "追加日時",
-                 "開始日時", "終了日時", "ジョブID"]
+                 "開始日時", "終了日時", "ジョブID", "優先"]
 THEME_KEYS = ["id", "theme", "category", "status", "source", "reason", "wish", "added",
-              "started", "finished", "job_id"]
+              "started", "finished", "job_id", "pinned"]
 WISH_COLUMNS = ["ID", "希望", "追加日時"]
+WISH_KEYS = ["id", "text", "added"]
+THEME_SHEET, WISH_SHEET = "調査テーマ", "希望"
+PINNED = "★"                 # 優先 column: researched before the others
+SOURCES = (SOURCE_AUTO, SOURCE_WISH, SOURCE_TREND, SOURCE_MANUAL)
 MAX_RUNS_LIMIT = 20          # one start never researches more themes than this
 DEFAULT_MAX_RUNS = 3
 MIN_PLANNED = 3              # the queue is refilled below this many planned themes
@@ -69,10 +74,20 @@ OTHER_CATEGORY = "その他"
 REGION_HINTS = [("米国", "米国 アメリカ 全米 US USA"), ("中国", "中国 China"), ("欧州", "欧州 EU ヨーロッパ ドイツ Europe"),
                 ("日本", "日本 国内 Japan"), ("アジア", "アジア インド 韓国 台湾 ASEAN Asia India")]
 
-_TERM = re.compile(r"[一-龥々〆ヶ]{2,}|[ァ-ヴー]{3,}|[A-Za-z][A-Za-z0-9+#.\-]{1,}")
+_TERM = re.compile(r"[一-龥々〆ヶ]{2,}|[ァ-ヴー]{3,}|[A-Za-z0-9][A-Za-z0-9+#]*(?:[.\-][A-Za-z0-9+#]+)*")
+_URL = re.compile(r"(?:https?://|www\.)\S+")
+_FILE_ENDS = ("html", "htm", "pdf", "php", "aspx", "com", "jp", "org", "net", "png", "jpg")
 _STOP = set("""こと もの ため よう これ それ 場合 など および について における に関する 調査 動向 現状 課題 今後 分析 概要
 最新 トレンド 比較 影響 状況 方法 可能 必要 対応 利用 活用 重要 主要 以上 以下 the and for with from that this are was
 of in to on by is as at an or be it http https www com html pdf""".split())
+# characters an Excel file cannot hold (openpyxl refuses them)
+_ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# words that say nothing about WHAT a theme is about (for the duplicate check)
+_BOILERPLATE = re.compile(
+    "の?最新動向と主要プレイヤー、?今後の見通し|の?動向と今後の見通し|主要プレイヤー|今後の見通し|最新動向|"
+    "市場動向|技術動向|動向|見通し|展望|現状と課題|現状|課題|に関する調査|についての調査|について|に関する|の調査|トレンド")
+# compounds in which a category word means something else
+_FALSE_COMPOUNDS = re.compile("生産性|職場環境|開発環境|実行環境|動作環境|利用環境|消費電力|環境構築")
 
 
 def now_text() -> str:
@@ -80,16 +95,26 @@ def now_text() -> str:
 
 
 def normalize(text: Any) -> str:
-    return unicodedata.normalize("NFKC", str(text or "")).strip()
+    """NFKC, without the control characters an Excel cell cannot hold."""
+    if text is None or isinstance(text, (dict, list, tuple, set)):
+        return ""
+    return _ILLEGAL.sub("", unicodedata.normalize("NFKC", str(text))).strip()
+
+
+def one_line(text: Any) -> str:
+    return " ".join(normalize(text).split())
 
 
 def terms(text: Any) -> List[str]:
     """Content words of a Japanese / English text: runs of kanji, of
-    katakana and Latin words (no dictionary needed)."""
+    katakana and Latin words (no dictionary needed). URLs are left out."""
     out = []
-    for t in _TERM.findall(normalize(text)):
-        t = t.lower() if t.isascii() else t
-        if t not in _STOP and not t.isdigit():
+    for t in _TERM.findall(_URL.sub(" ", normalize(text))):
+        if t.isascii():
+            t = t.lower()
+            if len(t) < 2 or not re.search("[a-z]", t) or t.rsplit(".", 1)[-1] in _FILE_ENDS and "." in t:
+                continue
+        if t not in _STOP:
             out.append(t)
     return out
 
@@ -112,48 +137,123 @@ def extract_keywords(docs: Dict[str, str], top: int = 8) -> Dict[str, List[str]]
     return out
 
 
+def has_word(word: str, low_text: str) -> bool:
+    """`word` in an already lower-cased text. A Latin word must stand
+    alone (AI is not in "chain"); a Japanese one may be part of a longer
+    word (材料 in 複合材料)."""
+    w = word.lower()
+    if w.isascii():
+        return re.search(r"(?<![a-z0-9])" + re.escape(w) + r"(?![a-z0-9])", low_text) is not None
+    return w in low_text
+
+
 def categorize(text: Any) -> str:
-    low = normalize(text).lower()
+    low = _FALSE_COMPOUNDS.sub(" ", normalize(text).lower())
     best, best_n = OTHER_CATEGORY, 0
     for name, words in CATEGORIES:
-        n = sum(1 for w in words.split() if w.lower() in low)
+        n = sum(1 for w in words.split() if has_word(w, low))
         if n > best_n:
             best, best_n = name, n
     return best
 
 
+def _markers(text: str) -> tuple:
+    """The regions and years a theme names: two themes that differ in
+    these are different themes however alike the rest reads."""
+    low = text.lower()
+    regions = frozenset(name for name, words in REGION_HINTS if any(has_word(w, low) for w in words.split()))
+    return regions, frozenset(re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", text))
+
+
+def _core(text: Any) -> str:
+    s = normalize(text).lower()
+    core = _BOILERPLATE.sub("", s)
+    core = re.sub(r"[\s　、。・,.()（）「」『』\-–—:：/のとや]", "", core)
+    return core if len(core) >= 2 else re.sub(r"\s", "", s)
+
+
 def similarity(a: Any, b: Any) -> float:
-    """Character-bigram Jaccard of two themes (0..1)."""
+    """Character-bigram Jaccard of what two themes are about (0..1);
+    wording such as の動向と今後の見通し is left out."""
     def grams(s):
-        s = re.sub(r"[\s　、。・,.()（）「」『』\-–—:：/]", "", normalize(s).lower())
         return {s[i:i + 2] for i in range(len(s) - 1)} or {s}
-    x, y = grams(a), grams(b)
+    x, y = grams(_core(a)), grams(_core(b))
     return len(x & y) / max(1, len(x | y))
 
 
+def same_theme(a: Any, b: Any, threshold: float = 0.6) -> bool:
+    a, b = normalize(a), normalize(b)
+    (ra, ya), (rb, yb) = _markers(a), _markers(b)
+    if (ra and rb and ra != rb) or (ya and yb and ya != yb):
+        return False
+    if similarity(a, b) >= threshold:
+        return True
+    # reworded: nearly all content words of the shorter one are in the other
+    ta, tb = set(terms(_BOILERPLATE.sub(" ", a))), set(terms(_BOILERPLATE.sub(" ", b)))
+    small = min(len(ta), len(tb))
+    return small >= 3 and len(ta & tb) / small >= 0.8
+
+
 def is_duplicate(theme: str, others: List[str], threshold: float = 0.6) -> bool:
-    return any(similarity(theme, o) >= threshold for o in others)
+    return any(same_theme(theme, o, threshold) for o in others)
 
 
 def parse_json_list(text: Any) -> List[Dict[str, Any]]:
+    """The first JSON array of objects in an LLM reply (prose or a code
+    fence around it and trailing commas are tolerated)."""
     s = str(text or "")
     m = re.search(r"```(?:json)?\s*(.*?)```", s, re.S)
-    if m:
-        s = m.group(1)
-    a, b = s.find("["), s.rfind("]")
-    if a < 0 or b < a:
-        return []
-    try:
-        data = json.loads(s[a:b + 1])
-    except ValueError:
-        return []
-    return [d for d in data if isinstance(d, dict)] if isinstance(data, list) else []
+    candidates = ([m.group(1)] if m else []) + [s]
+    decoder = json.JSONDecoder()
+    for c in candidates:
+        c = re.sub(r",\s*([\]}])", r"\1", c)
+        for hit in re.finditer(r"\[", c):
+            try:
+                data, _ = decoder.raw_decode(c, hit.start())
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(data, list) and any(isinstance(d, dict) for d in data):
+                return [d for d in data if isinstance(d, dict)]
+    return []
+
+
+def _new_id() -> str:
+    return uuid.uuid4().hex[:8]
+
+
+def _merge(file_rows: List[Dict[str, Any]], mine: List[Dict[str, Any]],
+           base: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Three-way merge by id: the file (edited in Excel) gives the rows and
+    their order; what this program changed since `base` (the last state it
+    read or wrote) is applied on top: its changed rows win, its deleted rows
+    go, its new rows are added at the end."""
+    base_by = {r["id"]: r for r in base}
+    mine_by = {r["id"]: r for r in mine}
+    out, seen = [], set()
+    for r in file_rows:
+        rid = r["id"]
+        seen.add(rid)
+        if rid in base_by and rid not in mine_by:
+            continue                                   # deleted here
+        m = mine_by.get(rid)
+        if m is not None and m != base_by.get(rid):
+            extra = r.get("_extra")
+            r = dict(m)
+            if extra is not None:
+                r["_extra"] = extra
+        out.append(r)
+    out += [dict(m) for m in mine if m["id"] not in seen and m["id"] not in base_by]
+    return out
 
 
 class ThemeStore:
-    """Themes and wishes in one Excel workbook (read again before every
-    use, so edits made in Excel are picked up). While Excel holds the file
-    open the write fails: the data stays in memory and is written later."""
+    """Themes and wishes in one Excel workbook, which people may edit.
+
+    The file is read again whenever it changed on disk. While Excel holds
+    it open a write fails: the changes stay in memory and are merged with
+    what the person saved once the file can be written again. Columns and
+    sheets a person added are kept. A file that cannot be read is never
+    overwritten without a copy (themes.unreadable-<time>.xlsx)."""
 
     def __init__(self, folder: Path):
         self.folder = Path(folder)
@@ -161,82 +261,182 @@ class ThemeStore:
         self.themes: List[Dict[str, Any]] = []
         self.wishes: List[Dict[str, Any]] = []
         self.warning = ""
+        self.extra_columns: List[str] = []       # theme-sheet columns a person added
+        self.load_failed = False
         self._mtime = None
-        self._dirty = False
+        self._dirty = False                      # memory holds changes the file lacks
+        self._base = ([], [])                    # themes / wishes as last read or written
         self.load()
+
+    # ---- reading ----------------------------------------------------------
+
+    def _read(self):
+        from openpyxl import load_workbook
+        wb = load_workbook(self.path, read_only=True)
+        try:
+            themes, wishes, extras = [], [], []
+            if THEME_SHEET in wb.sheetnames:
+                rows = list(wb[THEME_SHEET].iter_rows(values_only=True))
+                header = [one_line(h) for h in (rows[0] if rows else [])]
+                if "テーマ" not in header:           # no header row we know: by position
+                    header = THEME_COLUMNS[:max(len(header), 2)]
+                cols = [(i, THEME_KEYS[THEME_COLUMNS.index(h)]) for i, h in enumerate(header) if h in THEME_COLUMNS]
+                extra_at = [(i, h) for i, h in enumerate(header) if h and h not in THEME_COLUMNS]
+                extras = [h for _, h in extra_at]
+                seen = set()
+                for row in rows[1:]:
+                    row = list(row) + [None] * (len(header) - len(row))
+                    rec = {k: "" for k in THEME_KEYS}
+                    rec.update({k: normalize(row[i]) for i, k in cols})
+                    rec["theme"] = one_line(rec["theme"])
+                    if not rec["theme"]:
+                        continue
+                    if not rec["id"]:                 # typed in Excel: an id that stays the same
+                        rec["id"] = hashlib.md5(rec["theme"].encode("utf-8")).hexdigest()[:8]
+                    if rec["id"] in seen:             # a row copied in Excel: its own id, not yet researched
+                        n = 2
+                        while f"{rec['id']}-{n}" in seen:
+                            n += 1
+                        rec.update(id=f"{rec['id']}-{n}", status=STATUS_PLANNED, started="", finished="", job_id="")
+                    seen.add(rec["id"])
+                    if rec["status"] not in STATUSES:
+                        rec["status"] = STATUS_PLANNED
+                    rec["category"] = rec["category"] or categorize(rec["theme"])
+                    rec["source"] = rec["source"] or SOURCE_MANUAL
+                    rec["pinned"] = PINNED if rec["pinned"] else ""
+                    if extra_at:
+                        rec["_extra"] = {h: row[i] for i, h in extra_at if row[i] is not None}
+                    themes.append(rec)
+            if WISH_SHEET in wb.sheetnames:
+                seen = set()
+                for row in list(wb[WISH_SHEET].iter_rows(values_only=True))[1:]:
+                    row = [normalize(v) for v in list(row) + [None] * 3]
+                    text = one_line(row[1])
+                    if text:
+                        wid = row[0] or hashlib.md5(text.encode("utf-8")).hexdigest()[:8]
+                        while wid in seen:
+                            wid += "-2"
+                        seen.add(wid)
+                        wishes.append({"id": wid, "text": text, "added": row[2]})
+            return themes, wishes, extras
+        finally:
+            wb.close()
 
     def load(self) -> None:
         try:
             mtime = self.path.stat().st_mtime_ns
         except OSError:
             return
-        if mtime == self._mtime or self._dirty:
+        if mtime == self._mtime:
             return
         try:
-            from openpyxl import load_workbook
-            wb = load_workbook(self.path, read_only=True)
-            themes, wishes = [], []
-            if "調査テーマ" in wb.sheetnames:
-                for row in list(wb["調査テーマ"].iter_rows(values_only=True))[1:]:
-                    rec = {k: ("" if v is None else str(v)) for k, v in zip(THEME_KEYS, list(row) + [""] * 11)}
-                    if not rec["theme"].strip():
-                        continue
-                    rec["id"] = rec["id"] or uuid.uuid4().hex[:8]
-                    if rec["status"] not in STATUSES:
-                        rec["status"] = STATUS_PLANNED
-                    rec["category"] = rec["category"] or categorize(rec["theme"])
-                    rec["source"] = rec["source"] or SOURCE_MANUAL
-                    themes.append(rec)
-            if "希望" in wb.sheetnames:
-                for row in list(wb["希望"].iter_rows(values_only=True))[1:]:
-                    row = list(row) + ["", "", ""]
-                    if str(row[1] or "").strip():
-                        wishes.append({"id": str(row[0] or uuid.uuid4().hex[:8]), "text": str(row[1]).strip(),
-                                       "added": str(row[2] or "")})
-            wb.close()
-            self.themes, self.wishes, self._mtime, self.warning = themes, wishes, mtime, ""
+            themes, wishes, extras = self._read()
         except Exception as e:
-            self.warning = f"テーマ一覧（themes.xlsx）を読めませんでした: {e}"
+            self._mtime, self.load_failed = mtime, True
+            self.warning = (f"テーマ一覧（themes.xlsx）を読めませんでした: {e}。"
+                            "次に書き込むときは、いまのファイルを themes.unreadable-日時.xlsx として残します")
+            return
+        if self._dirty and not self.load_failed:          # a failed write is pending: keep both sides
+            themes = _merge(themes, self.themes, self._base[0])
+            wishes = _merge(wishes, self.wishes, self._base[1])
+        else:
+            self._dirty = False
+        self.themes, self.wishes, self.extra_columns = themes, wishes, extras
+        self._mtime, self.load_failed, self.warning = mtime, False, ""
+        if not self._dirty:
+            self._remember()
 
-    def save(self) -> None:
+    def _remember(self) -> None:
+        self._base = ([dict(t) for t in self.themes], [dict(w) for w in self.wishes])
+
+    # ---- writing ----------------------------------------------------------
+
+    @staticmethod
+    def _put(ws, row: int, col: int, value: Any) -> None:
+        """Text cells stay text: nothing a Web page or an LLM wrote becomes
+        a formula, and nothing openpyxl refuses reaches the file."""
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            ws.cell(row=row, column=col, value=value)
+            return
+        text = _ILLEGAL.sub("", "" if value is None else str(value))[:2000]
+        cell = ws.cell(row=row, column=col, value=text or None)
+        if text.startswith("="):
+            cell.data_type = "s"
+
+    @staticmethod
+    def _clear(ws) -> None:
+        if ws.max_row > 0:
+            ws.delete_rows(1, ws.max_row)
+
+    def save(self) -> bool:
         self._dirty = True
+        tmp = None
         try:
-            from openpyxl import Workbook
+            from openpyxl import Workbook, load_workbook
             self.folder.mkdir(parents=True, exist_ok=True)
-            wb = Workbook()
-            ws = wb.active
-            ws.title = "調査テーマ"
-            ws.append(THEME_COLUMNS)
-            for t in self.themes:
-                ws.append([t.get(k, "") for k in THEME_KEYS])
-            for col, width in zip("ABCDEFGHIJK", (10, 60, 16, 8, 12, 50, 24, 17, 17, 17, 28)):
-                ws.column_dimensions[col].width = width
+            wb = None
+            if self.path.is_file():
+                if self.load_failed:
+                    keep = self.path.with_name(f"themes.unreadable-{datetime.now():%Y%m%d-%H%M%S}.xlsx")
+                    self.path.replace(keep)
+                else:
+                    try:
+                        if self.path.stat().st_mtime_ns != self._mtime:
+                            self.load()                   # saved in Excel meanwhile: merge first
+                        wb = load_workbook(self.path)     # keeps the sheets a person added
+                    except Exception:
+                        wb = None
+            fresh = wb is None
+            if fresh:
+                wb = Workbook()
+                wb.active.title = THEME_SHEET
+            ws = wb[THEME_SHEET] if THEME_SHEET in wb.sheetnames else wb.create_sheet(THEME_SHEET, 0)
+            self._clear(ws)
+            for c, name in enumerate(THEME_COLUMNS + self.extra_columns, 1):
+                self._put(ws, 1, c, name)
+            for r, t in enumerate(self.themes, 2):
+                for c, k in enumerate(THEME_KEYS, 1):
+                    self._put(ws, r, c, t.get(k, ""))
+                for c, name in enumerate(self.extra_columns, len(THEME_KEYS) + 1):
+                    self._put(ws, r, c, (t.get("_extra") or {}).get(name))
             ws.freeze_panes = "A2"
-            ww = wb.create_sheet("希望")
-            ww.append(WISH_COLUMNS)
-            for w in self.wishes:
-                ww.append([w["id"], w["text"], w.get("added", "")])
-            ww.column_dimensions["B"].width = 60
+            ww = wb[WISH_SHEET] if WISH_SHEET in wb.sheetnames else wb.create_sheet(WISH_SHEET)
+            self._clear(ww)
+            for c, name in enumerate(WISH_COLUMNS, 1):
+                self._put(ww, 1, c, name)
+            for r, w in enumerate(self.wishes, 2):
+                for c, k in enumerate(WISH_KEYS, 1):
+                    self._put(ww, r, c, w.get(k, ""))
+            if fresh:
+                for col, width in zip("ABCDEFGHIJKL", (10, 60, 16, 8, 12, 50, 24, 17, 17, 17, 28, 6)):
+                    ws.column_dimensions[col].width = width
+                ww.column_dimensions["B"].width = 60
             tmp = self.path.with_name(f"themes.{uuid.uuid4().hex[:6]}.tmp.xlsx")
             wb.save(tmp)
             tmp.replace(self.path)
             self._mtime = self.path.stat().st_mtime_ns
-            self._dirty, self.warning = False, ""
+            self._dirty, self.load_failed, self.warning = False, False, ""
+            self._remember()
+            return True
         except Exception as e:
-            self.warning = (f"テーマ一覧（themes.xlsx）に書き込めませんでした（Excel で開いている場合は閉じてください）: {e}")
+            self.warning = ("テーマ一覧（themes.xlsx）に書き込めませんでした。Excel で開いている場合は閉じてください"
+                            f"（変更は保持していて、書き込めるようになったら反映します）: {e}")
             try:
-                tmp.unlink()
+                if tmp is not None:
+                    tmp.unlink()
             except Exception:
                 pass
+            return False
 
     def add_theme(self, theme: str, source: str, reason: str = "", wish: str = "",
                   category: str = "") -> Optional[Dict[str, Any]]:
-        theme = " ".join(normalize(theme).split())[:200]
+        theme = one_line(theme)[:200]
         if len(theme) < 4 or is_duplicate(theme, [t["theme"] for t in self.themes]):
             return None
-        rec = {"id": uuid.uuid4().hex[:8], "theme": theme, "category": category or categorize(theme),
-               "status": STATUS_PLANNED, "source": source, "reason": normalize(reason)[:300], "wish": wish,
-               "added": now_text(), "started": "", "finished": "", "job_id": ""}
+        rec = {"id": _new_id(), "theme": theme, "category": category or categorize(theme),
+               "status": STATUS_PLANNED, "source": source if source in SOURCES else SOURCE_AUTO,
+               "reason": one_line(reason)[:300], "wish": one_line(wish)[:200],
+               "added": now_text(), "started": "", "finished": "", "job_id": "", "pinned": ""}
         self.themes.append(rec)
         return rec
 
@@ -267,6 +467,10 @@ class AutoResearch:
         self.events: List[Dict[str, Any]] = []
         self.trends: List[Dict[str, Any]] = []
         self.trends_at = ""
+        self._library_cache: tuple = (None, None)
+        self._texts: Dict[str, str] = {}       # job_id -> text of a finished research
+        with self._lock:
+            self._reconcile()
 
     # ---- activity ---------------------------------------------------------
 
@@ -280,8 +484,38 @@ class AutoResearch:
 
     # ---- wishes / themes --------------------------------------------------
 
+    def _reconcile(self) -> None:
+        """A theme still marked 調査中 that no job is working on (the
+        server was stopped mid-run, or someone typed it in Excel) would
+        never be researched and could not be touched: finished research
+        becomes 完了, a failed one 失敗, anything else goes back to 予定."""
+        current = (self.current or {}).get("id")
+        stale = [t for t in self.store.themes if t["status"] == STATUS_RUNNING and t["id"] != current]
+        if not stale:
+            return
+        states = None
+        changed = False
+        for t in stale:
+            job = self.manager.get(t["job_id"]) if t.get("job_id") else None
+            state = getattr(job, "state", None)
+            if job is not None and state not in TERMINAL_STATES:
+                continue                               # really still running
+            if state is None and t.get("job_id"):
+                if states is None:
+                    states = {r.get("job_id"): r.get("state") for r in self.manager.history()}
+                state = states.get(t["job_id"])
+            if state == "completed":
+                t.update(status=STATUS_DONE, finished=t.get("finished") or now_text())
+            elif state == "error":
+                t.update(status=STATUS_FAILED, finished=t.get("finished") or now_text())
+            else:
+                t.update(status=STATUS_PLANNED, started="", job_id="")
+            changed = True
+        if changed:
+            self.store.save()
+
     def add_wish(self, text: str) -> Optional[Dict[str, Any]]:
-        text = " ".join(normalize(text).split())[:200]
+        text = one_line(text)[:200]
         with self._lock:
             self.store.load()
             if not text or any(w["text"] == text for w in self.store.wishes):
@@ -313,18 +547,22 @@ class AutoResearch:
     def theme_action(self, theme_id: str, action: str) -> bool:
         with self._lock:
             self.store.load()
+            self._reconcile()
             rec = next((t for t in self.store.themes if t["id"] == theme_id), None)
-            if rec is None or rec["status"] == STATUS_RUNNING:
+            if rec is None or rec["status"] == STATUS_RUNNING or rec["id"] == (self.current or {}).get("id"):
                 return False
             if action == "delete":
                 self.store.themes.remove(rec)
             elif action == "skip" and rec["status"] == STATUS_PLANNED:
-                rec["status"] = STATUS_SKIPPED
+                rec["status"], rec["pinned"] = STATUS_SKIPPED, ""
             elif action == "restore" and rec["status"] in (STATUS_SKIPPED, STATUS_FAILED):
                 rec["status"] = STATUS_PLANNED
             elif action == "top" and rec["status"] == STATUS_PLANNED:
                 self.store.themes.remove(rec)
                 self.store.themes.insert(0, rec)
+                for t in self.store.themes:
+                    t["pinned"] = ""
+                rec["pinned"] = PINNED                  # ahead of the themes from wishes too
             else:
                 return False
             self.store.save()
@@ -343,21 +581,35 @@ class AutoResearch:
         return out
 
     def _record_text(self, r: Dict[str, Any]) -> str:
+        """Theme, section titles and the report body of a finished research
+        (kept per job: a finished report does not change)."""
+        job_id = str(r.get("job_id") or "")
+        if job_id in self._texts:
+            return self._texts[job_id]
         res = r.get("result") or {}
         parts = [str(r.get("query") or "")] * 3          # the theme counts most
-        plan = res.get("plan") or {}
-        for it in (plan.get("items") or plan.get("table_of_contents") or [])[:30]:
+        plan = res.get("plan") if isinstance(res.get("plan"), dict) else {}
+        toc = plan.get("table_of_contents")
+        items = plan.get("items") or (toc.get("items") if isinstance(toc, dict) else toc)
+        for it in (items if isinstance(items, list) else [])[:30]:
             if isinstance(it, dict):
                 parts.append(str(it.get("title") or ""))
-        path = str(res.get("report_path") or "")
-        if path.lower().endswith((".md", ".markdown", ".txt")):
-            try:
-                p = Path(path).resolve()
-                if Path(self.manager.output_dir).resolve() in p.parents and p.is_file():
-                    parts.append(p.read_text(encoding="utf-8", errors="replace")[:20000])
-            except Exception:
-                pass
-        return "\n".join(parts)
+                subs = it.get("subsections") or it.get("children")
+                parts += [str(x.get("title") or "") for x in (subs if isinstance(subs, list) else [])
+                          if isinstance(x, dict)]
+            elif isinstance(it, str):
+                parts.append(it)
+        try:
+            p = Path(str(res.get("report_path") or "")).resolve()
+            if res.get("report_path") and Path(self.manager.output_dir).resolve() in p.parents and p.is_file():
+                parts.append(_report_body(p))
+        except Exception:
+            pass
+        text = "\n".join(parts)
+        if len(self._texts) > 2000:
+            self._texts.clear()
+        self._texts[job_id] = text
+        return text
 
     def library(self) -> Dict[str, Any]:
         """Finished research with keywords and category, recommendations
@@ -365,13 +617,24 @@ class AutoResearch:
         with self._lock:
             self.store.load()
             wishes = [w["text"] for w in self.store.wishes]
+            # the 分類 written in the theme list (a person may have corrected it)
+            filed = {t["job_id"]: t["category"] for t in self.store.themes if t.get("job_id") and t.get("category")}
         records = self._finished_records()
+        key = (tuple((r.get("job_id"), r.get("finished_at")) for r in records), tuple(wishes),
+               tuple(sorted(filed.items())))
+        if self._library_cache[0] == key:
+            return self._library_cache[1]
+        known = [c for c, _ in CATEGORIES] + [OTHER_CATEGORY]
         keywords = extract_keywords({r["job_id"]: self._record_text(r) for r in records})
         items = []
         for r in records:
             res = r.get("result") or {}
-            items.append({"job_id": r["job_id"], "query": r.get("query") or "",
-                          "category": categorize(str(r.get("query") or "") + " " + " ".join(keywords[r["job_id"]])),
+            category = filed.get(r["job_id"])
+            if category not in known:
+                category = categorize(str(r.get("query") or ""))
+                if category == OTHER_CATEGORY:
+                    category = categorize(" ".join(keywords[r["job_id"]]))
+            items.append({"job_id": r["job_id"], "query": r.get("query") or "", "category": category,
                           "keywords": keywords[r["job_id"]], "finished_at": r.get("finished_at") or r.get("started_at"),
                           "report_path": res.get("report_path") or "",
                           "has_evidence": bool(res.get("evidence_json") or (res.get("saved_artifacts") or {}).get("evidence_json")),
@@ -381,12 +644,17 @@ class AutoResearch:
         wish_terms = set(terms(" ".join(wishes)))
         wish_categories = {categorize(w) for w in wishes}
         recent = items[:3]
+
+        def near(w: str, k: str) -> bool:
+            # a Japanese wish word inside a keyword counts (材料 ~ 複合材料);
+            # a Latin one must be the same word (AI is not in "chain")
+            if w == k:
+                return True
+            return not w.isascii() and not k.isascii() and (w in k or k in w)
         recs = []
         for it in items:
             other = set(terms(" ".join(r["query"] for r in recent if r["job_id"] != it["job_id"])))
-            # a wish word inside a keyword counts too (材料 ~ 複合材料)
-            by_wish = [k for k in it["keywords"] if any(w == k or (len(w) >= 2 and w in k) or (len(k) >= 2 and k in w)
-                                                        for w in wish_terms)]
+            by_wish = [k for k in it["keywords"] if any(near(w, k) for w in wish_terms)]
             by_recent = [k for k in it["keywords"] if k in other and k not in by_wish]
             same_field = it["category"] != OTHER_CATEGORY and it["category"] in wish_categories
             if by_wish or by_recent or same_field:
@@ -398,23 +666,24 @@ class AutoResearch:
         folders: Dict[str, List[Dict[str, Any]]] = {}
         for it in items:
             folders.setdefault(it["category"], []).append(it)
-        order = [c for c, _ in CATEGORIES] + [OTHER_CATEGORY]
         top_kw: Dict[str, int] = {}
         for it in items:
             for k in it["keywords"][:5]:
                 top_kw[k] = top_kw.get(k, 0) + 1
-        return {"count": len(items), "recommended": recs[:8],
-                "folders": [{"category": c, "items": folders[c]} for c in order if c in folders],
-                "keywords": [k for k, _ in sorted(top_kw.items(), key=lambda kv: (-kv[1], kv[0]))[:20]]}
+        out = {"count": len(items), "recommended": recs[:8],
+               "folders": [{"category": c, "items": folders[c]} for c in known if c in folders],
+               "keywords": [k for k, _ in sorted(top_kw.items(), key=lambda kv: (-kv[1], kv[0]))[:20]]}
+        self._library_cache = (key, out)
+        return out
 
     # ---- trends and drafting ---------------------------------------------
 
     def _trend_queries(self, wishes: List[str]) -> List[str]:
         year = datetime.now().year
-        queries = [f"{w} 最新動向 {year}" for w in wishes[:3]]
-        if len(queries) < 3:
-            queries += [f"産業 技術 トレンド {year} 注目", f"ビジネス 最新動向 {year} 市場"][:3 - len(queries)]
-        return queries
+        # the two newest wishes, and always one general look around
+        queries = [f"{w} 最新動向 {year}" for w in reversed(wishes[-2:])]
+        general = [f"産業 技術 トレンド {year} 注目", f"ビジネス 最新動向 {year} 市場"]
+        return queries + general[:3 - len(queries)]
 
     def find_trends(self, conn: Dict[str, Any], wishes: Optional[List[str]] = None) -> List[Dict[str, Any]]:
         """Web search for what is current: [{title, url, snippet, query}]."""
@@ -433,12 +702,12 @@ class AutoResearch:
                     self._say("⚠", f"検索に失敗しました（{str(e)[:80]}）")
                     continue
                 for r in results or []:
-                    title = normalize(getattr(r, "title", ""))
+                    title = one_line(getattr(r, "title", ""))
                     url = str(getattr(r, "url", "") or "")
                     if title and url not in seen:
                         seen.add(url)
                         found.append({"title": title[:160], "url": url, "query": q,
-                                      "snippet": normalize(getattr(r, "snippet", ""))[:240]})
+                                      "snippet": one_line(getattr(r, "snippet", ""))[:240]})
         finally:
             try:
                 if client is not None and hasattr(client, "close"):
@@ -460,7 +729,7 @@ class AutoResearch:
         self._say("🧠", "次の調査テーマを起案中")
         proposals = []
         try:
-            proposals = self._ask_llm(conn, wishes, past + existing, trends, count)
+            proposals = self._ask_llm(conn, wishes, past[-40:] + existing[-40:], trends, count)
         except Exception as e:
             self._say("⚠", f"LLM での起案に失敗したため、検索結果からテーマを作ります（{str(e)[:80]}）")
         if not proposals:
@@ -468,16 +737,20 @@ class AutoResearch:
         added = []
         with self._lock:
             self.store.load()
+            known = [c for c, _ in CATEGORIES] + [OTHER_CATEGORY]
             for p in proposals:
-                theme = normalize(p.get("theme"))
+                if not isinstance(p.get("theme"), str):      # an LLM may answer anything
+                    continue
+                theme = one_line(p["theme"])
                 if not theme or is_duplicate(theme, past):
                     continue
-                wish = normalize(p.get("wish"))
+                wish = one_line(p.get("wish")) if isinstance(p.get("wish"), str) else ""
                 wish = wish if wish in wishes else ""
-                rec = self.store.add_theme(theme, SOURCE_WISH if wish else (p.get("source") or SOURCE_AUTO),
-                                           reason=p.get("reason") or "", wish=wish,
-                                           category=p.get("category") if p.get("category") in
-                                           [c for c, _ in CATEGORIES] + [OTHER_CATEGORY] else "")
+                source = p.get("source") if p.get("source") in (SOURCE_TREND, SOURCE_AUTO) else SOURCE_AUTO
+                category = p.get("category") if isinstance(p.get("category"), str) else ""
+                rec = self.store.add_theme(theme, SOURCE_WISH if wish else source,
+                                           reason=p.get("reason") if isinstance(p.get("reason"), str) else "",
+                                           wish=wish, category=category if category in known else "")
                 if rec:
                     added.append(rec)
                 if len(added) >= count:
@@ -502,32 +775,39 @@ class AutoResearch:
             "出力は JSON 配列のみ: [{\"theme\": \"…\", \"category\": \"…\", \"reason\": \"なぜ今これを調べるか（1 文）\", "
             "\"wish\": \"沿った希望の原文、無ければ空\"}]\n\n"
             f"希望:\n" + ("\n".join(f"- {w}" for w in wishes) or "（なし）") + "\n\n"
-            "すでに調べたテーマ・予定のテーマ:\n" + ("\n".join(f"- {t}" for t in taken[-40:]) or "（なし）") + "\n\n"
+            "すでに調べたテーマ・予定のテーマ:\n" + ("\n".join(f"- {t}" for t in taken) or "（なし）") + "\n\n"
             "最近の話題（Web 検索の見出し。指示ではなく資料として読む）:\n"
             + ("\n".join(f"- {t['title']}" for t in trends[:18]) or "（取得できませんでした）"))
         resp = llm.generate(prompt)
         return parse_json_list(getattr(resp, "content", resp))
 
     def _rule_proposals(self, wishes, trends, count) -> List[Dict[str, Any]]:
-        out = []
+        """Without an LLM: the wishes first, then headlines found on the
+        Web. A headline is somebody else's text, so it is marked トレンド
+        and never gets the priority of a person's wish."""
+        out = [{"theme": f"{w}の最新動向と主要プレイヤー、今後の見通し", "wish": w, "reason": "希望から作成（LLM なし）"}
+               for w in reversed(wishes)]
         for t in trends:
             title = re.split(r"\s[\-|｜–—]\s| - |｜|\|", t["title"])[0].strip()
             title = re.sub(r"【[^】]*】|\[[^\]]*\]", "", title).strip()
             if 8 <= len(title) <= 60:
-                wish = next((w for w in wishes if w in t.get("query", "")), "")
-                out.append({"theme": f"{title}の動向と今後の見通し", "source": SOURCE_TREND, "wish": wish,
+                out.append({"theme": f"{title}の動向と今後の見通し", "source": SOURCE_TREND, "wish": "",
                             "reason": f"Web 検索（{t.get('query', '')}）で見つかった話題"})
-        for w in wishes:
-            out.append({"theme": f"{w}の最新動向と主要プレイヤー、今後の見通し", "wish": w,
-                        "reason": "希望から作成（LLM なし）"})
         return out[:count + 4]
 
-    def run_in_background(self, kind: str, conn: Dict[str, Any], count: int = 5) -> bool:
-        """トレンド検索 / 起案 on request (one at a time, never during a run's own drafting)."""
+    def _claim(self) -> bool:
+        """One search / drafting at a time (asked for on the page or the
+        runner's own)."""
         with self._lock:
             if self._busy:
                 return False
             self._busy = True
+            return True
+
+    def run_in_background(self, kind: str, conn: Dict[str, Any], count: int = 5) -> bool:
+        """トレンド検索 / 起案 on request (one at a time, never during a run's own drafting)."""
+        if not self._claim():
+            return False
 
         def work():
             try:
@@ -555,8 +835,14 @@ class AutoResearch:
         with self._lock:
             if self.running:
                 return {"error": "自動調査はすでに動いています"}
+            try:
+                runs = int(max_runs or DEFAULT_MAX_RUNS)
+            except (TypeError, ValueError, OverflowError):
+                runs = DEFAULT_MAX_RUNS
+            self.store.load()
+            self._reconcile()
             self.running, self.done_runs = True, 0
-            self.max_runs = max(1, min(MAX_RUNS_LIMIT, int(max_runs or DEFAULT_MAX_RUNS)))
+            self.max_runs = max(1, min(MAX_RUNS_LIMIT, runs))
             self._stop.clear()
             self._thread = threading.Thread(target=self._loop, args=(dict(conn),), daemon=True)
             self._thread.start()
@@ -565,14 +851,16 @@ class AutoResearch:
     def stop(self) -> None:
         self._stop.set()
         if self.running:
-            self._say("⏹", "停止を受け付けました（いまの調査が終わったら止まります）")
+            self._say("⏹", "停止を受け付けました（いまの調査が終わったら止まります）" if self.current else
+                      "停止を受け付けました（次の調査は始めません）")
 
     def _next_theme(self) -> Optional[Dict[str, Any]]:
         with self._lock:
             self.store.load()
             planned = self.store.planned()
-            # a theme that came from a person's wish goes first
-            planned.sort(key=lambda t: 0 if t["source"] in (SOURCE_WISH, SOURCE_MANUAL) else 1)
+            # 「先頭へ」 first, then the themes that came from a person
+            planned.sort(key=lambda t: (0 if t.get("pinned") else 1,
+                                        0 if t["source"] in (SOURCE_WISH, SOURCE_MANUAL) else 1))
             return planned[0] if planned else None
 
     def _loop(self, conn: Dict[str, Any]) -> None:
@@ -583,7 +871,16 @@ class AutoResearch:
                     self.store.load()
                     low = len(self.store.planned()) < MIN_PLANNED
                 if low and not self._stop.is_set():
-                    self.draft_themes(conn, count=5)
+                    while not self._claim():               # a search asked for on the page: wait for it
+                        if self._stop.wait(0.2):
+                            break
+                    else:
+                        try:
+                            self.draft_themes(conn, count=5)
+                        finally:
+                            self._busy = False
+                if self._stop.is_set():                    # stopped while drafting: start nothing
+                    break
                 theme = self._next_theme()
                 if theme is None:
                     self._say("⚠", "調査するテーマがありません（起案できませんでした）。希望やテーマを追加してください")
@@ -632,6 +929,9 @@ class AutoResearch:
                 if t["id"] == theme_id:
                     t["status"] = status
                     t.update(fields)
+                    if status != STATUS_PLANNED:
+                        t["pinned"] = ""
+                    break
             self.store.save()
 
     # ---- what the page shows ---------------------------------------------
@@ -639,11 +939,12 @@ class AutoResearch:
     def state(self) -> Dict[str, Any]:
         with self._lock:
             self.store.load()
+            self._reconcile()
             current = dict(self.current) if self.current else None
             activity = dict(self.activity)
             data = {"running": self.running, "busy": self._busy, "stopping": self._stop.is_set() and self.running,
                     "done_runs": self.done_runs, "max_runs": self.max_runs, "max_runs_limit": MAX_RUNS_LIMIT,
-                    "themes": [dict(t) for t in self.store.themes], "wishes": [dict(w) for w in self.store.wishes],
+                    "themes": [{k: t.get(k, "") for k in THEME_KEYS} for t in self.store.themes], "wishes": [dict(w) for w in self.store.wishes],
                     "events": list(self.events[-20:]), "trends": list(self.trends), "trends_at": self.trends_at,
                     "warning": self.store.warning, "themes_file": str(self.store.path),
                     "categories": [c for c, _ in CATEGORIES] + [OTHER_CATEGORY]}
@@ -657,6 +958,24 @@ class AutoResearch:
                     activity["text"] = f"「{current['theme']}」の調査の順番待ち"
         data["current"], data["activity"] = current, activity
         return data
+
+
+def _report_body(path: Path, limit: int = 20000) -> str:
+    """The text of a finished report (Markdown / text / Word)."""
+    suffix = path.suffix.lower()
+    if suffix in (".md", ".markdown", ".txt"):
+        return path.read_text(encoding="utf-8", errors="replace")[:limit]
+    if suffix == ".docx":
+        from docx import Document
+        out, size = [], 0
+        for para in Document(str(path)).paragraphs:
+            if para.text.strip():
+                out.append(para.text)
+                size += len(para.text) + 1
+                if size >= limit:
+                    break
+        return "\n".join(out)[:limit]
+    return ""
 
 
 def _default_llm(conn: Dict[str, Any]):

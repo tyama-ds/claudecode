@@ -2252,6 +2252,18 @@ $('settingsBtn').addEventListener('click', () => { $('settingsModal').style.disp
 // 自動調査: its own tab. Opened without noopener so this tab's ⚙設定 keys
 // (sessionStorage) are available there too.
 $('autoBtn').addEventListener('click', () => { window.open('/auto', 'drt_auto'); });
+// the auto-research tab comes back to THIS tab (its "← 調査画面" link) and
+// asks it for keys kept for this session only (same origin only)
+try { if (!window.name) window.name = 'drt_main'; } catch (e) {}
+try {
+  const connChannel = new BroadcastChannel('drt_connection');
+  connChannel.onmessage = (ev) => {
+    if (!ev.data || ev.data.type !== 'ask') return;
+    let raw = null;
+    try { raw = sessionStorage.getItem(SECRETS_SESSION_KEY); } catch (e) {}
+    if (raw) connChannel.postMessage({type: 'secrets', secrets: raw});
+  };
+} catch (e) {}
 // a run uses the modal's CURRENT values even when they were not saved,
 // so the delegation notice follows every change / close of the modal
 $('settingsCloseBtn').addEventListener('click', () => { $('settingsModal').style.display = 'none'; renderDelegationNotice(); });

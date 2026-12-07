@@ -68,11 +68,19 @@ details.folder summary { cursor: pointer; font-weight: 700; }
 #activity { position: fixed; left: 0; right: 0; bottom: 0; background: var(--bar); color: var(--bar-text); z-index: 20;
   padding: 10px max(16px, calc((100vw - 1200px) / 2)); display: grid; gap: 4px; border-top: 2px solid #147d87; }
 #activity .line { display: flex; gap: 10px; align-items: center; min-width: 0; }
+#themesFile { overflow-wrap: anywhere; }
 #actIcon { font-size: 18px; display: inline-block; }
 #activity.live #actIcon { animation: pulse 1.6s ease-in-out infinite; }
 @keyframes pulse { 0%, 100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.25); opacity: .65; } }
 @media (prefers-reduced-motion: reduce) { #activity.live #actIcon { animation: none; } }
-#actText { font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+#actText { font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+@media (max-width: 700px) {
+  /* a phone: the whole 「…」を調査中 stays readable (two lines), count and time below it */
+  #activity .line { flex-wrap: wrap; row-gap: 2px; align-items: flex-start; }
+  #actText { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3;
+    line-clamp: 3; flex-basis: calc(100% - 40px); }
+  #actMeta { flex-basis: 100%; padding-left: 28px; }
+}
 #activity.live #actText::after { content: "…"; }
 #actMeta { font-size: 12px; color: #9fb4c8; white-space: nowrap; }
 #actDetail { font-size: 12px; color: #9fb4c8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -125,6 +133,7 @@ details.folder summary { cursor: pointer; font-weight: 700; }
         <button id="themeBtn">追加</button>
       </div>
       <div class="banner" id="themeError" role="alert"></div>
+      <div class="banner" id="storeWarning" role="status"></div>
       <div id="themes" class="scroll" style="margin-top:8px"></div>
     </section>
   </div>
@@ -188,6 +197,25 @@ async function post(action, body) {
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
 }
+// Keys kept "for this session only" live in the research page's tab. This
+// tab got a copy when it was opened; a key entered or changed afterwards is
+// asked for here (same origin only), so it never has to be typed twice.
+let connChannel = null;
+try { connChannel = new BroadcastChannel('drt_connection'); } catch (e) {}
+function freshConnection() {
+  if (!connChannel) return Promise.resolve(connection());
+  return new Promise((resolve) => {
+    const done = () => { connChannel.onmessage = null; resolve(connection()); };
+    const timer = setTimeout(done, 400);
+    connChannel.onmessage = (ev) => {
+      const d = ev.data || {};
+      if (d.type !== 'secrets' || typeof d.secrets !== 'string') return;
+      try { JSON.parse(d.secrets); sessionStorage.setItem('drt_secrets_session', d.secrets); } catch (e) {}
+      clearTimeout(timer); done();
+    };
+    connChannel.postMessage({type: 'ask'});
+  });
+}
 function showError(id, msg) { const el = $(id); el.textContent = msg || ''; el.classList.toggle('show', !!msg); }
 
 function fmtAgo(since) {
@@ -231,7 +259,7 @@ function render(s) {
     ? `実行中: ${s.done_runs} 件終了 / ${s.max_runs} 件の予定${s.stopping ? '（いまの調査が終わったら止まります）' : ''}`
     : '止まっています。AI の接続（APIキーなど）は調査画面の ⚙ 設定の値を使います。';
   $('themesFile').textContent = s.themes_file || '';
-  showError('themeError', s.warning || '');
+  showError('storeWarning', s.warning || '');
   ['proposeBtn', 'trendBtn'].forEach(id => { $(id).disabled = s.busy; });
   // wishes
   $('wishes').innerHTML = (s.wishes || []).map(w =>
@@ -245,7 +273,7 @@ function render(s) {
     if (t.status === '予定') acts.push(['top', '先頭へ'], ['skip', '除外']);
     if (t.status === '除外' || t.status === '失敗') acts.push(['restore', '予定に戻す']);
     if (t.status !== '調査中') acts.push(['delete', '削除']);
-    return `<div class="item"><div class="t"><span class="st" data-s="${esc(t.status)}">${esc(t.status)}</span> ${esc(t.theme)}</div>
+    return `<div class="item"><div class="t"><span class="st" data-s="${esc(t.status)}">${esc(t.status)}</span> ${t.pinned && t.status === '予定' ? '<span title="次に調査します">★</span> ' : ''}${esc(t.theme)}</div>
       <div class="m">${esc(t.category)} ・ ${esc(t.source)}${t.wish ? `（希望: ${esc(t.wish)}）` : ''}${t.reason ? ' ・ ' + esc(t.reason) : ''}</div>
       <div>${acts.map(([act, label]) => `<button type="button" class="small" data-theme="${esc(t.id)}" data-act="${act}">${label}</button>`).join(' ')}</div></div>`;
   }).join('') || '<p class="hint">予定のテーマはまだありません。「テーマを起案する」を押すか、自動調査を始めると起案します。</p>';
@@ -296,7 +324,7 @@ async function act(errorId, fn) {
 $('startBtn').addEventListener('click', () => act('runError', async () => {
   const n = Math.max(1, Math.min(20, parseInt($('maxRuns').value, 10) || 3));
   if (!confirm(`自動で ${n} 件の調査を続けて行います（LLM と Web 検索を使います）。始めますか？`)) return;
-  try { await post('start', {...connection(), max_runs: n}); }
+  try { await post('start', {...await freshConnection(), max_runs: n}); }
   catch (e) { throw new Error(e.message + '\n調査画面の ⚙ 設定で、使用するAIと APIキーを設定してからもう一度お試しください。'); }
 }));
 $('stopBtn').addEventListener('click', () => act('runError', () => post('stop')));
@@ -308,8 +336,8 @@ $('themeBtn').addEventListener('click', () => act('themeError', async () => {
   await post('theme', {text: $('themeText').value}); $('themeText').value = '';
 }));
 $('themeText').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('themeBtn').click(); });
-$('proposeBtn').addEventListener('click', () => act('themeError', () => post('propose', {...connection(), count: 5})));
-$('trendBtn').addEventListener('click', () => act('themeError', () => post('trends', connection())));
+$('proposeBtn').addEventListener('click', () => act('themeError', async () => post('propose', {...await freshConnection(), count: 5})));
+$('trendBtn').addEventListener('click', () => act('themeError', async () => post('trends', await freshConnection())));
 document.addEventListener('click', (e) => {
   const t = e.target;
   if (!(t instanceof HTMLElement)) return;
