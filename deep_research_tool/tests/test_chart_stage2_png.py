@@ -859,7 +859,7 @@ class TestRefusal:
 
     def test_the_form_tuples(self):
         assert RP._STAGE2_FORMS == ("scatter", "heatmap")
-        assert RP._NEW_FORMS == RP._STAGE1_FORMS + RP._STAGE2_FORMS
+        assert RP._NEW_FORMS[:6] == RP._STAGE1_FORMS + RP._STAGE2_FORMS      # (stage 3 adds its own after them)
         assert set(RP._STAGE1_FORMS) == {"donut", "slope", "ridge", "line_period"}
         assert RP._DRAWN_FORMS == ("bar", "hbar", "stacked_bar", "stacked_hbar", "line_xy")
 
