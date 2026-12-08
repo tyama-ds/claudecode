@@ -213,7 +213,7 @@ class TestSelection:
 class TestParity:
     def test_form_names_and_notes_come_from_one_place(self):
         assert forms.STAGE4_FORMS == ("bubble", "rank")
-        assert forms.NEW_FORMS[-2:] == forms.STAGE4_FORMS
+        assert forms.NEW_FORMS[-4:-2] == forms.STAGE4_FORMS
         for module in (RP, RH):
             known = {f for name in dir(module) if name.startswith("_STAGE") and name.endswith("_FORMS")
                      for f in getattr(module, name)}

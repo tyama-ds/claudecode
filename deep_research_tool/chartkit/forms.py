@@ -4,7 +4,9 @@ donut, a slope chart, ridge bands or a line over sub-year periods
 (stage 1), as a scatter of two measures or a heatmap (stage 2), as a
 two-column flow chart of a published breakdown (stage 3), as a bubble
 chart (a scatter with a third measure as the circle's area) or a chart of
-ranks over time (stage 4).
+ranks over time (stage 4), as a stacked area of one entity's breakdown
+over time or a dot plot of what different sources say about the same
+number (stage 5).
 
 The program decides, never the LLM: every gate is a pure function over
 one chapter's data (``SectionCatalog.to_data(extended=True)``) and
@@ -25,7 +27,8 @@ STAGE1_FORMS = ("donut", "slope", "ridge", "line_period")
 STAGE2_FORMS = ("scatter", "heatmap")
 STAGE3_FORMS = ("flow",)
 STAGE4_FORMS = ("bubble", "rank")
-NEW_FORMS = STAGE1_FORMS + STAGE2_FORMS + STAGE3_FORMS + STAGE4_FORMS
+STAGE5_FORMS = ("area", "spread")
+NEW_FORMS = STAGE1_FORMS + STAGE2_FORMS + STAGE3_FORMS + STAGE4_FORMS + STAGE5_FORMS
 DONUT_ITEMS = (3, 6)
 DONUT_TOL_MAX = 1.5
 RIDGE_SERIES = (3, 8)
@@ -49,6 +52,14 @@ RANK_DECIMALS_MAX = 4         # values that differ only beyond this share a rank
 # a circle is never drawn smaller than 3/26 of the largest radius: a
 # value below this share of the largest is not shown by its area
 BUBBLE_FLOOR_RATIO = (3 / 26) ** 2
+AREA_PARTS = (2, 6)           # the parts of the breakdown (bands)
+AREA_PERIODS = (3, 24)        # periods of a stacked area (every part has every one)
+AREA_AUTO_MIN = 4             # periods of a stacked bar that becomes a stacked area
+AREA_Y_PAD = 1.08             # the value axis ends this far above the highest stack
+SPREAD_ROWS = (1, 8)          # rows (entities or periods) of a source-spread chart
+SPREAD_SOURCES = (2, 6)       # the sources (one colour each)
+SPREAD_MIN_DOTS = 3
+SPREAD_NAME_MAX = 24          # a source title longer than this is named by its host
 
 SLOPE_NOTE = "青＝上昇、赤＝下落、灰＝横ばい"
 SLOPE_XSRC_NOTE = "薄灰＝出典の異なる2時点（増減は判定しない）"
@@ -65,6 +76,14 @@ BUBBLE_DROPPED_NOTE = "3 つの値がそろわない {n} 件は描いていま�
 BUBBLE_FLOOR_NOTE = "値が最大の約 1.3% に満たない円は、見える最小の大きさで描いています（面積は値に比例していません）"
 RANK_NOTE = "順位は、図に載せた {n} 系列の中での値の大きい順です（プログラムが計算）"
 RANK_TIE_NOTE = "同じ値は同じ順位です"
+AREA_SUM_NOTE = "積み上げた高さは、図に描いた内訳の合計です（出典に内訳のある項目のみ）"
+AREA_BASIS_NOTE = FLOW_BASIS_NOTE
+AREA_PARTIAL_NOTE = "内訳の合計は、全体の値より小さい期があります"
+SPREAD_NOTE = "点は出典ごとの値です。平均や中央値などは計算していません（出典によって定義や範囲が異なる場合があります）"
+SPREAD_CHOSEN_NOTE = "二重丸＝本文と他の図で使っている値"
+SPREAD_MORE_ROWS_NOTE = "出典が複数ある行のうち、出典の多い {kept} 行を描いています（ほか {n} 行）"
+SPREAD_SINGLE_NOTE = "出典が 1 つだけの {n} 行は描いていません"
+SPREAD_VALUES_NOTE = "数値として読めない値 {n} 件は描いていません"
 
 _PERIOD = re.compile(r"^((?:19|20)\d{2})(?:Q([1-4])|H([12])|-(0[1-9]|1[0-2]))?$")
 _PER_YEAR = {"annual": 1, "half": 2, "quarter": 4, "month": 12}
@@ -759,29 +778,33 @@ def flow_part_names(data: Any, keys: Any) -> Tuple[str, List[str]]:
     the sources' spelling — ('売上高', ['国内', 'EMEA']); ('', []) when
     the series are not one breakdown."""
     try:
-        rows = _rows(data, keys)
-        code, whole, parts, _seg = _flow_split(rows)
-        if code:
-            return "", []
-        names = [str(d.get("name") or "") for _k, d, _l in rows]
-        shown = ["・".join(_spelled(t, [name]) for t in part.split("・")) for part, name in zip(parts, names)]
-        base, qualifier = split_metric_key(whole)
-        fixed = "・".join(_spelled(t, names) for t in qualifier_name(qualifier).split("・") if t)
-        # the metric as the sources write it: what the names have in
-        # common once the qualifier and the period are taken off
-        bare = set()
-        for (_k, d, _l), name in zip(rows, names):
-            text = re.sub(r"[(（\[【［][^()（）\[\]【】［］]*[)）\]】］]", " ", name)
-            text = " ".join(text.split())
-            for when in (str(d.get("period") or ""), str(d.get("year") or "")):
-                if when and text.endswith(when):
-                    text = text[:-len(when)].strip()
-                    break
-            bare.add(text)
-        shown_base = bare.pop() if len(bare) == 1 else _spelled(base, sorted(bare))
-        return (shown_base or base) + (f"（{fixed}）" if fixed else ""), shown
+        return _part_names(_rows(data, keys))
     except Exception:
         return "", []
+
+
+def _part_names(rows) -> Tuple[str, List[str]]:
+    """flow_part_names over rows already read."""
+    code, whole, parts, _seg = _flow_split(rows)
+    if code:
+        return "", []
+    names = [str(d.get("name") or "") for _k, d, _l in rows]
+    shown = ["・".join(_spelled(t, [name]) for t in part.split("・")) for part, name in zip(parts, names)]
+    base, qualifier = split_metric_key(whole)
+    fixed = "・".join(_spelled(t, names) for t in qualifier_name(qualifier).split("・") if t)
+    # the metric as the sources write it: what the names have in
+    # common once the qualifier and the period are taken off
+    bare = set()
+    for (_k, d, _l), name in zip(rows, names):
+        text = re.sub(r"[(（\[【［][^()（）\[\]【】［］]*[)）\]】］]", " ", name)
+        text = " ".join(text.split())
+        for when in (str(d.get("period") or ""), str(d.get("year") or "")):
+            if when and text.endswith(when):
+                text = text[:-len(when)].strip()
+                break
+        bare.add(text)
+    shown_base = bare.pop() if len(bare) == 1 else _spelled(base, sorted(bare))
+    return (shown_base or base) + (f"（{fixed}）" if fixed else ""), shown
 
 
 def _unit_factor(unit: Any) -> float:
@@ -1107,9 +1130,321 @@ def gate_rank(data: Any, keys: Any) -> Optional[str]:
     return None
 
 
+# ----------------------------------------------------------------------
+# area: one entity's breakdown over time (stacked)
+# ----------------------------------------------------------------------
+
+# never redrawn as a stacked bar: what must not be stacked for a flow, a
+# stack with a part missing in some period (it would read as a fall) and
+# the parts of different entities
+_AREA_NO_STACK = _FLOW_NO_STACK + ("has_gap", "entity_mixed")
+
+
+def _area_rows(data: Any, keys: Any):
+    """The rows of an area panel, each series named without its entity
+    (the part names are read off the names, as for a flow)."""
+    rows = _rows(data, keys)
+    if rows is None:
+        return None
+    out = []
+    for key, d, labels in rows:
+        name, entity = str(d.get("name") or ""), str(d.get("entity") or "")
+        if entity and name.startswith(entity):
+            d = dict(d, name=name[len(entity):].strip())
+        out.append((key, d, labels))
+    return out
+
+
+def _area_reported(data: Any, rows) -> Dict[int, Tuple[float, float]]:
+    """{period index: (the total the sources report for the entity, in
+    the parts' unit; the slack of a total written in a coarser unit)} —
+    the time series of the same entity, metric, base unit and
+    granularity without the parts' qualifier ({} when there is none)."""
+    code, whole, _names, _seg = _flow_split(rows)
+    if code:
+        return {}
+    first = rows[0][1]
+    keys = {k for k, _d, _l in rows}
+    grans = {parse_period_label(lab)[0] for _k, d, labels in rows
+             for lab, v in zip(labels, d["values"]) if _num(v) and parse_period_label(lab)}
+    for key in _series_keys(data):
+        d = data[key]
+        if (key in keys or d.get("kind") != "time" or d.get("metric_key") != whole
+                or str(d.get("entity") or "") != str(first.get("entity") or "")
+                or str(d.get("base_unit") or "") != str(first.get("base_unit") or "")):
+            continue
+        ratio = 1.0
+        if d.get("unit") != first.get("unit"):
+            ratio = _unit_factor(d.get("unit")) / _unit_factor(first.get("unit"))
+        out = {}
+        for lab, v in zip(_rows(data, [key])[0][2], d["values"]):
+            parsed = parse_period_label(lab)
+            if parsed is not None and {parsed[0]} == grans and _num(v):
+                out[parsed[1]] = (float(v) * ratio,
+                                  0.0 if ratio == 1.0 else 0.5 * 10 ** -donut_decimals([v]) * ratio)
+        if out:
+            return out
+    return {}
+
+
+def _area_total_code(data: Any, rows) -> Optional[str]:
+    """'no_total' / 'exceeds_total' over the periods every part has."""
+    try:
+        code, _whole, _names, by_segment = _flow_split(rows)
+        if code:
+            return code
+        values = _period_values(rows)
+        common = sorted(set(values[0]).intersection(*values[1:]))
+        reported = _area_reported(data, rows)
+        if by_segment and any(i not in reported for i in common):
+            return "no_total"                       # nothing shows these names are parts of one whole
+        for i in common:
+            total, slack = reported.get(i, (None, 0.0))
+            if total is not None and sum(pts[i] for pts in values) > total * (1 + FLOW_TOTAL_TOL) + slack + 1e-9:
+                return "exceeds_total"
+        return None
+    except Exception:
+        return "unresolved"
+
+
+def area_part_names(data: Any, keys: Any) -> Tuple[str, List[str]]:
+    """(the entity and the metric the parts are parts of, each series'
+    part name) in the sources' spelling — ('A社 売上高', ['国内', '北米']);
+    ('', []) when the series are not one breakdown."""
+    try:
+        rows = _area_rows(data, keys)
+        metric, names = _part_names(rows)
+        if not names:
+            return "", []
+        return f"{rows[0][1].get('entity') or ''} {metric}".strip(), names
+    except Exception:
+        return "", []
+
+
+def area_reported_totals(data: Any, keys: Any) -> Dict[str, float]:
+    """{period label: the total the sources report for the entity, in
+    the parts' unit} ({} when the data has none). Never drawn: a check
+    only."""
+    try:
+        rows = _rows(data, keys)
+        gran = _Time(rows).gran
+        return {_label_of(gran, i): total for i, (total, _slack) in _area_reported(data, rows).items()}
+    except Exception:
+        return {}
+
+
+@_total
+def gate_area(data: Any, keys: Any) -> Optional[str]:
+    """2-6 time series of ONE entity that are the parts of one published
+    breakdown (same metric and unit; an amount that adds up; regions or
+    segments that do not overlap), every part with a value in every one
+    of 3-24 periods, all parts of a period from one source: None, else
+    the first failing condition. A breakdown by segment also needs the
+    reported total of every period."""
+    rows = _rows(data, keys)
+    if rows is None:
+        return "unresolved"
+    if not AREA_PARTS[0] <= len(rows) <= AREA_PARTS[1]:
+        return "series_count"
+    t = _Time(rows)
+    if not t.ok:
+        return "not_time"
+    if len(t.grans) != 1:
+        return "mixed_gran"
+    # (a total as the subject — 国内, 世界 — is what such a chart is about)
+    if len({str(d.get("entity") or "") for _k, d, _l in rows}) != 1:
+        return "entity_mixed"
+    code = _flow_split(rows)[0]
+    if code:
+        return code
+    if len({(str(d.get("unit") or ""), str(d.get("base_unit") or "")) for _k, d, _l in rows}) != 1:
+        return "unit_mixed"
+    first = rows[0][1]
+    if str(first.get("unit") or "").strip() in ("%", "％") or first.get("base_unit") == "%":
+        return "unit_percent"
+    if _not_additive(_area_rows(data, keys)):
+        return "not_additive"
+    if len(t.periods()) < AREA_PERIODS[0]:
+        return "too_few_periods"
+    try:
+        axis = t.axis()
+    except ValueError:
+        return "axis_too_long"
+    if len(axis) > AREA_PERIODS[1]:
+        return "axis_too_long"
+    values = _period_values(rows)
+    if any(i not in pts for pts in values for i in axis):
+        return "has_gap"                            # no gap is bridged or read as 0
+    if t.fiscal_mixed():
+        return "fiscal_mixed"
+    if any(pts[i] < 0 for pts in values for i in axis):
+        return "negative"
+    if any(all(pts[i] == 0 for i in axis) for pts in values):
+        return "empty_part"
+    sources: List[Dict[int, Any]] = []
+    for _key, d, labels in rows:
+        n = len(labels)
+        basis = (d.get("basis") if isinstance(d.get("basis"), list) else []) + [None] * n
+        srcs = (d.get("sources") if isinstance(d.get("sources"), list) else []) + [None] * n
+        at = {parse_period_label(lab)[1]: j for j, (lab, v) in enumerate(zip(labels, d["values"])) if _num(v)}
+        if any(basis[at[i]] in _FLOW_NOT_REPORTED for i in axis):
+            return "derived_values"                 # no source states these cells
+        sources.append({i: srcs[at[i]] for i in axis})
+    if any(isinstance(col[i], dict) and col[i].get("forecast") for col in sources for i in axis):
+        return "forecast"
+    for i in axis:
+        ids = {_source_id(col[i]) for col in sources}
+        if "" in ids:
+            return "no_source"
+        if len(ids) != 1:
+            return "multi_source_period"            # a period pieced together from several breakdowns
+    return _area_total_code(data, rows)
+
+
+# ----------------------------------------------------------------------
+# spread: what different sources say about the same number
+# ----------------------------------------------------------------------
+
+def _host(url: Any) -> str:
+    m = re.match(r"^[a-z]+://([^/]+)", str(url or ""), re.I)
+    return m.group(1).lower().removeprefix("www.") if m else ""
+
+
+def spread_source_id(src: Any) -> str:
+    """Who says it: the evidence (one document), else the host and the
+    title of the page ('' when the value has no source)."""
+    if not isinstance(src, dict):
+        return ""
+    if src.get("evidence_id"):
+        return str(src["evidence_id"])
+    host, title = _host(src.get("url")), str(src.get("title") or "").strip()
+    return f"{host}|{title}" if host or title else str(src.get("url") or "")
+
+
+def _relative_range(values: List[float]) -> float:
+    top = max(abs(v) for v in values)
+    return (max(values) - min(values)) / top if top else 0.0
+
+
+def spread_layout(data: Any, key: Any) -> Tuple[Optional[str], Dict[str, Any]]:
+    """(code, layout) of the dot plot of ONE series: per row (an entity
+    of a comparison, a period of a time series) the value each source
+    states for exactly that item — the value the catalog chose and the
+    alternatives the data layer kept, already in the series' unit. A
+    source is in a row once; a value the program worked out (導出 / 推定)
+    or without a source is no dot.
+
+    layout: {row_kind, labels, sources (ids, the source of most rows
+    first), rows ([{source id: dot}] per label; dot = {value, basis,
+    src, chosen}), more_rows / single_rows (rows with a value that are
+    not drawn), left_values (values that are no number)}."""
+    rows = _rows(data, [key]) if isinstance(key, str) else None
+    if rows is None:
+        return "unresolved", {}
+    _key, d, labels = rows[0]
+    kind = d.get("kind")
+    n = len(labels)
+    order = list(range(n))
+    if kind == "time":
+        parsed = [parse_period_label(lab) for lab in labels]
+        if any(p is None for p in parsed):
+            return "not_time", {}
+        if len({p[0] for p in parsed}) > 1:
+            return "mixed_gran", {}
+        order.sort(key=lambda i: parsed[i][1])
+    elif kind != "comparison":
+        return "unknown_kind", {}
+    elif len(set(labels)) != n:
+        return "duplicate_entity", {}
+    if not str(d.get("unit") or "").strip():
+        return "unit_unknown", {}
+
+    def column(name: str) -> List[Any]:
+        return (d.get(name) if isinstance(d.get(name), list) else []) + [None] * n
+    basis, sources, others = column("basis"), column("sources"), column("alternatives")
+    table: List[Tuple[Any, Dict[str, Dict[str, Any]]]] = []
+    left_values = 0
+    for i in order:
+        stated = [(d["values"][i], basis[i], sources[i], True)]
+        stated += [(a.get("value"), a.get("basis"), a.get("source"), False)
+                   for a in (others[i] if isinstance(others[i], list) else []) if isinstance(a, dict)]
+        dots: Dict[str, Dict[str, Any]] = {}
+        for v, tag, src, chosen in stated:
+            sid = spread_source_id(src)
+            if not sid or sid in dots or tag in _FLOW_NOT_REPORTED:
+                continue
+            if not _num(v):
+                left_values += v is not None
+                continue
+            dots[sid] = {"value": float(v), "basis": tag, "src": src, "chosen": chosen}
+        if dots:
+            table.append((labels[i], dots))
+    multi = [r for r, (_lab, dots) in enumerate(table) if len(dots) >= 2]
+    if not multi:
+        return "no_spread_rows", {}
+    # too many rows: those with the most sources, then the widest apart
+    keep = sorted(multi, key=lambda r: (-len(table[r][1]),
+                                        -_relative_range([x["value"] for x in table[r][1].values()]), r))
+    keep = set(keep[:SPREAD_ROWS[1]])
+    ids: List[str] = []
+    for r in sorted(keep):
+        ids += [sid for sid in table[r][1] if sid not in ids]
+    if len(ids) > SPREAD_SOURCES[1]:
+        return "too_many_sources", {}
+    # a row only one of these sources has a value for is drawn too, when
+    # the whole series fits
+    single = [r for r in range(len(table)) if r not in multi]
+    if len(table) <= SPREAD_ROWS[1]:
+        keep |= {r for r in single if set(table[r][1]) <= set(ids)}
+    drawn = sorted(keep)
+    if sum(len(table[r][1]) for r in drawn) < SPREAD_MIN_DOTS:
+        return "too_few_points", {}
+    covered = {sid: sum(1 for r in drawn if sid in table[r][1]) for sid in ids}
+    ids.sort(key=lambda sid: -covered[sid])         # (stable: ties keep the first appearance)
+    return None, {"row_kind": "period" if kind == "time" else "entity",
+                  "labels": [table[r][0] for r in drawn], "sources": ids,
+                  "rows": [table[r][1] for r in drawn],
+                  "more_rows": len(multi) - len(keep.intersection(multi)),
+                  "single_rows": len(single) - len(keep.intersection(single)),
+                  "left_values": left_values}
+
+
+def spread_source_names(layout: Dict[str, Any]) -> List[str]:
+    """A short name per source of a layout, in its order: the title of
+    the page when it is short, else its host; no two alike."""
+    names: List[str] = []
+    for k, sid in enumerate(layout["sources"], 1):
+        src = next(dots[sid]["src"] for dots in layout["rows"] if sid in dots)
+        title, host = " ".join(str(src.get("title") or "").split()), _host(src.get("url"))
+        if not 0 < len(title) <= SPREAD_NAME_MAX:
+            title = host or (title[:SPREAD_NAME_MAX - 1] + "…" if title else f"出典{k}")
+        name, n = title, 2
+        while name in names:
+            name = f"{title} ({n})"
+            n += 1
+        names.append(name)
+    return names
+
+
+@_total
+def gate_spread(data: Any, keys: Any) -> Optional[str]:
+    """ONE series (a comparison: rows = entities; a time series: rows =
+    periods) with a unit, where 2-6 sources state a value for the same
+    item in at least one row, 3 values or more in all: None, else the
+    first failing condition. Nothing is asked of the values' sign or
+    size, and a total is a row like any other (a market total is what
+    forecasts are about)."""
+    rows = _rows(data, keys)
+    if rows is None:
+        return "unresolved"
+    if len(rows) != 1:
+        return "series_count"
+    return spread_layout(data, rows[0][0])[0]
+
+
 _GATES = {"donut": gate_donut, "slope": gate_slope, "line_period": gate_line_period,
           "ridge": gate_ridge, "scatter": gate_scatter, "heatmap": gate_heatmap, "flow": gate_flow,
-          "bubble": gate_bubble, "rank": gate_rank}
+          "bubble": gate_bubble, "rank": gate_rank, "area": gate_area, "spread": gate_spread}
 
 
 # ----------------------------------------------------------------------
@@ -1228,17 +1563,62 @@ def rank_groups(data: Any, keys: Any = None) -> List[List[str]]:
     return out
 
 
+def area_groups(data: Any, keys: Any = None) -> List[List[str]]:
+    """The sets of time series an area panel may be made of (a1, a2, …
+    in this order): the parts of one entity's breakdown — one metric,
+    granularity and unit, by region or by segment — that pass the gate
+    together. Built as flow_groups: a series that is the whole or a
+    basis is left out first, no other subset is tried, and a series is
+    in one set at most."""
+    by_region: Dict[Tuple, List[str]] = {}
+    by_segment: Dict[Tuple, List[str]] = {}
+    for key in _series_keys(data, keys):
+        d = data[key]
+        if d.get("kind") != "time":
+            continue
+        base, qualifier = split_metric_key(d.get("metric_key"))
+        t = _Time(_rows(data, [key]))
+        if not base or not qualifier or not t.ok or len(t.grans) != 1:
+            continue
+        kept, scopes = _qualifier(qualifier)
+        point = (str(d.get("entity") or ""), base, t.gran, str(d.get("unit") or ""),
+                 str(d.get("base_unit") or ""))
+        if scopes and not _whole_scope(scopes):
+            by_region.setdefault(point + (kept,), []).append(key)
+        if kept and not _whole_segment(kept):
+            by_segment.setdefault(point + (scopes,), []).append(key)
+    out: List[List[str]] = []
+    used: set = set()
+    for groups in (by_region, by_segment):
+        for _g, members in sorted(groups.items(), key=lambda kv: tuple(map(str, kv[0]))):
+            members = [k for k in members if k not in used]
+            if gate_area(data, members) is None:
+                out.append(members)
+                used.update(members)
+    return out
+
+
+def spread_series(data: Any, keys: Any = None) -> List[str]:
+    """The series a spread panel may be drawn from: several sources
+    state a value for the same item of it (see gate_spread)."""
+    return [key for key in _series_keys(data, keys) if gate_spread(data, [key]) is None]
+
+
 def drawable_forms(data: Any, keys: Any = None) -> Dict[str, Dict[str, Any]]:
     """{series key: {"forms": [...], "ridge_group": "r1", "scatter_with":
-    [keys], "bubble_size": [keys], "flow_group": "f1"}} — a hint for the
+    [keys], "bubble_size": [keys], "flow_group": "f1", "area_group":
+    "a1"}} — a hint for the
     prompt (which forms a series fits); validation never reads it.
     ``keys`` limits the hints (the ridge groups, the scatter partners,
-    the bubble sizes, the flow groups) to those series. A ``ridge_group``
+    the bubble sizes, the flow groups, the area groups) to those series. A ``ridge_group``
     whose series list 'heatmap' (or 'rank') is also the set a heatmap (a
     rank chart) is made of; the series of one ``flow_group`` are the
-    parts of one breakdown; ``bubble_size`` names the series that may be
+    parts of one breakdown, those of one ``area_group`` the parts of one
+    entity's breakdown over time; ``bubble_size`` names the series that may be
     the circle's area for at least one of the series' scatter pairs."""
     listed = _series_keys(data, keys)
+    area_of = {key: f"a{n}" for n, members in enumerate(area_groups(data, listed), 1) for key in members}
+    in_spread = set(spread_series(data, listed))
     groups = ridge_groups(data, listed)
     group_of = {key: f"r{n}" for n, members in enumerate(groups, 1) for key in members}
     in_heatmap = {key for members in heatmap_groups(data, listed) for key in members}
@@ -1277,6 +1657,8 @@ def drawable_forms(data: Any, keys: Any = None) -> Dict[str, Dict[str, Any]]:
                 forms.append("heatmap")
             if key in in_rank:
                 forms.append("rank")
+            if key in area_of:
+                forms.append("area")
         elif d.get("kind") == "comparison" and points >= 2:
             forms += ["bar", "hbar"]
             if gate_donut(data, [key]) is None:
@@ -1287,6 +1669,8 @@ def drawable_forms(data: Any, keys: Any = None) -> Dict[str, Dict[str, Any]]:
                 forms.append("bubble")
             if key in flow_of:
                 forms.append("flow")
+        if key in in_spread:
+            forms.append("spread")
         if points >= 2:
             forms += ["stacked_bar", "stacked_hbar"]
         out[key] = {"forms": forms}
@@ -1298,16 +1682,19 @@ def drawable_forms(data: Any, keys: Any = None) -> Dict[str, Dict[str, Any]]:
             out[key]["bubble_size"] = sizes[key][:BUBBLE_SIZES_MAX]
         if key in flow_of:
             out[key]["flow_group"] = flow_of[key]
+        if key in area_of:
+            out[key]["area_group"] = area_of[key]
     return out
 
 
 def candidate_counts(data: Any) -> Dict[str, int]:
     """How many series (ridge, heatmap, rank: sets of series, see
     ridge_groups; scatter: pairs of series; bubble: scatter pairs that
-    have a size series; flow: breakdowns, see flow_groups) of a chapter
-    fit each new form."""
+    have a size series; flow: breakdowns, see flow_groups; area: one
+    entity's breakdowns over time, see area_groups; spread: series with
+    a row several sources state) of a chapter fit each new form."""
     counts = dict.fromkeys(("donut", "slope", "line_period", "ridge", "scatter", "heatmap", "flow",
-                            "bubble", "rank"), 0)
+                            "bubble", "rank", "area", "spread"), 0)
     for key in _series_keys(data):
         kind = data[key].get("kind")
         if kind == "comparison":
@@ -1322,6 +1709,8 @@ def candidate_counts(data: Any) -> Dict[str, int]:
     counts["rank"] = len(rank_groups(data))
     counts["heatmap"] = len(heatmap_groups(data))
     counts["flow"] = len(flow_groups(data))
+    counts["area"] = len(area_groups(data))
+    counts["spread"] = len(spread_series(data))
     return counts
 
 
@@ -1386,6 +1775,16 @@ def _choose(requested: Any, keys: Any, data: Any, has_highlight: bool,
                     return requested, None, stop
                 return "stacked_hbar", f"flow_unfit:{code}", None
             return requested, None, code
+        if requested == "area":
+            rows = _rows(data, keys)
+            # a stack of parts that are not the parts of one whole, or
+            # with a hole in it, would mislead as bars just the same
+            if (_stackable(data, keys) and code not in _AREA_NO_STACK and _flow_no_stack(rows) is None
+                    and _area_total_code(data, rows) is None):
+                return "stacked_bar", f"area_unfit:{code}", None
+            return requested, None, code
+        if requested == "spread":
+            return requested, None, code            # no other form shows the sources apart
         if requested == "bubble":
             # without its size the pair is still an honest scatter
             if len(keys) in (2, 3) and gate_scatter(data, list(keys[:2])) is None:
@@ -1427,6 +1826,10 @@ def _choose(requested: Any, keys: Any, data: Any, has_highlight: bool,
         if (requested.startswith("stacked") and len(keys) >= FLOW_AUTO_MIN and gate_flow(data, keys) is None
                 and len(_flow_entities(_rows(data, keys))) >= FLOW_AUTO_MIN):
             return "flow", "breakdown_table", None
+        # one entity's breakdown over enough periods: the stack as an area
+        if (requested.startswith("stacked") and gate_area(data, keys) is None
+                and len(_Time(_rows(data, keys)).periods()) >= AREA_AUTO_MIN):
+            return "area", "breakdown_over_time", None
         # two measures in two units have no common bar axis (rejected
         # before): where each entity stands on both
         if (len(keys) == 2 and len({str(data[k].get("unit") or "") for k in keys}) == 2
@@ -1447,12 +1850,15 @@ def choose_form(requested: Any, keys: Any, data: Any, has_highlight: bool = Fals
     the data (donut → hbar, slope / ridge / heatmap → a line, a heatmap
     of 3 series → ridge, a flow → stacked_hbar where the series can be
     stacked as they are and are the parts of one whole, a bubble → the
-    scatter of its first two series, a rank chart → a line) or, when there is none (always so for a
-    scatter), fails with the gate's code. An old form is replaced only
+    scatter of its first two series, a rank chart → a line, an area →
+    stacked_bar under the conditions of a flow and without a gap) or,
+    when there is none (always so for a scatter and a spread), fails
+    with the gate's code. An old form is replaced only
     where the data has the new form's exact shape; bars of two measures
     in two units become a scatter, 9-12 lines or bands a heatmap, and a
     stacked bar over a breakdown of at least 3 entities x 3 parts a
-    flow. Unresolved keys and unknown
+    flow, a stacked bar over one entity's breakdown of at least 4
+    periods an area. Unresolved keys and unknown
     forms come back unchanged (resolve / validate report those).
 
     ``text`` (title, caption and judgment) and ``emphasis`` (the key of

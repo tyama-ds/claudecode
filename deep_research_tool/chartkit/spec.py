@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import forms as stage1
 from .data_layer import _CURRENCY_WORDS, canon, entity_base_key, parse_unit
-from .forms import NEW_FORMS, STAGE1_FORMS, STAGE2_FORMS, STAGE3_FORMS, STAGE4_FORMS
+from .forms import NEW_FORMS, STAGE1_FORMS, STAGE2_FORMS, STAGE3_FORMS, STAGE4_FORMS, STAGE5_FORMS
 
 FORMS = ("bar", "hbar", "stacked_bar", "stacked_hbar", "line_xy")
 # the forms each chart style may draw. classic (the v1.5 look) is frozen at
@@ -80,8 +80,8 @@ Schema: [{"id","form","title","labels_ref","series":[{"name","values_ref","role"
 
 
 # the enhanced style with its new forms (donut / slope / ridge /
-# line_period / scatter / heatmap / flow / bubble / rank): the catalog
-# then carries, per series, the forms it fits
+# line_period / scatter / heatmap / flow / bubble / rank / area /
+# spread): the catalog then carries, per series, the forms it fits
 STYLE_GUIDE_ENHANCED_JA = """あなたは比較判断用チャートの設計者です。与えられたデータカタログから、人が比較・判断しやすい
 チャート構成を JSON 配列で出力します。
 1. 数値は書かない。系列は values_ref でカタログのキー（例: ts3, cmp7）をそのまま参照する。計算・換算・推定は禁止。
@@ -90,7 +90,8 @@ STYLE_GUIDE_ENHANCED_JA = """あなたは比較判断用チャートの設計者
    labels_ref が違っても組み合わせてよい（labels_ref はどれか 1 系列のものを書く。共通の時間軸はプログラムが作る）。
    scatter の 2 系列と flow の系列も labels_ref が違ってよい（すべての系列に値のある項目だけをプログラムが描く）。
    bubble の 3 系列は scatter と同じ扱い、rank の系列は ridge と同じ扱いにする。
-2. form は bar / hbar / stacked_bar / stacked_hbar / line_xy / donut / slope / ridge / line_period / scatter / heatmap / flow / bubble / rank から、
+   area の系列（同じ area_group の時系列）も labels_ref が違ってよい。spread の系列は 1 本だけ書く。
+2. form は bar / hbar / stacked_bar / stacked_hbar / line_xy / donut / slope / ridge / line_period / scatter / heatmap / flow / bubble / rank / area / spread から、
    カタログの各系列の forms に載っているものを選ぶ。選択基準:
    量の比較=bar、項目が多い比較（6 以上）=hbar、構成比=stacked_hbar、年次の時系列=line_xy、能力と実績=stacked_bar、
    1 つの出典による合計 100% の構成（forms に donut がある比較）=donut（「その他」を足さない）、
@@ -109,11 +110,16 @@ STYLE_GUIDE_ENHANCED_JA = """あなたは比較判断用チャートの設計者
    目立たせたい項目は highlight に 1 つ書く）、
    同じ ridge_group の 3〜8 系列（forms に rank がある時系列）の順位の入れ替わりを見せる=rank（順位は値の大きい順に
    プログラムが計算し、図に載せた系列の中での順位であることが図に書かれる。すべての系列にすべての期の値が要る。
-   順位が一度も入れ替わらない系列や、値が小さいほど良い指標には使わない）。
+   順位が一度も入れ替わらない系列や、値が小さいほど良い指標には使わない）、
+   1 つの会社・国などの内訳（地域別・事業別など）の推移を積み上げて見せる=area（同じ area_group の時系列を 2〜6 本、
+   内訳 1 つにつき 1 系列。合計の系列や「その他」を足さない。すべての内訳にすべての期の値が要る。
+   積み上げた高さは図に描いた内訳の合計で、図にそう書かれる。率や % には使わない）、
+   同じ項目について出典ごとに値が違うことを見せる=spread（系列はちょうど 1 本。forms に spread がある系列だけ。
+   出典ごとの値を点で並べるだけで、平均・中央値・幅などは計算されない。本文で使っている値には印が付く）。
 3. 1 パネル=1 つの問い。パネルは最大 {max_panels}、系列は最大 8（heatmap だけ最大 12）、二軸は禁止。
    単位の違う系列を 1 パネルに混ぜない（scatter の 2 系列を除く。bubble の 3 系列も単位が違ってよい）。
    折れ線（line_xy / line_period / ridge）と heatmap には 3 時点以上が要る。ちょうど 2 時点の時系列は slope にする。
-   rank にも 3 時点以上が要る。
+   rank にも 3 時点以上が要る。area にも 3 時点以上が要る（すべての内訳にすべての期の値）。
    情報量のないパネル（値が 1 つだけ、全部同じ値、3 項目未満の単一系列の棒、章の論点と無関係）は作らない。
    何も作れなければ [] を返す。
 4. 強調する系列は 1 つだけ role="emphasis"、残りは "context" または "context2"。構成比は "part"。
@@ -123,19 +129,19 @@ STYLE_GUIDE_ENHANCED_JA = """あなたは比較判断用チャートの設計者
 6. 出力はスキーマに従う JSON 配列のみ。説明文やコードフェンスを付けない。
 
 スキーマ:
-[{"id": "[a-z0-9_]+", "form": "bar|hbar|stacked_bar|stacked_hbar|line_xy|donut|slope|ridge|line_period|scatter|heatmap|flow|bubble|rank", "title": "…（単位）",
+[{"id": "[a-z0-9_]+", "form": "bar|hbar|stacked_bar|stacked_hbar|line_xy|donut|slope|ridge|line_period|scatter|heatmap|flow|bubble|rank|area|spread", "title": "…（単位）",
   "labels_ref": "カタログの labels_ref", "series": [{"name": "表示名", "values_ref": "カタログの values_ref", "role": "emphasis|context|context2|part"}],
   "highlight": ["ラベル"], "unit": "単位", "y_max": 数値, "caption": "出所と確度", "judgment": "見るべき点を 1 文"}]
 """
 
 STYLE_GUIDE_ENHANCED_EN = """You design charts for comparison and judgment. From the data catalog, output a JSON array of panels.
-1. Never write numbers: series reference catalog keys through values_ref (e.g. ts3, cmp7); labels_ref must be the catalog's. Combine series that share one labels_ref in a panel. Exception for ridge / slope / line_period / heatmap: series of one ridge_group, or time series of one period granularity (year, half, quarter, month), may be combined even when their labels_ref differ (write any member's labels_ref; the program builds the common time axis). The two series of a scatter and the series of a flow may also have different labels_ref (the program draws only the items that have a value in every series). The three series of a bubble are treated as those of a scatter, the series of a rank as those of a ridge.
-2. form is one of bar / hbar / stacked_bar / stacked_hbar / line_xy / donut / slope / ridge / line_period / scatter / heatmap / flow / bubble / rank, chosen from the "forms" listed for each series in the catalog (quantity comparison=bar, many items=hbar, composition=stacked_hbar, annual time series=line_xy, capacity vs actual=stacked_bar, a 100 % composition from one source (a comparison whose forms include donut)=donut and never add an "other" slice, change between exactly two periods=slope, half-year / quarterly / monthly time series=line_period, 3-8 series of one ridge_group shown as bands=ridge, where each entity stands on two measures of the same year=scatter (exactly 2 series: a comparison whose forms include scatter and a partner listed in its scatter_with; the first is the x axis, the second the y axis; their units may differ; put one item to emphasise in highlight; no trend line or correlation is drawn), the values of 4-12 series of one ridge_group (time series whose forms include heatmap) as a coloured series-by-period grid=heatmap, a breakdown the sources publish (by region, by segment) as bands between each entity and each part=flow (2-6 comparisons of one flow_group, one series per part; never add a total series or an "other" part; put one entity to emphasise in highlight; only published values are drawn, it is not a diagram of money or goods moving), a scatter with a third measure as the area of each circle=bubble (exactly 3 series, in this order: a comparison whose forms include bubble, a partner listed in its scatter_with, a series listed in its bubble_size; the first is the x axis, the second the y axis, the third the area; only a positive amount such as headcount, money or units can be the area, never a rate, a price, an index or a %; put one item to emphasise in highlight), how the order of 3-8 series of one ridge_group (time series whose forms include rank) changes over time=rank (the program computes the ranks, largest value first, and the chart says they are ranks among the series drawn; every series needs a value in every period; not for series whose order never changes, nor for a measure where smaller is better)).
-3. One panel = one question. At most {max_panels} panels, at most 8 series (12 for heatmap only), no dual axes, never mix units in one panel (except the two series of a scatter; the three series of a bubble may differ in unit too). A line (line_xy / line_period / ridge) and a heatmap need 3 periods; with exactly 2 periods use slope. A rank needs 3 periods too. Skip uninformative panels (single value, flat values, a single-series bar with fewer than 3 categories, unrelated to the chapter). Return [] if nothing is worth plotting.
+1. Never write numbers: series reference catalog keys through values_ref (e.g. ts3, cmp7); labels_ref must be the catalog's. Combine series that share one labels_ref in a panel. Exception for ridge / slope / line_period / heatmap: series of one ridge_group, or time series of one period granularity (year, half, quarter, month), may be combined even when their labels_ref differ (write any member's labels_ref; the program builds the common time axis). The two series of a scatter and the series of a flow may also have different labels_ref (the program draws only the items that have a value in every series). The three series of a bubble are treated as those of a scatter, the series of a rank as those of a ridge. The series of an area (time series of one area_group) may have different labels_ref too. A spread has exactly one series.
+2. form is one of bar / hbar / stacked_bar / stacked_hbar / line_xy / donut / slope / ridge / line_period / scatter / heatmap / flow / bubble / rank / area / spread, chosen from the "forms" listed for each series in the catalog (quantity comparison=bar, many items=hbar, composition=stacked_hbar, annual time series=line_xy, capacity vs actual=stacked_bar, a 100 % composition from one source (a comparison whose forms include donut)=donut and never add an "other" slice, change between exactly two periods=slope, half-year / quarterly / monthly time series=line_period, 3-8 series of one ridge_group shown as bands=ridge, where each entity stands on two measures of the same year=scatter (exactly 2 series: a comparison whose forms include scatter and a partner listed in its scatter_with; the first is the x axis, the second the y axis; their units may differ; put one item to emphasise in highlight; no trend line or correlation is drawn), the values of 4-12 series of one ridge_group (time series whose forms include heatmap) as a coloured series-by-period grid=heatmap, a breakdown the sources publish (by region, by segment) as bands between each entity and each part=flow (2-6 comparisons of one flow_group, one series per part; never add a total series or an "other" part; put one entity to emphasise in highlight; only published values are drawn, it is not a diagram of money or goods moving), a scatter with a third measure as the area of each circle=bubble (exactly 3 series, in this order: a comparison whose forms include bubble, a partner listed in its scatter_with, a series listed in its bubble_size; the first is the x axis, the second the y axis, the third the area; only a positive amount such as headcount, money or units can be the area, never a rate, a price, an index or a %; put one item to emphasise in highlight), how the order of 3-8 series of one ridge_group (time series whose forms include rank) changes over time=rank (the program computes the ranks, largest value first, and the chart says they are ranks among the series drawn; every series needs a value in every period; not for series whose order never changes, nor for a measure where smaller is better), how the breakdown of ONE entity (by region, by segment) develops over time, stacked=area (2-6 time series of one area_group, one series per part; never add a total series or an "other" part; every part needs a value in every period; the height of the stack is the sum of the parts drawn and the chart says so; not for rates or %), what different sources say about the same item=spread (exactly 1 series, one whose forms include spread; each source's value is a dot, and no mean, median or range is computed; the value the report uses is marked)).
+3. One panel = one question. At most {max_panels} panels, at most 8 series (12 for heatmap only), no dual axes, never mix units in one panel (except the two series of a scatter; the three series of a bubble may differ in unit too). A line (line_xy / line_period / ridge) and a heatmap need 3 periods; with exactly 2 periods use slope. A rank needs 3 periods too. An area needs 3 periods too, with a value for every part in every period. Skip uninformative panels (single value, flat values, a single-series bar with fewer than 3 categories, unrelated to the chapter). Return [] if nothing is worth plotting.
 4. Exactly one role="emphasis" series at most; others "context" / "context2"; composition parts are "part". Use highlight for single-series bars.
 5. caption states sources and certainty (公表/換算/導出/推定/二次 from the catalog's basis and sources); judgment says in one sentence what to look at; the title includes the unit in parentheses.
 6. Output the JSON array only, no prose, no code fences.
-Schema: [{"id","form":"bar|hbar|stacked_bar|stacked_hbar|line_xy|donut|slope|ridge|line_period|scatter|heatmap|flow|bubble|rank","title","labels_ref","series":[{"name","values_ref","role"}],"highlight":[],"unit","y_max","caption","judgment"}]
+Schema: [{"id","form":"bar|hbar|stacked_bar|stacked_hbar|line_xy|donut|slope|ridge|line_period|scatter|heatmap|flow|bubble|rank|area|spread","title","labels_ref","series":[{"name","values_ref","role"}],"highlight":[],"unit","y_max","caption","judgment"}]
 """
 
 
@@ -208,11 +214,12 @@ def resolve(panels: List[Dict[str, Any]], data: Dict[str, Any],
     ever come from the data layer). Missing keys raise SpecError; so does
     a series whose own label array is not the panel's (its values would
     be drawn under the wrong labels). ``new_forms``: the new forms are
-    resolved too (slope / line_period / ridge / heatmap / rank onto a
-    common time axis built here, a scatter or a bubble onto the entities
-    every measure has, a flow onto the entities every part has;
-    everything a renderer would otherwise decide from the values — the
-    ranks of a rank chart too — is written into the panel)."""
+    resolved too (slope / line_period / ridge / heatmap / rank / area
+    onto a common time axis built here, a scatter or a bubble onto the
+    entities every measure has, a flow onto the entities every part has,
+    a spread onto one series per source; everything a renderer would
+    otherwise decide from the values — the ranks of a rank chart and the
+    totals of a stacked area too — is written into the panel)."""
     out = []
     for p in panels:
         q = dict(p)
@@ -228,6 +235,10 @@ def resolve(panels: List[Dict[str, Any]], data: Dict[str, Any],
             continue
         if new_forms and q.get("form") == "flow":
             _resolve_flow(q, data)
+            out.append(q)
+            continue
+        if new_forms and q.get("form") == "spread":
+            _resolve_spread(q, data)
             out.append(q)
             continue
         xy_form = q.get("form") == "line_xy"
@@ -267,7 +278,7 @@ def resolve(panels: List[Dict[str, Any]], data: Dict[str, Any],
     return out
 
 
-_TIME_FORMS = ("slope", "line_period", "ridge", "heatmap", "rank")
+_TIME_FORMS = ("slope", "line_period", "ridge", "heatmap", "rank", "area")
 
 
 def _is_number(v: Any) -> bool:
@@ -306,13 +317,15 @@ def _read_series(q: Dict[str, Any], data: Dict[str, Any]) -> List[Tuple[Dict[str
 
 
 def _resolve_time(q: Dict[str, Any], data: Dict[str, Any]) -> None:
-    """slope / line_period / ridge / heatmap / rank: each series is read
-    under its OWN label array and re-indexed onto one ascending period
-    axis (a missing period is None in values, basis and sources alike)."""
+    """slope / line_period / ridge / heatmap / rank / area: each series
+    is read under its OWN label array and re-indexed onto one ascending
+    period axis (a missing period is None in values, basis and sources
+    alike)."""
     pid, form = q.get("id"), q.get("form")
     read = _read_series(q, data)
-    # (a rank is computed from the values: NaN / inf is no value there)
-    is_value = _is_finite if form == "rank" else _is_number
+    # (ranks and stack totals are computed from the values: NaN / inf is
+    # no value there)
+    is_value = _is_finite if form in ("rank", "area") else _is_number
     try:
         axis = stage1.period_axis([[lab for lab, v in zip(own, values) if is_value(v)]
                                    for _s, _d, own, values in read], fill=form != "slope")
@@ -355,6 +368,11 @@ def _resolve_time(q: Dict[str, Any], data: Dict[str, Any]) -> None:
         q["y_range"], q["fill"] = _ridge_range(q["series"])
     elif form == "rank":
         _finish_rank(q)
+    elif form == "area":
+        _finish_area(q, data)
+        _normalize_panel(q)
+        q["y_max"] = round(max(q["totals"], default=0.0) * stage1.AREA_Y_PAD, 6)
+        return
     _check_series_names(q)
     _normalize_panel(q)
 
@@ -402,6 +420,82 @@ def _finish_rank(q: Dict[str, Any]) -> None:
         # best first; a tie in the last period: who was ahead at the start
         series.sort(key=lambda s: (s["ranks"][-1], s["ranks"][0]))
     q["notes"][:0] = notes                          # (a gap: validate refuses the panel)
+
+
+def _finish_area(q: Dict[str, Any], data: Dict[str, Any]) -> None:
+    """The parts named as the data names them and ordered by their
+    value in the last period (the largest is the bottom band), and the
+    total of every period — the only numbers the chart adds, summed
+    here, once, so both renderers print the same."""
+    series = q["series"]
+    periods = len(q["labels"])
+    part_of, names = stage1.area_part_names(data, [s.get("values_ref") for s in series])
+    for n, s in enumerate(series):
+        s["name"] = str((names[n] if names else "") or s["_data"]["name"] or s.get("values_ref") or "")
+        s["role"] = "context"                # the parts of one whole: none is the subject
+    complete = bool(periods) and all(v is not None for s in series for v in s["values"])
+    cells = [v for s in series for v in s["values"] if v is not None]
+    if complete:
+        # (a gap: validate refuses the panel)
+        series.sort(key=lambda s: (-s["values"][-1], -sum(s["values"])))
+    q["totals"] = [round(sum(s["values"][j] for s in series), 6) for j in range(periods)] if complete else []
+    q["part_of"] = part_of
+    q["decimals"] = stage1.donut_decimals(cells)
+    notes = [stage1.AREA_SUM_NOTE]
+    if any(b != "公表" for s in series for b in s["basis"]):
+        notes.append(stage1.AREA_BASIS_NOTE)
+    reported = stage1.area_reported_totals(data, [s.get("values_ref") for s in series])
+    if any(lab in reported and t < 0.98 * reported[lab] for lab, t in zip(q["labels"], q["totals"])):
+        notes.append(stage1.AREA_PARTIAL_NOTE)
+    q["notes"][:0] = notes                          # (the fiscal note follows)
+
+
+def _resolve_spread(q: Dict[str, Any], data: Dict[str, Any]) -> None:
+    """spread: ONE series of the data, drawn as one series per SOURCE —
+    the value each source states for every row (None where it has none).
+    Which rows and sources, in which order, is the gate's layout; the
+    names are the sources' (the LLM saw neither values nor sources)."""
+    pid = q.get("id")
+    read = _read_series(q, data)
+    if len(read) != 1:
+        raise SpecError(f"{pid}: spread の系列は 1 本です（{len(read)}）")
+    asked, d, _own, _values = read[0]
+    key = asked.get("values_ref")
+    code, lay = stage1.spread_layout(data, key)
+    if code:
+        raise SpecError(f"{pid}: spread の条件を満たしません（{code}）")
+    q["series"] = []
+    for sid, name in zip(lay["sources"], stage1.spread_source_names(lay)):
+        dots = [row.get(sid) for row in lay["rows"]]
+        q["series"].append({
+            "name": name, "values_ref": key, "role": "context",
+            "values": [None if dot is None else dot["value"] for dot in dots],
+            "basis": [None if dot is None else dot["basis"] for dot in dots],
+            "sources": [None if dot is None else dot["src"] for dot in dots],
+            "unit": d.get("unit"),               # the DATA's unit, never the LLM's
+            "_data": {"name": d.get("name") or "", "kind": d.get("kind") or "",
+                      "entity": d.get("entity") or "", "year": d.get("year")},
+            "source": next(str(dot["src"].get("title") or dot["src"].get("url") or "")
+                           for dot in dots if dot is not None)})
+    q["labels"] = list(lay["labels"])
+    q["row_kind"] = lay["row_kind"]
+    # the dot of the value the catalog chose (the one the text and the other charts use)
+    q["chosen"] = [next((k for k, sid in enumerate(lay["sources"]) if sid in row and row[sid]["chosen"]), None)
+                   for row in lay["rows"]]
+    dots = [v for s in q["series"] for v in s["values"] if v is not None]
+    lo, hi = _scatter_range(dots)
+    q["x_range"] = [min(lo, min(dots)), max(hi, max(dots))]     # (rounded to 6 digits: never inside the dots)
+    q["decimals"] = stage1.donut_decimals(dots)
+    q["notes"] = [stage1.SPREAD_NOTE]
+    if any(k is not None for k in q["chosen"]):
+        q["notes"].append(stage1.SPREAD_CHOSEN_NOTE)
+    if lay["more_rows"]:
+        q["notes"].append(stage1.SPREAD_MORE_ROWS_NOTE.format(kept=len(q["labels"]), n=lay["more_rows"]))
+    if lay["single_rows"]:
+        q["notes"].append(stage1.SPREAD_SINGLE_NOTE.format(n=lay["single_rows"]))
+    if lay["left_values"]:
+        q["notes"].append(stage1.SPREAD_VALUES_NOTE.format(n=lay["left_values"]))
+    _normalize_panel(q)
 
 
 def _scatter_range(values: List[float], pad: float = 0.08) -> List[float]:
@@ -975,6 +1069,87 @@ def _validate_stage4(pid: str, p: Dict[str, Any], form: str, series: List[Dict[s
                 raise bad(f"{s.get('name')}: ranks が値の順位と一致しません")
 
 
+def _validate_stage5(pid: str, p: Dict[str, Any], form: str, series: List[Dict[str, Any]]) -> None:
+    """Structure of a resolved area / spread panel (the renderer
+    contract). Eligibility was decided before resolve."""
+    def bad(why: str) -> SpecError:
+        return SpecError(f"{pid}: {form} の形式が不正です（{why}）")
+
+    labels = p.get("labels") or []
+    notes = p.get("notes")
+    if not isinstance(notes, list):
+        raise bad("notes がありません")
+    if len(set(labels)) != len(labels):
+        raise bad("ラベルが重複しています")
+    for s in series:
+        vals = s.get("values") or []
+        if not len(vals) == len(s.get("basis") or []) == len(s.get("sources") or []) == len(labels):
+            raise bad(f"{s.get('name')}: ラベル数・値数・basis・sources の長さが不一致です")
+    if not _is_number(p.get("decimals")) or p["decimals"] not in (0, 1, 2):
+        raise bad("decimals がありません")
+    if form == "area":
+        lo, hi = stage1.AREA_PARTS
+        if not lo <= len(series) <= hi:
+            raise bad(f"内訳は {lo}〜{hi} 個です（{len(series)}）")
+        lo, hi = stage1.AREA_PERIODS
+        x = p.get("x")
+        if not isinstance(x, list) or len(x) != len(labels) or not lo <= len(labels) <= hi:
+            raise bad(f"{lo}〜{hi} 時点の時間軸が必要です（{len(labels)} 時点）")
+        for s in series:
+            if not all(_is_finite(v) and v >= 0 for v in s["values"]):
+                raise bad(f"{s.get('name')}: すべての期に 0 以上の値が必要です（空白は描けません）")
+            if not any(s["values"]):
+                raise bad(f"{s.get('name')}: 値がすべて 0 です")
+        totals = p.get("totals")
+        if not (isinstance(totals, list) and len(totals) == len(labels) and all(
+                _is_finite(t) and abs(t - sum(s["values"][j] for s in series)) <= 1e-6 * max(abs(t), 1.0)
+                for j, t in enumerate(totals))):
+            raise bad("totals が内訳の合計と一致しません")
+        y_max = p.get("y_max")
+        if not _is_finite(y_max) or not math.isclose(y_max, max(totals) * stage1.AREA_Y_PAD, rel_tol=1e-6):
+            raise bad("y_max が合計の最大と一致しません")
+        if not isinstance(p.get("part_of"), str):
+            raise bad("part_of がありません")
+        if notes[:1] != [stage1.AREA_SUM_NOTE]:
+            raise bad("積み上げの注記がありません")
+        return
+    lo, hi = stage1.SPREAD_SOURCES
+    if not lo <= len(series) <= hi:
+        raise bad(f"出典は {lo}〜{hi} 個です（{len(series)}）")
+    lo, hi = stage1.SPREAD_ROWS
+    if not lo <= len(labels) <= hi:
+        raise bad(f"行は {lo}〜{hi} 個です（{len(labels)}）")
+    if len({s.get("name") for s in series}) != len(series):
+        raise bad("出典の名前が重複しています")
+    for s in series:
+        cells = list(zip(s["values"], s["basis"], s["sources"]))
+        if not all((v is None and b is None and src is None) or _is_finite(v) for v, b, src in cells):
+            raise bad(f"{s.get('name')}: 値は数値か空白だけです")
+        if all(v is None for v in s["values"]):
+            raise bad(f"{s.get('name')}: 値がすべて空です")
+    per_row = [[s["values"][j] for s in series if s["values"][j] is not None] for j in range(len(labels))]
+    dots = [v for row in per_row for v in row]
+    if not all(per_row) or not any(len(row) >= 2 for row in per_row):
+        raise bad("出典が 2 つ以上ある行がありません")
+    if len(dots) < stage1.SPREAD_MIN_DOTS:
+        raise bad(f"点は {stage1.SPREAD_MIN_DOTS} 個以上必要です（{len(dots)}）")
+    chosen = p.get("chosen")
+    if not (isinstance(chosen, list) and len(chosen) == len(labels) and all(
+            k is None or (isinstance(k, int) and not isinstance(k, bool) and 0 <= k < len(series)
+                          and series[k]["values"][j] is not None) for j, k in enumerate(chosen))):
+        raise bad("chosen が系列と一致しません")
+    x_range = p.get("x_range")
+    if not (isinstance(x_range, list) and len(x_range) == 2 and all(_is_finite(v) for v in x_range)
+            and x_range[0] < x_range[1] and x_range[0] <= min(dots) and max(dots) <= x_range[1]):
+        raise bad("x_range がありません")
+    if p.get("row_kind") not in ("entity", "period"):
+        raise bad("row_kind がありません")
+    if notes[:1] != [stage1.SPREAD_NOTE]:
+        raise bad("出典ごとの値の注記がありません")
+    if (stage1.SPREAD_CHOSEN_NOTE in notes) != any(k is not None for k in chosen):
+        raise bad("二重丸の注記が chosen と一致しません")
+
+
 def validate(panels: List[Dict[str, Any]], style: Optional[str] = None,
              new_forms: bool = False) -> None:
     """Raise SpecError on the first invalid (resolved) panel. ``style``
@@ -1047,6 +1222,9 @@ def validate(panels: List[Dict[str, Any]], style: Optional[str] = None,
             continue
         if form in STAGE4_FORMS:
             _validate_stage4(pid, p, form, series)
+            continue
+        if form in STAGE5_FORMS:
+            _validate_stage5(pid, p, form, series)
             continue
         labels = p.get("labels") or []
         if len(labels) < 1:

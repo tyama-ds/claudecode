@@ -18,7 +18,8 @@ in as if they were data. Here:
 - every value is re-expressed in ONE display scale per series, and a
   value that had to be re-scaled is tagged 換算;
 - for one (entity, metric, year, unit) the best-sourced point wins and
-  the others are kept as alternatives (never averaged, never summed);
+  the others are kept as alternatives (never averaged, never summed; with
+  the new chart forms on, one value per other source);
 - derived values (CAGR / YoY) are 導出, interpolated ones 推定, values from
   a primary source (public statistics, regulators, company IR / press
   releases) 公表, everything else 二次.
@@ -888,7 +889,7 @@ class Series:
     scale_factor: float
     values: List[Optional[float]]
     basis: List[Optional[str]]
-    sources: List[Dict[str, Any]]   # per value index: {url, title, evidence_id, raw_text, alternatives}
+    sources: List[Dict[str, Any]]   # per value index: {url, title, evidence_id, raw_text, value, unit, forecast}
     entity: str = ""
     year: Optional[int] = None
     note: str = ""
@@ -900,6 +901,11 @@ class Series:
     metric_key: str = ""
     fiscal: List[bool] = field(default_factory=list)
     period: str = ""
+    # per value index: what the OTHER sources say about the same entity,
+    # metric and period, best first — [{value (in this series' display
+    # unit), basis, source {url, title, evidence_id, raw_text, value,
+    # unit, forecast}}], one per source; never averaged, never summed
+    alternatives: List[List[Dict[str, Any]]] = field(default_factory=list)
 
     @property
     def n_points(self) -> int:
@@ -917,8 +923,8 @@ class Series:
 
     def to_data(self, extended: bool = False) -> Dict[str, Any]:
         """``extended`` adds what the new forms' eligibility gates read
-        (metric_key, base_unit, fiscal, period); every other key is the
-        same."""
+        (metric_key, base_unit, fiscal, period, alternatives); every
+        other key is the same."""
         data = {
             "unit": self.unit,
             # what this series is (the legend name check uses it)
@@ -935,7 +941,9 @@ class Series:
         }
         if extended:
             data.update({"metric_key": self.metric_key, "base_unit": self.base_unit,
-                         "fiscal": list(self.fiscal), "period": self.period})
+                         "fiscal": list(self.fiscal), "period": self.period,
+                         "alternatives": [[dict(a, source=dict(a["source"])) for a in alts]
+                                          for alts in self.alternatives]})
         return data
 
 
@@ -1240,6 +1248,8 @@ def build_section_catalog(points: Iterable[Any], section_id: str,
             if new_forms:
                 series.metric_key = metric
                 series.fiscal = [gran != GRAN_ANNUAL and _fiscal_marked(chosen[t]) for t in labels]
+                series.alternatives = [_alternatives(by_time[t] if entity else [], chosen[t], series, scale,
+                                                     primary_domains) for t in labels]
             cat.series[key] = series
             st["series"] = len(cat.series)
             if len(cat.series) >= max_series:
@@ -1307,6 +1317,8 @@ def build_section_catalog(points: Iterable[Any], section_id: str,
                 series.metric_key = metric
                 series.fiscal = [False] * len(labels)
                 series.period = tl or ""
+                series.alternatives = [_alternatives(by_entity2[e] if tl else [], c, series, scale,
+                                                     primary_domains) for e, c in ordered]
                 if base_unit == "%" and tl and _forms.is_composition_metric(metric):
                     compositions.append((key, metric, by_entity2, chosen))
             cat.series[key] = series
@@ -1447,6 +1459,51 @@ def _display_name(entity: str, metric: str, when: str) -> str:
     return " ".join(parts)
 
 
+def _source_record(dp) -> Dict[str, Any]:
+    return {
+        "url": getattr(dp, "source_url", "") or "",
+        "title": getattr(dp, "source_title", "") or "",
+        "evidence_id": getattr(dp, "evidence_id", "") or "",
+        "raw_text": getattr(dp, "raw_text", "") or "",
+        # as extracted, before the display scale (the grounding check)
+        "value": float(getattr(dp, "value", 0.0) or 0.0),
+        "unit": getattr(dp, "unit", "") or "",
+        "forecast": bool(getattr(dp, "is_forecast", False)),
+    }
+
+
+def _alternatives(points: List[Any], chosen: Any, series: Series, scale_label: str,
+                  primary_domains) -> List[Dict[str, Any]]:
+    """What the sources other than the chosen point's say about the same
+    cell (one entity, metric and period), in the series' display unit:
+    one value per source (its best point), best source first. Only
+    values a source states: nothing the program worked out (導出 / 推定),
+    nothing over another year range than the chosen value's, nothing
+    without a source."""
+    pol = _policy(primary_domains)
+    by_source: Dict[str, List[Any]] = {}
+    for dp in points:
+        sid = _point_source_id(dp)
+        if (dp is chosen or not sid or _point_basis(dp, pol) in (BASIS_DERIVED, BASIS_ESTIMATED)
+                or _period_span(dp) != _period_span(chosen)):
+            continue
+        by_source.setdefault(sid, []).append(dp)
+    by_source.pop(_point_source_id(chosen), None)
+    out = []
+    for dp in sorted((_choose(pts, pol) for pts in by_source.values()), key=lambda dp: _choice_rank(dp, pol)):
+        _b, f, lab = parse_unit(getattr(dp, "unit", ""))
+        record = _source_record(dp)
+        tag = _point_basis(dp, pol)
+        if series.base_unit == "%":
+            value = record["value"]
+        else:
+            value = record["value"] * f / series.scale_factor
+            if lab != scale_label and tag in (BASIS_PUBLISHED, BASIS_SECONDARY):
+                tag = BASIS_CONVERTED
+        out.append({"value": round(value, 4), "basis": tag, "source": record})
+    return out
+
+
 def _series_from(chosen: Dict[str, Any], labels: List[str], *, kind: str, metric: str,
                  base_unit: str, scale_label: str, entity: str, primary_domains,
                  unit_shown: Optional[str] = None) -> Series:
@@ -1474,16 +1531,7 @@ def _series_from(chosen: Dict[str, Any], labels: List[str], *, kind: str, metric
             notes.append(f"{label}: 予測値")
         values.append(round(value, 4))
         basis.append(tag)
-        sources.append({
-            "url": getattr(dp, "source_url", "") or "",
-            "title": getattr(dp, "source_title", "") or "",
-            "evidence_id": getattr(dp, "evidence_id", "") or "",
-            "raw_text": getattr(dp, "raw_text", "") or "",
-            # as extracted, before the display scale (the grounding check)
-            "value": raw_value,
-            "unit": getattr(dp, "unit", "") or "",
-            "forecast": bool(getattr(dp, "is_forecast", False)),
-        })
+        sources.append(_source_record(dp))
     return Series(
         key="", kind=kind, labels_ref="", name="", metric=metric, base_unit=base_unit,
         unit=_display_unit(unit_shown or base_unit, scale_label), scale_factor=disp_factor,

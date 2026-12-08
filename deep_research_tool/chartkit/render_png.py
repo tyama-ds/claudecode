@@ -456,7 +456,10 @@ _STAGE3_FORMS = ("flow",)
 # stage 4a: a scatter with a third measure as the bubble's area, and the
 # order of the series over time (enhanced only)
 _STAGE4_FORMS = ("bubble", "rank")
-_NEW_FORMS = _STAGE1_FORMS + _STAGE2_FORMS + _STAGE3_FORMS + _STAGE4_FORMS
+# stage 4b: one entity's published breakdown over time as stacked bands, and
+# what different sources say about the same number as a dot plot (enhanced only)
+_STAGE5_FORMS = ("area", "spread")
+_NEW_FORMS = _STAGE1_FORMS + _STAGE2_FORMS + _STAGE3_FORMS + _STAGE4_FORMS + _STAGE5_FORMS
 # a slope line's colour comes from the direction the spec wrote, never
 # from comparing the two values here
 _SLOPE_COLOR = {"up": ROLE["emphasis"], "down": ROLE["negative"], "flat": ROLE["context"],
@@ -1071,6 +1074,72 @@ def _check_new(panel: Dict[str, Any], form: str) -> None:
             bad("emphasis が文字列ではありません")
         if not isinstance(panel.get("part_of", ""), str):
             bad("part_of が文字列ではありません")
+    elif form == "area":
+        m = len(series)
+        x = panel.get("x")
+        if not isinstance(x, list) or len(x) != n or not all(_is_num(v) and math.isfinite(v) for v in x):
+            bad("x がありません")
+        if any(b <= a for a, b in zip(x, x[1:])):
+            bad("x が昇順ではありません")
+        if not (_AREA_PARTS[0] <= m <= _AREA_PARTS[1]) or not (_AREA_PERIODS[0] <= n <= _AREA_PERIODS[1]):
+            bad("内訳は 2〜6、期間は 3〜24 が必要です")
+        if not all(_is_num(v) and math.isfinite(v) and v >= 0 for s in series for v in s["values"]):
+            bad("0 以上の欠損のない数値が必要です")
+        sums = [math.fsum(float(s["values"][j]) for s in series) for j in range(n)]
+        totals = panel.get("totals")
+        if not (isinstance(totals, list) and len(totals) == n and all(_is_num(v) and math.isfinite(v) for v in totals)):
+            bad("totals がありません")
+        # the height of the stack is the sum of the parts drawn, nothing else
+        if any(abs(float(g) - t) > 1e-6 * max(1.0, abs(t)) for g, t in zip(totals, sums)):
+            bad("totals が値の合計と違います")
+        if any(math.fsum(float(v) for v in s["values"]) <= 0 for s in series):
+            bad("すべての期間で 0 の内訳があります")
+        top = panel.get("y_max")
+        if not (_is_num(top) and math.isfinite(top) and top > 0 and top >= max(sums) * (1 - 1e-9)):
+            bad("y_max がありません")
+        d = panel.get("decimals")
+        if not (isinstance(d, int) and not isinstance(d, bool) and 0 <= d <= 6):
+            bad("decimals がありません")
+        if not isinstance(panel.get("part_of", ""), str):
+            bad("part_of が文字列ではありません")
+        # the chart says what the height of the stack is (the spec writes the sentence)
+        if not (panel.get("notes") and isinstance(panel["notes"][0], str) and panel["notes"][0].strip()):
+            bad("積み上げの注記（notes[0]）がありません")
+    elif form == "spread":
+        m = len(series)
+        if not (_SPREAD_ROWS[0] <= n <= _SPREAD_ROWS[1]) or not (_SPREAD_SOURCES[0] <= m <= _SPREAD_SOURCES[1]):
+            bad("行は 1〜8、出典は 2〜6 が必要です")
+        if not all(v is None or math.isfinite(v) for s in series for v in s["values"]):
+            bad("values に数値でないものがあります")
+        names = [s.get("name") for s in series]
+        if not all(isinstance(v, str) and v.strip() for v in names) or len(set(names)) != m:
+            bad("出典の名前が重複しているか、ありません")
+        # every row and every source has at least one dot
+        if any(not any(_is_num(s["values"][j]) for s in series) for j in range(n)):
+            bad("値のない行があります")
+        if any(not any(_is_num(v) for v in s["values"]) for s in series):
+            bad("値のない出典があります")
+        r = panel.get("x_range")
+        if not (isinstance(r, (list, tuple)) and len(r) == 2 and all(_is_num(v) and math.isfinite(v) for v in r)
+                and r[0] < r[1]):
+            bad("x_range がありません")
+        if any(_is_num(v) and not (r[0] <= v <= r[1]) for s in series for v in s["values"]):
+            bad("x_range の外に値があります")
+        chosen = panel.get("chosen")
+        if not (isinstance(chosen, list) and len(chosen) == n
+                and all(k is None or (isinstance(k, int) and not isinstance(k, bool) and 0 <= k < m) for k in chosen)):
+            bad("chosen がありません")
+        # the ring marks a dot that is drawn
+        if any(k is not None and not _is_num(series[k]["values"][j]) for j, k in enumerate(chosen)):
+            bad("chosen が値のない出典を指しています")
+        d = panel.get("decimals")
+        if not (isinstance(d, int) and not isinstance(d, bool) and 0 <= d <= 6):
+            bad("decimals がありません")
+        if panel.get("row_kind") not in ("entity", "period"):
+            bad("row_kind がありません")
+        # the chart says that nothing is computed from the dots (the spec writes the sentence)
+        if not (panel.get("notes") and isinstance(panel["notes"][0], str) and panel["notes"][0].strip()):
+            bad("出典ごとの値の注記（notes[0]）がありません")
     else:
         x = panel.get("x")
         if not isinstance(x, list) or len(x) != n or not all(_is_num(v) for v in x):
@@ -2496,6 +2565,472 @@ def _draw_flow(fig, panel, L):
         extra_facts=facts)
 
 
+# ---------------------------------------------------------------------------
+# stage-4b forms (enhanced only): area (one entity's published breakdown over
+# time, stacked) and spread (what different sources give for the same number,
+# one dot per source). Nothing is computed here: the order of the parts, the
+# per-period totals, the axis ranges, the chosen source, the decimals and
+# the notes arrive in the panel (the totals are only checked against the
+# parts before drawing).
+_AREA_PARTS = (2, 6)
+_AREA_PERIODS = (3, 24)
+# (matplotlib gids: 'area-band:<part>', 'area-line:<part>' — the band's upper
+# boundary with its markers —, 'area-hatch:<part>:<period>', 'area-label:<part>',
+# 'area-total:<period>', 'area-head', 'area-leader')
+_AREA_BAND_GID = "area-band"
+_AREA_LINE_GID = "area-line"
+_AREA_HATCH_GID = "area-hatch"
+_AREA_LABEL_GID = "area-label"
+_AREA_TOTAL_GID = "area-total"
+_AREA_LEADER_GID = "area-leader"
+_AREA_ALPHA = 0.45                                   # the bands' fill (the boundary line is opaque)
+_AREA_LINE = 1.2                                     # boundary line width (pt)
+# the column of 'name  value' labels right of the last period takes at most
+# this share of the image width
+_AREA_SIDE = 0.3
+_AREA_LINESPACING = 1.1
+
+
+def _draw_area(fig, panel, L, forecast):
+    from matplotlib.colors import to_rgba
+    from matplotlib.patches import Polygon
+    ax = fig.add_subplot(111)
+    series = panel["series"]
+    m = len(series)
+    x = [float(v) for v in panel["x"]]
+    n = len(x)
+    decimals = int(panel["decimals"])
+    unit = str(panel.get("unit") or "")
+    y_max = float(panel["y_max"])
+    totals = [float(v) for v in panel["totals"]]
+    vals = [[float(v) for v in s["values"]] for s in series]
+    # edges[i] / edges[i + 1]: the lower / upper boundary of band i (the first series is the bottom band)
+    edges: List[List[float]] = [[0.0] * n]
+    for row in vals:
+        edges.append([a + b for a, b in zip(edges[-1], row)])
+    renderer = fig.canvas.get_renderer()
+    dpi = fig.dpi
+    ms = 3.4 if n <= 12 else 2.8                     # many periods: small markers
+
+    def number(v: float) -> str:
+        return _heat_text(v, decimals, True)
+
+    def measure(text: str, size: float):
+        # exactly as the labels are drawn (line spacing)
+        t = fig.text(0, 0, text, fontsize=size, linespacing=_AREA_LINESPACING)
+        b = t.get_window_extent(renderer=renderer)
+        t.remove()
+        return b.width, b.height
+
+    def mid(a: float, b: float) -> float:
+        return (a + b) / 2
+
+    hatched = 0
+    for i, s in enumerate(series):
+        color = CAT[i % len(CAT)]
+        low, up = edges[i], edges[i + 1]
+        verts = [(x[j], low[j]) for j in range(n)] + [(x[j], up[j]) for j in reversed(range(n))]
+        ax.add_patch(Polygon(verts, closed=True, facecolor=to_rgba(color, _AREA_ALPHA), edgecolor="none",
+                             linewidth=0, zorder=2, gid=f"{_AREA_BAND_GID}:{i}"))
+        for j in range(n):
+            if _published(s["basis"][j]) and not forecast[i][j]:
+                continue
+            # 換算・二次: the stretch next to that period (half way to each
+            # neighbour) is hatched in the band's own colour
+            left = [(mid(x[j - 1], x[j]), mid(low[j - 1], low[j]), mid(up[j - 1], up[j]))] if j > 0 else []
+            right = [(mid(x[j], x[j + 1]), mid(low[j], low[j + 1]), mid(up[j], up[j + 1]))] if j < n - 1 else []
+            pts = left + [(x[j], low[j], up[j])] + right
+            ax.add_patch(Polygon([(px, lo) for px, lo, _hi in pts] + [(px, hi) for px, _lo, hi in reversed(pts)],
+                                 closed=True, facecolor="none", edgecolor=to_rgba(color, 0.9), linewidth=0,
+                                 hatch="////", zorder=2.2, gid=f"{_AREA_HATCH_GID}:{i}:{j}"))
+            hatched += 1
+        # the boundary in the band's colour: straight segments between the
+        # real points, a marker at every period
+        ax.plot(x, up, color=color, linewidth=_AREA_LINE, marker="o", markersize=ms, zorder=3 + 0.01 * i,
+                clip_on=False, solid_joinstyle="round", gid=f"{_AREA_LINE_GID}:{i}")
+    pad = 0.02 * (x[-1] - x[0])
+    ax.set_xlim(x[0] - pad, x[-1] + pad)
+    ax.set_ylim(0.0, y_max)
+    _period_ticks(ax, x, panel["labels"], L["tick"])
+    _plain_value_ticks(ax, L)
+    ax.grid(axis="y", color=GRID)
+    ax.set_axisbelow(True)
+
+    # 'name  value' right of the last period; a long name is wrapped (the
+    # value then takes its own line)
+    cap = _AREA_SIDE * fig.bbox.width
+    ends: List[Any] = []
+    need = 0.0
+    for i, s in enumerate(series):
+        name, value = str(s.get("name", "")), number(vals[i][-1])
+        text = f"{name}  {value}"
+        w, h = measure(text, L["value"])
+        if w > cap:
+            for chars in (16, 14, 12, 10, 8, 6):
+                text = _wrap(name, max(chars, _word_floor(name))) + "\n" + value
+                w, h = measure(text, L["value"])
+                if w <= cap:
+                    break
+        need += h + 2.0
+        ends.append(ax.annotate(text, (x[-1], mid(edges[i][-1], edges[i + 1][-1])), textcoords="offset points",
+                                xytext=(8, 0), ha="left", va="center", multialignment="left",
+                                fontsize=L["value"], color=_text_tone(CAT[i % len(CAT)]),
+                                linespacing=_AREA_LINESPACING, annotation_clip=False, zorder=5,
+                                gid=f"{_AREA_LABEL_GID}:{i}"))
+    # the total of the parts drawn, above the stack at the first and the last period
+    tops = [ax.annotate(number(totals[j]), (x[j], totals[j]), textcoords="offset points", xytext=(0, 5),
+                        ha=ha, va="bottom", fontsize=L["value"], color="#0b0b0b", annotation_clip=False,
+                        zorder=6, gid=f"{_AREA_TOTAL_GID}:{j}") for j, ha in ((0, "left"), (n - 1, "right"))]
+    # what the stack is and its unit, once, above the plot
+    head = str(panel.get("part_of") or "")
+    head = head + (f"（{unit}）" if unit else "")
+    if head:
+        raw = head
+        for width in (60, 52, 44, 38, 32, 26, 20):
+            head = _wrap(raw, width)
+            if measure(head, L["tick"])[0] <= 0.95 * fig.bbox.width:
+                break
+        ax.annotate(head, (0.02, 1), xycoords=("figure fraction", "axes fraction"), textcoords="offset points",
+                    xytext=(0, 6), ha="left", va="bottom", fontsize=L["tick"], color=INK,
+                    linespacing=_AREA_LINESPACING, annotation_clip=False, gid="area-head")
+    top_extra = 0.1 + (0.15 * (head.count("\n") + 1) if head else 0.0)
+    facts: Dict[str, Any] = {"area_bands": m, "area_periods": n, "area_markers": m * n, "area_hatched": hatched,
+                             "area_labels": m, "area_totals": len(tops), "area_label_leaders": 0,
+                             "x_lim": (x[0], x[-1])}
+
+    def plot_h(overhead: float) -> float:
+        # the labels' column sets the least height (a whole number of pixels high)
+        return math.ceil((overhead + max(2.6, (need + 6.0) / dpi)) * 100 - 1e-6) / 100 - overhead
+
+    def place(renderer):
+        px = dpi / 72.0
+        box = ax.get_window_extent(renderer=renderer)
+        boxes = [t.get_window_extent(renderer=renderer) for t in ends]
+        # each label is centred on its band's middle at the last period; close
+        # ones are spread apart (none is dropped), a higher band stays on top
+        want = [ax.transData.transform((x[-1], t.xy[1]))[1] + 1e-3 * i for i, t in enumerate(ends)]
+        ys = _spread(want, [b.height for b in boxes], box.y0 + 1, box.y1 - 1, gap=2.0)
+        slack = 0.3 * min(b.height for b in boxes)
+        moved = [abs(y - y0) > slack for y0, y in zip(want, ys)]
+        # the plot gives the labels' column its room
+        side = max(b.width for b in boxes) + (18 if any(moved) else 8) * px + 5
+        fig.subplots_adjust(right=max(fig.subplotpars.left + 0.3, 1 - side / fig.bbox.width))
+        fig.canvas.draw()
+        leaders = 0
+        out = 18 if any(moved) else 8                # (one column: every label starts at the same x)
+        for t, y0, y, far in zip(ends, want, ys, moved):
+            dy = (y - y0) / px
+            t.xyann = (out, dy)
+            if not far:
+                continue
+            # a label moved off its band is tied to it by a thin line
+            leaders += 1
+            ax.annotate("", t.xy, xytext=(16, dy), textcoords="offset points", annotation_clip=False,
+                        arrowprops=dict(arrowstyle="-", color="#898781", linewidth=0.6, shrinkA=0, shrinkB=3),
+                        gid=_AREA_LEADER_GID)
+        facts["area_label_leaders"] = leaders
+        # a total sits above the stack's top line over its whole width
+        box = ax.get_window_extent(renderer=renderer)
+        line = ax.transData.transform(list(zip(x, edges[-1])))
+
+        def top_at(at: float) -> float:
+            for (xa, ya), (xb, yb) in zip(line, line[1:]):
+                if xa <= at <= xb:
+                    return ya + (yb - ya) * (at - xa) / ((xb - xa) or 1.0)
+            return line[0][1] if at < line[0][0] else line[-1][1]
+        for t, j, side in ((tops[0], 0, 1), (tops[1], n - 1, -1)):
+            b = t.get_window_extent(renderer=renderer)
+            x0 = line[j][0] - side * 3 * px
+            x1 = x0 + side * b.width
+            lo, hi = min(x0, x1), max(x0, x1)
+            base = max([top_at(lo), top_at(hi)] + [py for qx, py in line if lo <= qx <= hi])
+            bottom = min(base + (ms / 2 + 2.5) * px, max(line[j][1] + 2, box.y1 - b.height))
+            t.xyann = (-side * 3, (bottom - line[j][1]) / px)
+    return [ax], [], place, (0.0, y_max), plot_h, dict(
+        ticks_in=0.4, top_extra=top_extra, fit_right=False, period_axis=ax, auto_notes=False,
+        extra_facts=facts, notes_first=True)
+
+
+_SPREAD_ROWS = (1, 8)
+_SPREAD_SOURCES = (2, 6)
+# (matplotlib gids: 'spread-dot:<row>:<source>', 'spread-ring:<row>',
+# 'spread-range:<row>', 'spread-value:<row>:<source>', 'spread-unit')
+_SPREAD_DOT_GID = "spread-dot"
+_SPREAD_RING_GID = "spread-ring"
+_SPREAD_RANGE_GID = "spread-range"
+_SPREAD_VALUE_GID = "spread-value"
+_SPREAD_MS = 5.5                                     # dot diameter (pt); hollow: one more, with an outline
+_SPREAD_EDGE = 1.4                                   # a hollow dot's outline (pt)
+_SPREAD_SOLID_EDGE = 1.0                             # a filled dot's outline, in its own colour (pt)
+_SPREAD_RING_MS = 11.5                               # the ring around the chosen dot: diameter and line (pt)
+_SPREAD_RING_EDGE = 1.0
+_SPREAD_ROW_IN = 0.5                                 # a row's height (inches) when no dot is moved
+_SPREAD_GAP = 1.5                                    # px kept between two dots of a row
+
+
+def _spread_lanes(xs: List[float], radii: List[float], first: Optional[int]) -> List[float]:
+    """One row of a spread chart: how far each dot is moved up (+) or down
+    (-) from the row's middle, in px, so that no two dots overlap. The x
+    position is the value and never moves. The chosen dot (``first``) stays
+    on the middle; the others take the nearest free height, above before
+    below, in the order of the sources — the lowest and the highest dot
+    last, so that they end up on the outside of a pile, where their numbers
+    have room."""
+    rest = [i for i in range(len(xs)) if i != first]
+    ends = [i for i in rest if xs[i] in (min(xs), max(xs))]
+    order = ([first] if first is not None else []) + [i for i in rest if i not in ends] + ends
+    out = [0.0] * len(xs)
+    done: List[int] = []
+    for i in order:
+        for step in range(0, 400):
+            for off in ((0.0,) if step == 0 else (float(step), -float(step))):
+                if all(math.hypot(xs[i] - xs[j], off - out[j]) >= radii[i] + radii[j] + _SPREAD_GAP for j in done):
+                    out[i] = off
+                    break
+            else:
+                continue
+            break
+        done.append(i)
+    return out
+
+
+def _draw_spread(fig, panel, L, forecast):
+    import matplotlib.ticker as mticker
+    from matplotlib.patheffects import withStroke
+    from matplotlib.lines import Line2D
+    ax = fig.add_subplot(111)
+    series = panel["series"]
+    rows = [str(l) for l in panel["labels"]]
+    n, m = len(rows), len(series)
+    lo, hi = float(panel["x_range"][0]), float(panel["x_range"][1])
+    decimals = int(panel["decimals"])
+    unit = str(panel.get("unit") or "")
+    chosen = list(panel["chosen"])
+    renderer = fig.canvas.get_renderer()
+    px = fig.dpi / 72.0
+
+    def measure(text: str, size: float):
+        t = fig.text(0, 0, text, fontsize=size)
+        b = t.get_window_extent(renderer=renderer)
+        t.remove()
+        return b.width, b.height
+
+    # row names at the left: wrapped until they take at most 30 % of the width
+    cap = 0.3 * fig.bbox.width
+    for width in (16, 14, 12, 10, 8):
+        wrapped = [_wrap(name, max(width, _word_floor(name))) for name in rows]
+        if max(measure(w or " ", L["cat"])[0] for w in wrapped) <= cap:
+            break
+    name_w = max(measure(w or " ", L["cat"])[0] for w in wrapped)
+    name_h_of = [measure(w or " ", L["cat"])[1] for w in wrapped]
+    left = max(0.06, (name_w + 12.0) / fig.bbox.width)
+    right = 0.97
+
+    # (row, source, value, hollow) of every dot
+    cells = [(j, k, float(s["values"][j]), not _published(s["basis"][j]) or bool(forecast[k][j]))
+             for j in range(n) for k, s in enumerate(series) if _is_num(s["values"][j])]
+
+    def radius(k: int, j: int, hollow: bool) -> float:
+        """px around a dot's centre that it covers (the ring, for the chosen one)."""
+        if chosen[j] == k:
+            return (_SPREAD_RING_MS + _SPREAD_RING_EDGE) / 2 * px
+        return ((_SPREAD_MS + 1 + _SPREAD_EDGE) if hollow else (_SPREAD_MS + _SPREAD_SOLID_EDGE)) / 2 * px
+
+    def lanes(width: float) -> Dict[int, List[float]]:
+        """Per row: the px each dot is moved up, for a plot ``width`` px wide."""
+        out = {}
+        for j in range(n):
+            mine = [d for d in cells if d[0] == j]
+            first = next((i for i, d in enumerate(mine) if chosen[j] == d[1]), None)
+            out[j] = _spread_lanes([(d[2] - lo) / (hi - lo) * width for d in mine],
+                                   [radius(d[1], j, d[3]) for d in mine], first)
+        return out
+
+    # a row is as tall as its dots moved apart need (and its name, and a
+    # number above and below the dots); y is in px of the figure, top = 0
+    text_h = max(measure(_heat_text(d[2], decimals, True), L["value"])[1] for d in cells)
+    moved = lanes((right - left) * fig.bbox.width)
+    heights = []
+    for j in range(n):
+        reach = max(abs(off) + radius(d[1], j, d[3]) for off, d in zip(moved[j], [d for d in cells if d[0] == j]))
+        heights.append(max(_SPREAD_ROW_IN * fig.dpi, 2 * (reach + text_h + 5.0), name_h_of[j] + 8.0))
+    if sum(heights) < 0.8 * fig.dpi:
+        heights = [h * 0.8 * fig.dpi / sum(heights) for h in heights]
+    total = sum(heights)
+    centres = [sum(heights[:j]) + heights[j] / 2 for j in range(n)]
+
+    # the dots: (row, source, value, hollow, artist); x is the value, the
+    # height within the row is set once the plot has its final width
+    dots: List[Any] = []
+    rings: Dict[int, Any] = {}
+    spans: Dict[int, Any] = {}
+    for j in range(n):
+        have = [(k, float(s["values"][j])) for k, s in enumerate(series) if _is_num(s["values"][j])]
+        if len(have) > 1:
+            # from the row's lowest to its highest dot: only that (no mean, no median)
+            spans[j] = ax.plot([min(v for _k, v in have), max(v for _k, v in have)], [centres[j]] * 2,
+                               color="#898781",
+                               linewidth=1.0, solid_capstyle="butt", zorder=2, gid=f"{_SPREAD_RANGE_GID}:{j}")[0]
+        for k, v in have:
+            color = CAT[k % len(CAT)]
+            hollow = not _published(series[k]["basis"][j]) or bool(forecast[k][j])
+            z = 4 if chosen[j] == k else 3 + 0.01 * k
+            if hollow:
+                dot = ax.plot([v], [centres[j]], linestyle="none", marker="o", markersize=_SPREAD_MS + 1,
+                              markerfacecolor="white", markeredgecolor=color, markeredgewidth=_SPREAD_EDGE,
+                              zorder=z, clip_on=False, gid=f"{_SPREAD_DOT_GID}:{j}:{k}")[0]
+            else:
+                dot = ax.plot([v], [centres[j]], linestyle="none", marker="o", markersize=_SPREAD_MS, color=color,
+                              markeredgewidth=_SPREAD_SOLID_EDGE, zorder=z, clip_on=False,
+                              gid=f"{_SPREAD_DOT_GID}:{j}:{k}")[0]
+            if chosen[j] == k:
+                # the value the report uses elsewhere: a ring around its dot
+                rings[j] = ax.plot([v], [centres[j]], linestyle="none", marker="o", markersize=_SPREAD_RING_MS,
+                                   markerfacecolor="none", markeredgecolor=color,
+                                   markeredgewidth=_SPREAD_RING_EDGE, zorder=z, clip_on=False,
+                                   gid=f"{_SPREAD_RING_GID}:{j}")[0]
+            dots.append((j, k, v, hollow, dot))
+    ax.set_xlim(lo, hi)
+    ax.set_ylim(total, 0.0)                          # panel order = top to bottom
+    ax.set_yticks(centres)
+    ax.set_yticklabels(wrapped, fontsize=L["cat"])
+    ax.tick_params(axis="y", length=0)
+    ax.xaxis.set_major_locator(mticker.MaxNLocator(nbins=6))
+    ax.xaxis.set_major_formatter(mticker.FuncFormatter(_step_formatter(ax.xaxis)))
+    ax.tick_params(axis="x", labelsize=L["tick"])
+    ax.grid(axis="x", color=GRID)
+    ax.set_axisbelow(True)
+    # the rows, lightly ruled apart
+    ax.hlines([centres[j] + heights[j] / 2 for j in range(n - 1)], lo, hi, color=GRID, linewidth=0.6, zorder=1)
+    if lo < 0 < hi:
+        ax.axvline(0, color="#b9b8b1", linewidth=0.8, zorder=1.5)
+    x_title = ax.annotate(unit, (1, 0), xycoords="axes fraction", textcoords="offset points", xytext=(0, -20),
+                          ha="right", va="top", fontsize=L["tick"], color=INK, annotation_clip=False,
+                          gid="spread-unit")
+
+    facts: Dict[str, Any] = {"spread_rows": n, "spread_sources": m, "spread_dots": len(dots),
+                             "spread_hollow": sum(1 for d in dots if d[3]), "spread_rings": len(rings),
+                             "spread_ranges": len(spans), "spread_nudged": 0, "spread_value_labels": 0,
+                             "spread_labels_forced": 0, "x_lim": (lo, hi)}
+
+    def plot_h(overhead: float) -> float:
+        # (the image height is a whole number of pixels)
+        return math.ceil((overhead + total / fig.dpi) * 100 - 1e-6) / 100 - overhead
+
+    def place(renderer):
+        _thin_value_ticks(fig, ax, True)
+        _fit_axis_edges(fig, ax)
+        _thin_value_ticks(fig, ax, True)
+        box = ax.get_window_extent(renderer=renderer)
+        # the unit sits under the tick labels, whatever their height
+        ticks = [t.get_window_extent(renderer=renderer).y0 for t in _shown_ticks(ax.xaxis, ax.get_xlim())]
+        x_title.xyann = (0, -((box.y0 - min(ticks or [box.y0])) / px + 4))
+        scale = box.height / total                   # px per unit of the row axis
+        moved = lanes(box.width)
+        placed: List[Any] = []                       # boxes of the numbers printed so far
+        printed = forced = 0
+        for j in range(n):
+            mine = [d for d in dots if d[0] == j]
+            offs = moved[j]
+            # (y runs downwards in the data: up is a smaller y)
+            for (_j, k, v, _hollow, dot), off in zip(mine, offs):
+                dot.set_ydata([centres[j] - off / scale])
+                if chosen[j] == k:
+                    rings[j].set_ydata([centres[j] - off / scale])
+            centre = ax.transData.transform((lo, centres[j]))[1]
+            row_px = heights[j] * scale
+            at = [(box.x0 + (d[2] - lo) / (hi - lo) * box.width, centre + off, radius(d[1], j, d[3]))
+                  for d, off in zip(mine, offs)]
+            marks = [(cx - r, cy - r, cx + r, cy + r) for cx, cy, r in at]
+            band = (centre - row_px / 2 + 1, centre + row_px / 2 - 1)
+            values = sorted({d[2] for d in mine})
+            # the lowest and the highest value; every value of a row of at most three dots
+            wanted = values if len(mine) <= 3 else [values[0], values[-1]]
+            order = [values[0], values[-1]] + [v for v in wanted if v not in (values[0], values[-1])]
+            seen = set()
+            for v in order:
+                if v in seen:
+                    continue
+                seen.add(v)
+                own = [i for i, d in enumerate(mine) if d[2] == v]
+                # dots with the same value share one number
+                tx0, ty0 = min(marks[i][0] for i in own), min(marks[i][1] for i in own)
+                tx1, ty1 = max(marks[i][2] for i in own), max(marks[i][3] for i in own)
+                text = _heat_text(v, decimals, True)
+                w, h = measure(text, L["value"])
+                cx, cy = (tx0 + tx1) / 2, (ty0 + ty1) / 2
+                mid_x = min(max(cx - w / 2, box.x0 + 1), box.x1 - 1 - w)
+                # beside the dot, above or below it (centred, or ending / starting at the dot)
+                end_x, start_x = max(tx1 - w, box.x0 + 1), min(tx0, box.x1 - 1 - w)
+                spots = {"left": (tx0 - 3 - w, cy - h / 2), "right": (tx1 + 3, cy - h / 2),
+                         "above": (mid_x, ty1 + 2), "below": (mid_x, ty0 - 2 - h),
+                         "above_l": (end_x, ty1 + 2), "below_l": (end_x, ty0 - 2 - h),
+                         "above_r": (start_x, ty1 + 2), "below_r": (start_x, ty0 - 2 - h)}
+                # … or over / under the whole pile of dots it belongs to
+                for name, sx in (("", mid_x), ("_l", end_x), ("_r", start_x)):
+                    pile = [q for q in marks if q[0] < sx + w + 1 and sx - 1 < q[2]] or [(tx0, ty0, tx1, ty1)]
+                    spots["over" + name] = (sx, max(q[3] for q in pile) + 2)
+                    spots["under" + name] = (sx, min(q[1] for q in pile) - 2 - h)
+                up = cy >= centre                    # (the nearer side of the pile first)
+                piles = [("over" if up else "under") + e for e in ("", "_l", "_r")] \
+                    + [("under" if up else "over") + e for e in ("", "_l", "_r")]
+                if len(values) == 1 or v == values[-1]:
+                    names = ["right", "above", "below", "above_r", "below_r", "left", "above_l", "below_l"] + piles
+                elif v == values[0]:
+                    names = ["left", "above", "below", "above_l", "below_l", "right", "above_r", "below_r"] + piles
+                else:
+                    names = ["above", "below"]
+                others = [q for i, q in enumerate(marks) if i not in own] + placed
+                if j in spans and len(values) > 1:
+                    # (the line between the lowest and the highest dot)
+                    ends = [at[i][0] for i, d in enumerate(mine) if d[2] in (values[0], values[-1])]
+                    others.append((min(ends), centre - 1, max(ends), centre + 1))
+
+                def clear(b) -> bool:
+                    return (box.x0 + 1 <= b[0] and b[2] <= box.x1 - 1 and band[0] <= b[1] and b[3] <= band[1]
+                            and not any(_box_hit(b, q, 1.0) for q in others))
+                spot = None
+                for name in names:
+                    sx, sy = spots[name]
+                    b = (sx, sy, sx + w, sy + h)
+                    if clear(b):
+                        spot = b
+                        break
+                if spot is None:
+                    if v not in (values[0], values[-1]):
+                        continue                     # a middle value is printed only when it fits
+                    # no free place: the one inside the plot that covers the least
+                    def covered(b) -> float:
+                        return sum(max(0.0, min(b[2], q[2]) - max(b[0], q[0]))
+                                   * max(0.0, min(b[3], q[3]) - max(b[1], q[1])) for q in others)
+                    best = None
+                    for name in names:
+                        sx, sy = spots[name]
+                        sx = min(max(sx, box.x0 + 1), box.x1 - 1 - w)
+                        sy = min(max(sy, band[0]), band[1] - h)
+                        b = (sx, sy, sx + w, sy + h)
+                        if best is None or covered(b) < covered(best) - 1e-9:
+                            best = b
+                    spot = best
+                    forced += 1
+                placed.append(spot)
+                printed += 1
+                k = mine[own[0]][1]
+                dx, dy = (spot[0] + spot[2]) / 2 - at[own[0]][0], (spot[1] + spot[3]) / 2 - at[own[0]][1]
+                ax.annotate(text, (v, centres[j] - offs[own[0]] / scale), textcoords="offset points",
+                            xytext=(dx / px, dy / px), ha="center", va="center", fontsize=L["value"], color=INK,
+                            annotation_clip=False, zorder=5, gid=f"{_SPREAD_VALUE_GID}:{j}:{k}",
+                            path_effects=[withStroke(linewidth=1.6, foreground="white", alpha=0.8)])
+        facts.update(spread_nudged=sum(1 for j in range(n) for off in moved[j] if off),
+                     spread_value_labels=printed, spread_labels_forced=forced)
+    # the sources: colour and name (the dots' fill and outline are explained by the notes that follow)
+    handles = [Line2D([0], [0], linestyle="none", marker="o", markersize=_SPREAD_MS + 1, color=CAT[k % len(CAT)],
+                      label=str(s.get("name", ""))) for k, s in enumerate(series)]
+    return [ax], handles, place, (lo, hi), plot_h, dict(
+        ticks_in=0.62, left=left, right=right, top_extra=0.05, fit_right=False, extra_facts=facts,
+        notes_first=True)
+
+
 def _fit_legend(fig, handles: List[Any], L: Dict[str, Any], ncol: int, **kw):
     """A legend at the bottom centre that fits the image width: fewer
     columns, then wrapped names. Returns (legend, rows)."""
@@ -2523,7 +3058,7 @@ def _fit_legend(fig, handles: List[Any], L: Dict[str, Any], ncol: int, **kw):
 
 def _render_new_form(panel: Dict[str, Any], path: Path, form: str, L: Dict[str, Any], dpi: Optional[int],
                      style: str, qa: Optional[Dict[str, Any]], embed_text: bool) -> Path:
-    """Draw a stage-1 … stage-4 panel (called inside the render lock and rc context)."""
+    """Draw a stage-1 … stage-4b panel (called inside the render lock and rc context)."""
     import matplotlib.pyplot as plt
     _check_new(panel, form)
     series = panel["series"]
@@ -2566,6 +3101,10 @@ def _render_new_form(panel: Dict[str, Any], path: Path, form: str, L: Dict[str, 
                 (overhead + min(max(2.3, 0.4 * n + 0.3), 10.4 - overhead)) * 100 - 1e-6) / 100 - overhead
             kw = dict(ticks_in=0.4, left=0.07, top_extra=0.2, fit_right=False, period_axis=axes[-1],
                       extra_facts=facts, notes_first=True)
+        elif form == "area":
+            axes, handles, place, value_lim, plot_h, kw = _draw_area(fig, panel, L, forecast)
+        elif form == "spread":
+            axes, handles, place, value_lim, plot_h, kw = _draw_spread(fig, panel, L, forecast)
         else:
             axes, handles, place, value_lim = _draw_ridge(fig, panel, L, unit, forecast, fmt)
             # a band shrinks before the chart grows past a page (10.5 in)
@@ -2640,7 +3179,7 @@ def _finish_new(fig, axes, panel, path, L, dpi, qa, embed_text, handles, forecas
         placed.append((legend, y_in))
         y_in += line_in * 1.3 * rows + handle_pad
     if notes and notes_first:
-        # bubble / rank: the note that says what the chart shows comes first
+        # bubble / rank / area / spread: the note that says what the chart shows comes first
         # (on top), the encoding key under it
         legend, rows = _fit_legend(fig, notes, L, 1, handlelength=0, handletextpad=0)
         placed.append((legend, y_in))

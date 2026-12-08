@@ -2,7 +2,10 @@
 // stage-2 forms: scatter (canvas) and heatmap (a table built in the page);
 // stage-3 form: flow (an inline SVG built in the page);
 // stage-4 forms: bubble (the scatter with a third measure as the circle's
-// area) and rank (lines of computed ranks, 1 at the top).
+// area) and rank (lines of computed ranks, 1 at the top);
+// stage-5 forms: area (the parts of one whole over time, stacked) and spread
+// (what different sources say about the same number: one row per item, one
+// dot per source).
 // Appended after prelude.js only when the page has such a panel; SPEC1 is
 // defined by render_html. Everything that depends on the data's meaning
 // (slope direction, ridge range and fill, donut centre text, extra notes)
@@ -19,7 +22,7 @@ function check1(p) {
   p.series.forEach(s => { if (!Array.isArray(s.values) || s.values.length !== n) bad('values'); });
   if (p.form === 'donut' && (p.series.length !== 1 || !p.series[0].values.every(v => isNum(v) && v >= 0))) bad('values');
   if (p.form === 'slope' && (n !== 2 || !p.series.every(s => s.values.every(isNum) && DIRECTION[s.direction]))) bad('direction');
-  if ((p.form === 'line_period' || p.form === 'ridge' || p.form === 'rank') && (!Array.isArray(p.x) || p.x.length !== n || !p.x.every(isNum))) bad('x');
+  if ((p.form === 'line_period' || p.form === 'ridge' || p.form === 'rank' || p.form === 'area') && (!Array.isArray(p.x) || p.x.length !== n || !p.x.every(isNum))) bad('x');
   if (p.form === 'ridge' && (!Array.isArray(p.y_range) || p.y_range.length !== 2 || !p.y_range.every(isNum)
       || !(p.y_range[0] < p.y_range[1]) || typeof p.fill !== 'boolean')) bad('y_range / fill');
   const range = (r, flat) => Array.isArray(r) && r.length === 2 && r.every(isNum) && (r[0] < r[1] || (flat && r[0] === r[1]));
@@ -58,6 +61,27 @@ function check1(p) {
     if (!Array.isArray(p.left_totals) || p.left_totals.length !== n || !rows.every((t, i) => same(p.left_totals[i], t))) bad('left_totals');
     if (!Array.isArray(p.right_totals) || p.right_totals.length !== cols.length || !cols.every((t, j) => same(p.right_totals[j], t))) bad('right_totals');
     if (!same(p.total, rows.reduce((t, v) => t + v, 0))) bad('total');
+  }
+  if (p.form === 'area') {
+    if (!n || !p.x.every((v, j) => !j || v > p.x[j - 1])) bad('x');
+    if (!p.series.every(s => s.values.every(v => isNum(v) && v >= 0))) bad('values');
+    if (![0, 1, 2].includes(p.decimals)) bad('decimals');
+    // the totals are the spec's; they must be the sums of the bands drawn, and the axis must hold them
+    const near = (a, b) => isNum(a) && Math.abs(a - b) <= 1e-6 * Math.max(Math.abs(a), Math.abs(b), 1e-9);
+    const sums = p.labels.map((_, j) => p.series.reduce((t, s) => t + s.values[j], 0));
+    if (!Array.isArray(p.totals) || p.totals.length !== n || !sums.every((t, j) => near(p.totals[j], t))) bad('totals');
+    if (!isNum(p.y_max) || !(p.y_max > 0) || p.y_max < Math.max(...sums) * (1 - 1e-9)) bad('y_max');
+  }
+  if (p.form === 'spread') {
+    // a gap is a gap; every row has a dot, every dot is inside the axis
+    if (!n || !p.series.every(s => s.values.every(v => v == null || isNum(v)))
+        || !p.labels.every((_, i) => p.series.some(s => isNum(s.values[i])))) bad('values');
+    if (!range(p.x_range) || ![0, 1, 2].includes(p.decimals)) bad('x_range / decimals');
+    const [lo, hi] = p.x_range, slack = 1e-9 * Math.max(Math.abs(lo), Math.abs(hi));
+    if (!p.series.every(s => s.values.every(v => v == null || (v >= lo - slack && v <= hi + slack)))) bad('x_range');
+    // the marked dot is a dot of that row
+    if (!Array.isArray(p.chosen) || p.chosen.length !== n || !p.chosen.every((k, i) => k == null
+        || (Number.isInteger(k) && k >= 0 && k < p.series.length && isNum(p.series[k].values[i])))) bad('chosen');
   }
 }
 
@@ -101,8 +125,8 @@ function setLegend(lg, items) {
 // then the spec's notes verbatim
 function buildLegend1(p, items, lineLike) {
   if (p.form === 'scatter') return scatterLegend(p, items);
-  // (bubble and rank bring their whole legend: notes first, each once)
-  if (p.form === 'bubble' || p.form === 'rank') return setLegend(document.getElementById('lg_' + p.id), items);
+  // (bubble, rank, area and spread bring their whole legend: notes first, each once)
+  if (p.form === 'bubble' || p.form === 'rank' || p.form === 'area' || p.form === 'spread') return setLegend(document.getElementById('lg_' + p.id), items);
   const lg = document.getElementById('lg_' + p.id); if (!lg) return;
   const fc = p.series.map(forecastOf);
   if (p.series.some((s, i) => (s.basis || []).some((b, j) => !published(b) && !fc[i][j])))
@@ -695,6 +719,240 @@ function rankTable(p) {
   return h + '</tbody></table></div>';
 }
 
+// ---- stage 5 ----
+const STAGE5_CSS = '.s5v{position:absolute;left:0;top:0;width:1px;height:1px;margin:-1px;padding:0;border:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}';
+function stage5Css() {
+  if (document.getElementById('s5_css')) return;
+  const st = document.createElement('style'); st.id = 's5_css'; st.textContent = STAGE5_CSS; document.head.appendChild(st);
+}
+// the colour for TEXT of a categorical colour: the same hue, darkened (dark
+// mode: lightened) in 5 % steps until its contrast on the panel is 4.5 : 1
+function textTone(hex) {
+  const lum = (c) => { const [r, g, b] = c.map(v => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+  const rgb = rgbOf(hex), back = lum(rgbOf(hollow));
+  for (let k = 0; k <= 20; k++) {
+    const c = rgb.map(v => Math.round(dark ? v + (255 - v) * 0.05 * k : v * (1 - 0.05 * k))), l = lum(c);
+    if ((Math.max(l, back) + 0.05) / (Math.min(l, back) + 0.05) >= 4.5) return css(c);
+  }
+  return dark ? '#ffffff' : '#000000';
+}
+const primary = dark ? '#f0efec' : '#0b0b0b';
+// a value as it is (tooltips), with at least the decimals the panel prints
+const atLeast = (v, d) => { const t = precise(v), k = (t.split('.')[1] || '').length; return k < d ? fixedText(v, d) : t; };
+const unitTail = (u) => u ? (u === '%' ? '%' : ' ' + u) : '';
+// the spec's notes, in its order, each once (the head of the legend box)
+const notesHead = (p) => (p.notes || []).filter((t, k, all) => all.indexOf(t) === k).map(t => '<span>' + esc(t) + '</span>');
+
+// area: the parts of one whole over the periods, stacked from the bottom in
+// list order. Every band is as thick as its value on the y scale (which starts
+// at 0); straight segments join the real points and every boundary has a
+// point at every period. The fill is translucent, the boundary line the same
+// colour; the half-way stretch on both sides of a value that is not 公表 is striped.
+const AREA_ALPHA = 0.45, AREA_GAP = 14;
+function areaHatch(color) {
+  const c = document.createElement('canvas'); c.width = c.height = 8;
+  const g = c.getContext('2d'); g.strokeStyle = tint(color, 0.9); g.lineWidth = 2; g.beginPath();
+  g.moveTo(-2, 8); g.lineTo(8, -2); g.moveTo(2, 12); g.lineTo(12, 2); g.stroke();
+  return g.createPattern(c, 'repeat');
+}
+const areaBands = { id: 'areabands', beforeDatasetsDraw(c) {
+  const x = c.ctx, a = c.chartArea, sets = c.data.datasets, y0 = c.scales.y.getPixelForValue(0);
+  const pts = sets.map((_, i) => c.getDatasetMeta(i).data.map(el => ({ x: el.x, y: el.y })));
+  x.save();
+  sets.forEach((ds, i) => {
+    const top = pts[i], low = i ? pts[i - 1] : top.map(q => ({ x: q.x, y: y0 })), n = top.length; if (!n) return;
+    const band = () => { x.beginPath(); top.forEach((q, j) => { if (j) x.lineTo(q.x, q.y); else x.moveTo(q.x, q.y); });
+      for (let j = n - 1; j >= 0; j--) x.lineTo(low[j].x, low[j].y); x.closePath(); };
+    x.fillStyle = ds.band; band(); x.fill();
+    ds.striped.forEach((on, j) => { if (!on) return;
+      const l = j ? (top[j - 1].x + top[j].x) / 2 : top[j].x, r = j < n - 1 ? (top[j].x + top[j + 1].x) / 2 : top[j].x;
+      x.save(); x.beginPath(); x.rect(l, a.top - 20, r - l, a.bottom - a.top + 40); x.clip();
+      x.fillStyle = ds.hatch; band(); x.fill(); x.restore(); });
+  });
+  x.restore();
+}};
+// the room at the right for "name  value" (the value is never cut)
+function areaSide(c) {
+  const x = c.ctx, sets = c.data.datasets; x.save(); x.font = '11px sans-serif';
+  const need = Math.max(...sets.map(ds => x.measureText(ds.label + '  ' + ds.shown).width));
+  const least = Math.max(...sets.map(ds => x.measureText(String(ds.label).slice(0, 1) + '…  ' + ds.shown).width));
+  x.restore();
+  const cap = c.width < 520 ? c.width * 0.34 : Math.min(200, c.width * 0.26);
+  return Math.ceil(Math.min(need, Math.max(cap, least))) + AREA_GAP + 4;
+}
+// "name  value" at the right end of each band, at the band's middle; labels
+// that would touch are moved apart and tied to their band by a thin leader.
+// The total of the parts above the stack at the first and the last period.
+const areaLabels = { id: 'area', afterDatasetsDraw(c) {
+  const x = c.ctx, a = c.chartArea, sets = c.data.datasets, gap = 14, out = { labels: [], totals: [] };
+  const last = c.getDatasetMeta(0).data.length - 1, y0 = c.scales.y.getPixelForValue(0);
+  const at = (i, j) => c.getDatasetMeta(i).data[j].getProps(['x', 'y'], true);
+  x.save(); x.font = '11px sans-serif'; x.textAlign = 'left'; x.textBaseline = 'middle';
+  const rows = sets.map((ds, i) => { const t = at(i, last), b = i ? at(i - 1, last).y : y0;
+    return { ds, i, x: t.x, at: (t.y + b) / 2, y: (t.y + b) / 2 }; }).sort((p, q) => (p.at - q.at) || (q.i - p.i));
+  rows.forEach((r, k) => { if (k && r.y < rows[k - 1].y + gap) r.y = rows[k - 1].y + gap; });
+  for (let k = rows.length - 1; k >= 0; k--) {
+    const lim = k === rows.length - 1 ? a.bottom + 4 : rows[k + 1].y - gap;
+    if (rows[k].y > lim) rows[k].y = lim;
+  }
+  const tx = rows[0].x + AREA_GAP, room = c.width - tx - 2; let short = false;
+  rows.forEach(r => {
+    const tail = '  ' + r.ds.shown, t = cut(x, r.ds.label, tail, room), w = x.measureText(t).width, moved = Math.abs(r.y - r.at) > 3;
+    if (t !== r.ds.label + tail) short = true;
+    if (moved) { x.save(); x.globalAlpha = 0.7; x.strokeStyle = r.ds.tone; x.lineWidth = 0.8; x.beginPath();
+      x.moveTo(r.x + 4, r.at); x.lineTo(tx - 3, r.y); x.stroke(); x.restore(); }
+    x.fillStyle = r.ds.tone; x.fillText(t, tx, r.y);
+    out.labels.push({ i: r.i, name: r.ds.label, text: t, at: r.at, moved, box: { l: tx, r: tx + w, t: r.y - 6.5, b: r.y + 6.5 } });
+  });
+  x.font = '600 11px sans-serif'; x.textBaseline = 'bottom'; x.lineJoin = 'round';
+  out.totals = (last > 0 ? [last, 0] : [0]).map(j => {
+    const q = at(sets.length - 1, j), t = c.data.$totals[j], w = x.measureText(t).width, b = q.y - 6;
+    // (centred on the period where there is room: never on the axis, never on a band's label)
+    const l = j ? Math.min(q.x + w / 2, q.x + AREA_GAP - 4) - w : Math.max(a.left + 2, q.x - w / 2);
+    return { j, text: t, box: { l, r: l + w, t: b - 13, b } };
+  });
+  // (two long totals on a narrow chart: the first one goes above the last one)
+  if (out.totals.length > 1) { const [e, f] = out.totals.map(o => o.box);
+    if (f.r > e.l - 3 && f.b > e.t - 1 && f.t < e.b + 1) { f.b = e.t - 1; f.t = f.b - 13; } }
+  out.totals.forEach(o => { x.strokeStyle = hollow; x.lineWidth = 3; x.strokeText(o.text, o.box.l, o.box.b);
+    x.fillStyle = primary; x.fillText(o.text, o.box.l, o.box.b); });
+  x.restore();
+  c.$area = out;
+  fullNames(c, short);
+}};
+// the same numbers as text for a screen reader: every value and every total
+function areaTable(p) {
+  const text = (v) => fixedText(v, p.decimals), head = (p.part_of == null ? '' : String(p.part_of)) + (p.unit ? '（' + p.unit + '）' : '');
+  let h = '<div class="s5v"><table><caption>' + esc(p.title) + (head ? ' ' + esc(head) : '') + '</caption><thead><tr><td></td>'
+    + p.labels.map(l => '<th scope="col">' + esc(l) + '</th>').join('') + '</tr></thead><tbody>';
+  p.series.forEach(s => { const fc = forecastOf(s);
+    h += '<tr><th scope="row">' + esc(s.name) + '</th>' + s.values.map((v, j) => { const b = (s.basis || [])[j];
+      const marks = (published(b) ? [] : [esc(b)]).concat(fc[j] ? ['予測'] : []);
+      return '<td>' + text(v) + (marks.length ? '（' + marks.join('・') + '）' : '') + '</td>'; }).join('') + '</tr>';
+  });
+  return h + '</tbody><tfoot><tr><th scope="row">計</th>' + p.totals.map(v => '<td>' + text(v) + '</td>').join('') + '</tr></tfoot></table></div>';
+}
+
+// spread: one row per item (top to bottom in list order), one dot per source
+// at its value, coloured by source. Nothing is computed: the thin grey line
+// only joins the row's lowest and highest dot. The dot of the value the report
+// uses has a ring; a value that is not 公表, or a forecast, is hollow. Dots
+// that would sit on each other are set apart vertically inside the row (never
+// sideways: x is the value).
+const SPREAD_R = 5, SPREAD_RING = 3.5, SPREAD_NEAR = 8;
+// the room beside the plot: the row names at the left (above the rows on a
+// narrow chart), and on both sides a value label's width
+function spreadSide(c) {
+  const x = c.ctx, d = c.data.$spread; x.save(); x.font = '11px sans-serif';
+  const vw = Math.ceil(Math.max(...d.texts.map(t => x.measureText(t).width)));
+  x.font = '12px sans-serif';
+  const above = c.width < 520, need = Math.max(...d.names.map(t => x.measureText(t).width));
+  const nameW = above ? 0 : Math.ceil(Math.min(need, 220, c.width * 0.26));
+  x.restore();
+  return { above, vw, nameW, left: (above ? 0 : nameW + 10) + vw + 16, right: vw + 16 };
+}
+function spreadLayout(c) {
+  const x = c.ctx, a = c.chartArea, d = c.data.$spread, side = spreadSide(c), sy = c.scales.y;
+  const rowH = (sy.bottom - sy.top) / d.names.length, out = { above: side.above, names: [], labels: [], dots: [], lines: [], short: false };
+  c.data.datasets.forEach((ds, k) => c.getDatasetMeta(k).data.forEach((el, j) => { const q = ds.data[j], pt = el.getProps(['x', 'y'], true);
+    out.dots.push({ row: q.row, k, v: q.x, x: pt.x, y: pt.y, dy: q.dy, chosen: q.chosen, open: q.open, text: q.text, color: ds.borderColor,
+      rad: SPREAD_R + 1 + (q.chosen ? SPREAD_RING : 0) }); }));
+  const hit = (b, o) => b.l < o.r + 2 && o.l < b.r + 2 && b.t < o.b + 1 && o.t < b.b + 1;
+  x.save();
+  d.names.forEach((name, i) => {
+    const cy = sy.getPixelForValue(i), row = out.dots.filter(q => q.row === i).sort((p, q) => (p.v - q.v) || (p.k - q.k));
+    x.font = '12px sans-serif';
+    const t = cut(x, name, '', side.above ? c.width - 4 : side.nameW), nw = x.measureText(t).width, ny = side.above ? cy - 23 : cy;
+    if (t !== name) out.short = true;
+    out.names.push({ i, name, text: t, box: { l: 2, r: 2 + nw, t: ny - 7, b: ny + 7 } });
+    if (!row.length) return;
+    const lo = row[0], hi = row[row.length - 1];
+    if (row.length > 1) out.lines.push({ row: i, x0: lo.x, x1: hi.x, y: cy });
+    const taken = row.map(q => ({ l: q.x - q.rad, r: q.x + q.rad, t: q.y - q.rad, b: q.y + q.rad })).concat([out.names[i].box]);
+    x.font = '11px sans-serif';
+    const put = (q, kind, l, y) => { const box = { l, r: l + x.measureText(q.text).width, t: y - 6.5, b: y + 6.5 };
+      out.labels.push({ row: i, k: q.k, kind, text: q.text, box }); taken.push(box); };
+    // (a label starts beyond every dot that stands at its height)
+    const beside = (y, right) => row.filter(q => Math.abs(q.y - y) < q.rad + 7.5).map(q => right ? q.x + q.rad : q.x - q.rad);
+    // (sources that say the same share one label, at the middle of their dots)
+    const mean = (q) => { const ys = row.filter(o => o.v === q.v).map(o => o.y); return ys.reduce((t, y) => t + y, 0) / ys.length; };
+    if (row.length > 1 && lo.v === hi.v) put(hi, 'all', Math.max(...row.map(q => q.x + q.rad)) + 3, cy);   // (every source says the same: once)
+    else {
+      put(hi, 'hi', Math.max(...beside(mean(hi), true)) + 3, mean(hi));
+      if (row.length > 1) put(lo, 'lo', Math.min(...beside(mean(lo), false)) - 3 - x.measureText(lo.text).width, mean(lo));
+      // three dots with three values: the one between them too, above or below it, when it fits
+      if (row.length === 3 && row[1].v !== lo.v && row[1].v !== hi.v) { const q = row[1], w = x.measureText(q.text).width;
+        for (const y of [q.y - q.rad - 8.5, q.y + q.rad + 8.5]) {
+          const box = { l: q.x - w / 2, r: q.x + w / 2, t: y - 6.5, b: y + 6.5 };
+          if (box.t < cy - rowH / 2 + 1 || box.b > cy + rowH / 2 - 1 || box.l < a.left - side.vw - 10 || box.r > c.width - 2) continue;
+          if (taken.some(o => hit(box, o))) continue;
+          put(q, 'mid', box.l, y); break;
+        }
+      }
+    }
+  });
+  x.restore();
+  return out;
+}
+const spreadMarks = { id: 'spread',
+  // (after the layout, before the points are placed: the plot's width is known)
+  afterLayout(c) {
+    const sx = c.scales.x, sy = c.scales.y, d = c.data.$spread, rowH = (sy.bottom - sy.top) / d.names.length;
+    const half = c.width < 520 ? 9 : Math.max(0, rowH / 2 - SPREAD_R - SPREAD_RING - 4);
+    d.names.forEach((_, i) => {
+      const dots = []; c.data.datasets.forEach(ds => ds.data.forEach(q => { if (q.row === i) dots.push(q); }));
+      dots.sort((p, q) => (p.x - q.x) || (p.k - q.k));
+      for (let s = 0; s < dots.length;) {
+        const x0 = sx.getPixelForValue(dots[s].x); let e = s + 1;
+        while (e < dots.length && sx.getPixelForValue(dots[e].x) - x0 < SPREAD_NEAR) e++;
+        const g = dots.slice(s, e).sort((p, q) => p.k - q.k), m = g.length, step = m > 1 ? Math.min(2 * SPREAD_R + 1, 2 * half / (m - 1)) : 0;
+        g.forEach((q, j) => { q.dy = (j - (m - 1) / 2) * step; q.y = q.row + q.dy / rowH; });
+        s = e;
+      }
+    });
+  },
+  beforeDatasetsDraw(c) {
+    const x = c.ctx, a = c.chartArea, key = [c.width, c.height, a.left, a.right, a.bottom].join(' ');
+    if (!c.$layout || c.$layout.key !== key) c.$layout = Object.assign(spreadLayout(c), { key });
+    const L = c.$layout, side = spreadSide(c);
+    x.save(); x.lineWidth = 1; x.strokeStyle = grid;
+    L.names.forEach(o => { const y = Math.round(c.scales.y.getPixelForValue(o.i)) + 0.5; x.beginPath();
+      x.moveTo(a.left - side.vw - 16, y); x.lineTo(a.right, y); x.stroke(); });
+    x.lineWidth = 1.5; x.strokeStyle = ROLE.context;
+    L.lines.forEach(o => { x.beginPath(); x.moveTo(o.x0, o.y); x.lineTo(o.x1, o.y); x.stroke(); });
+    x.restore();
+  },
+  afterDatasetsDraw(c) {
+    const x = c.ctx, L = c.$layout; if (!L) return;
+    x.save(); x.lineWidth = 1.5;
+    L.dots.forEach(q => { if (!q.chosen) return; x.strokeStyle = q.color; x.beginPath();
+      x.arc(q.x, q.y, SPREAD_R + SPREAD_RING, 0, 2 * Math.PI); x.stroke(); });
+    x.textAlign = 'left'; x.textBaseline = 'middle';
+    x.font = '12px sans-serif'; x.fillStyle = label2;
+    L.names.forEach(o => x.fillText(o.text, o.box.l, (o.box.t + o.box.b) / 2));
+    x.font = '11px sans-serif';
+    L.labels.forEach(o => x.fillText(o.text, o.box.l, (o.box.t + o.box.b) / 2));
+    x.restore();
+    c.$spread = L;
+    fullNames(c, L.short);
+  }
+};
+// the same numbers as text for a screen reader: rows x sources
+function spreadTable(p) {
+  let h = '<div class="s5v"><table><caption>' + esc(p.title) + (p.unit ? '（' + esc(p.unit) + '）' : '') + '</caption><thead><tr><td></td>'
+    + p.series.map(s => '<th scope="col">' + esc(s.name) + '</th>').join('') + '</tr></thead><tbody>';
+  const fc = p.series.map(forecastOf);
+  p.labels.forEach((l, i) => {
+    h += '<tr><th scope="row">' + esc(l) + '</th>' + p.series.map((s, k) => { const v = s.values[i], b = (s.basis || [])[i];
+      if (!isNum(v)) return '<td>–</td>';
+      const marks = (published(b) ? [] : [esc(b)]).concat(fc[k][i] ? ['予測'] : []);
+      return '<td' + (p.chosen[i] === k ? ' data-chosen="1"' : '') + '>' + fixedText(v, p.decimals) + (marks.length ? '（' + marks.join('・') + '）' : '')
+        + (p.chosen[i] === k ? ' ◎' : '') + '</td>'; }).join('') + '</tr>';
+  });
+  return h + '</tbody></table></div>';
+}
+
 function renderPanel1(p) {
   check1(p);
   if (p.form === 'heatmap') return heatmap(p);
@@ -831,6 +1089,79 @@ function renderPanel1(p) {
     names = ['<span>右端の順位が高い順：</span>'].concat(data.datasets.map(d => swatch(d.legendColor, d.label + ' ' + d.shown[1])));
     ({ head, tail: items } = rankItems(p));
     const hid = document.getElementById('rt_' + p.id); if (hid) hid.innerHTML = rankTable(p);
+  } else if (p.form === 'area') {
+    stage5Css();
+    const last = p.x.length - 1, r = p.x.length > 12 ? 2 : 3, text = (v) => fixedText(v, p.decimals), unit = unitTail(p.unit);
+    let striped = false;
+    // one line per part through the top of its band (the y scale stacks them), a point at every period
+    data = { datasets: p.series.map((s, i) => { const col = CAT[i % CAT.length], fc = forecastOf(s), basis = s.basis || [];
+      const open = s.values.map((_, j) => fc[j] || !published(basis[j]));
+      if (open.some(Boolean)) striped = true;
+      return { label: s.name, data: s.values.map((v, j) => ({ x: p.x[j], y: v })), legendColor: col, borderColor: col, backgroundColor: col,
+        borderWidth: 1.5, pointStyle: 'circle', pointRadius: r, pointHoverRadius: r + 1, pointBorderWidth: 1, pointBackgroundColor: col,
+        pointBorderColor: col, tension: 0, showLine: true, spanGaps: false, fill: false, clip: false,
+        band: tint(col, AREA_ALPHA), hatch: open.some(Boolean) ? areaHatch(col) : null, striped: open, tone: textTone(col),
+        vals: s.values, basis, shown: text(s.values[last]) }; }), $totals: p.totals.map(text) };
+    // (the last period stands near the right end: the labels start beside it)
+    const xs = periodScale(p), pad = last > 0 ? (p.x[last] - p.x[0]) * 0.03 : 0.5;
+    Object.assign(xs, { min: p.x[0] - pad, max: p.x[last] + pad });
+    // (a period's text that is far too long is cut on the axis: the plot keeps its width; the tooltip and the table have it whole)
+    const whole = xs.ticks.callback;
+    xs.ticks.callback = v => { const t = String(whole(v)); return t.length > 14 ? t.slice(0, 13) + '…' : t; };
+    options.scales = { x: xs, y: { type: 'linear', stacked: true, min: 0, max: p.y_max, grid: { color: grid }, border: { display: false },
+      ticks: { includeBounds: false }, title: { display: false },
+      // (the numbers of the axis are never cut, however much room the labels at the right take)
+      afterFit: axis => { const g = axis.ctx; g.save(); g.font = Chart.defaults.font.size + 'px ' + Chart.defaults.font.family;
+        const w = Math.max(0, ...axis.ticks.map(t => g.measureText(String(t.label == null ? '' : t.label)).width)); g.restore();
+        axis.width = Math.max(axis.width, Math.ceil(w) + 12); } } };
+    options.layout = { padding: { top: ctx => ctx.chart.width < 520 ? 24 : 10, right: ctx => areaSide(ctx.chart) } };
+    options.interaction = { mode: 'index', intersect: false };
+    // per period: every part (top band first, as drawn) and the total
+    options.plugins.tooltip = { itemSort: (u, v) => v.datasetIndex - u.datasetIndex, callbacks: {
+      title: its => its.length ? p.labels[its[0].dataIndex] : '',
+      label: it => { const b = it.dataset.basis[it.dataIndex];
+        return it.dataset.label + ': ' + atLeast(it.dataset.vals[it.dataIndex], p.decimals) + unit + (published(b) ? '' : '（' + b + '）'); },
+      footer: its => its.length ? '計: ' + atLeast(p.totals[its[0].dataIndex], p.decimals) + unit : '' } };
+    plugins = [areaBands, areaLabels];
+    // (listed only while a name is cut)
+    names = ['<span>帯は下から順：</span>'].concat(data.datasets.map(d => swatch(d.legendColor, d.label + ' ' + d.shown)));
+    head = notesHead(p);
+    items = striped && !(p.notes || []).some(t => String(t).indexOf('斜線') === 0) ? ['<span>' + NOTE_STRIPE + '</span>'] : [];
+    const hid = document.getElementById('rt_' + p.id); if (hid) hid.innerHTML = areaTable(p);
+  } else if (p.form === 'spread') {
+    stage5Css();
+    const fcs = p.series.map(forecastOf), notes = p.notes || [], texts = [];
+    type = 'scatter';
+    // one dataset per source; its points in value order (they are passed as they are: the layout sets them apart)
+    data = { datasets: p.series.map((s, k) => { const col = CAT[k % CAT.length], basis = s.basis || [], pts = [];
+      s.values.forEach((v, i) => { if (!isNum(v)) return;
+        pts.push({ x: v, y: i, row: i, k, dy: 0, chosen: p.chosen[i] === k, open: fcs[k][i] || !published(basis[i]), text: fixedText(v, p.decimals) });
+        texts.push(fixedText(v, p.decimals)); });
+      pts.sort((u, v) => (u.x - v.x) || (u.row - v.row));
+      const fill = pts.map(q => q.open ? hollow : col);
+      return { label: s.name, data: pts, legendColor: col, showLine: false, clip: false, pointStyle: 'circle', pointRadius: SPREAD_R,
+        pointHoverRadius: SPREAD_R + 1, pointBorderWidth: 1.5, borderColor: col, backgroundColor: col, pointBackgroundColor: fill,
+        pointBorderColor: col, pointHoverBackgroundColor: fill, pointHoverBorderColor: col }; }),
+      $spread: { names: p.labels.map(l => String(l == null ? '' : l)), texts } };
+    options.parsing = false;
+    const r = p.x_range, n = p.labels.length;
+    options.scales = { x: { type: 'linear', min: r[0], max: r[1], border: { display: false },
+        grid: { color: ctx => (r[0] < 0 && ctx.tick && ctx.tick.value === 0) ? ink : grid },
+        ticks: { includeBounds: false, maxRotation: 0 }, title: { display: false } },
+      // (row i at y = i, the first row at the top; the axis itself is the room of the names)
+      y: { type: 'linear', reverse: true, min: -0.5, max: n - 0.5, grid: { display: false }, border: { display: false },
+        ticks: { display: false }, afterFit: axis => { axis.width = spreadSide(axis.chart).left; } } };
+    options.layout = { padding: { top: 4, right: ctx => spreadSide(ctx.chart).right } };
+    options.plugins.tooltip = { callbacks: { title: () => '',
+      label: it => p.labels[it.raw.row] + ' — ' + it.dataset.label + ': ' + atLeast(it.raw.x, p.decimals) + unitTail(p.unit) } };
+    plugins = [spreadMarks];
+    // the legend: the spec's notes, the sources; the rows' full names while one is cut
+    head = notesHead(p).concat(data.datasets.map(d => '<span><span class="sw" style="background:' + d.legendColor + ';border-radius:50%"></span>' + esc(d.label) + '</span>'));
+    names = ['<span>行は上から順：</span>'].concat(data.$spread.names.map(t => '<span>' + esc(t) + '</span>'));
+    if (p.series.some((s, k) => (s.basis || []).some((b, i) => isNum(s.values[i]) && !published(b) && !fcs[k][i])) && !notes.includes(NOTE_HOLLOW))
+      items.push('<span>' + NOTE_HOLLOW + '</span>');
+    if (p.series.some((s, k) => s.values.some((v, i) => isNum(v) && fcs[k][i])) && !notes.includes(NOTE_FORECAST)) items.push('<span>' + NOTE_FORECAST + '</span>');
+    const hid = document.getElementById('rt_' + p.id); if (hid) hid.innerHTML = spreadTable(p);
   } else {
     throw new Error('この形式は描画できません（' + p.form + '）');
   }

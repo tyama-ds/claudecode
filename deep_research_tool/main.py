@@ -4988,8 +4988,8 @@ Output only the text (no JSON, no heading):"""
         # classic keeps the v1.5 look; enhanced = the recommended changes
         style = str(getattr(rp, "chart_style", "enhanced") or "enhanced")
         # the enhanced style's new forms (donut / slope / ridge / line_period /
-        # scatter / heatmap / flow / bubble / rank); off = the five forms, made
-        # exactly as before
+        # scatter / heatmap / flow / bubble / rank / area / spread); off = the
+        # five forms, made exactly as before
         new_forms = style == "enhanced" and bool(getattr(rp, "chart_new_forms", True))
         primary = tuple(DEFAULT_PRIMARY_DOMAINS) + tuple(getattr(rp, "chart_primary_domains", None) or [])
         policy = SourcePolicy.for_style(style, primary)
@@ -5027,8 +5027,9 @@ Output only the text (no JSON, no heading):"""
             chart_yield["chapters"][str(sid)] = {"catalog": dict(cat.stats)}
             if new_forms:
                 # how many series (ridge / heatmap / rank: sets, scatter: pairs,
-                # bubble: pairs with a size series, flow: breakdowns) fit each
-                # new form, whatever the LLM picks
+                # bubble: pairs with a size series, flow: breakdowns, area: one
+                # entity's breakdowns over time, spread: series with a row several
+                # sources state) fit each new form, whatever the LLM picks
                 chart_yield["chapters"][str(sid)]["candidates"] = \
                     chart_forms.candidate_counts(cat.to_data(extended=True))
             if not cat.is_empty():

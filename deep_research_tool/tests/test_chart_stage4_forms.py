@@ -30,7 +30,8 @@ SIZE_NOTE = "円の面積＝従業員数 2024（人）"
 RANK_NOTE = "順位は、図に載せた {n} 系列の中での値の大きい順です（プログラムが計算）"
 TIE_NOTE = "同じ値は同じ順位です"
 STACKED = ["stacked_bar", "stacked_hbar"]
-ZERO = dict.fromkeys(("donut", "slope", "line_period", "ridge", "scatter", "heatmap", "flow", "bubble", "rank"), 0)
+ZERO = dict.fromkeys(("donut", "slope", "line_period", "ridge", "scatter", "heatmap", "flow", "bubble", "rank",
+                      "area", "spread"), 0)
 # the keys of a resolved panel the renderers read (the contract)
 BUBBLE_KEYS = {"id", "form", "title", "unit", "caption", "judgment", "labels", "series", "notes",
                "x_title", "y_title", "x_unit", "y_unit", "x_range", "y_range", "emphasis",
@@ -1022,7 +1023,8 @@ class TestFacts:
 class TestPrompt:
     def test_forms_per_style(self):
         assert STAGE4_FORMS == ("bubble", "rank") == forms.STAGE4_FORMS
-        assert NEW_FORMS == forms.NEW_FORMS == STAGE1_FORMS + STAGE2_FORMS + STAGE3_FORMS + STAGE4_FORMS
+        assert NEW_FORMS == forms.NEW_FORMS == STAGE1_FORMS + STAGE2_FORMS + STAGE3_FORMS + STAGE4_FORMS + \
+            forms.STAGE5_FORMS
         assert spec.FORMS == FIVE == spec.FORMS_BY_STYLE["classic"]
         assert spec.FORMS_BY_STYLE == {"classic": FIVE, "enhanced": FIVE + NEW_FORMS}
         assert spec.forms_for("enhanced", new_forms=True) == FIVE + NEW_FORMS
