@@ -495,6 +495,106 @@ class TestRandomTables:
         assert len(_bands(fig.axes[0])) == qa["bands"]
 
 
+LONG_NAMES = ["株式会社あいうえおかきくけこさしすせそたちつてとなにぬねの", "ダイハツ工業株式会社（トヨタグループ）",
+              "International Business Machines Corporation", "三菱UFJフィナンシャル・グループ株式会社", "A社",
+              "日本電信電話株式会社（NTTグループ連結）", "Toyota Motor Corporation and subsidiaries",
+              "いすゞ自動車株式会社北米事業部"]
+LONG_PARTS = ["アジア・オセアニア（中国および日本を除く）", "北米・中南米（米国を含む）", "欧州・中東・アフリカ地域", "日本",
+              "その他の地域および調整額", "Latin America and Caribbean"]
+
+
+def _label_boxes(fig):
+    """The boxes of the node labels and the heading, read from the figure."""
+    return [_box(fig, t) for t in fig.axes[0].texts
+            if str(t.get_gid() or "").startswith(("flow-label", "flow-head"))]
+
+
+def _meeting_pairs(boxes):
+    """Pairs of boxes that share any area (measured here, not by the renderer)."""
+    return sum(1 for a in range(len(boxes)) for b in range(a + 1, len(boxes))
+               if not (boxes[a].x1 <= boxes[b].x0 or boxes[b].x1 <= boxes[a].x0
+                       or boxes[a].y1 <= boxes[b].y0 or boxes[b].y1 <= boxes[a].y0))
+
+
+def flow_wrapped_thin():
+    """6 x 4, one cell of 1,250,000 and the rest 1-5: hair-thin neighbours
+    whose names wrap."""
+    table = [[random.Random(i * 7 + j).randint(1, 5) for j in range(4)] for i in range(6)]
+    table[0][0] = 1250000
+    return build("s3_wt", LONG_NAMES[:6], LONG_PARTS[:4], table, unit="百万円")
+
+
+def flow_wrapped_all(emphasis=None):
+    """8 x 6 with every name long."""
+    table = [[100 + 13 * ((i * 5 + j * 3) % 7) for j in range(6)] for i in range(8)]
+    return build("s3_wa", LONG_NAMES, LONG_PARTS, table, emphasis=emphasis)
+
+
+class TestWrappedLabels:
+    """A wrapped label is one block, apart from its neighbours (it was
+    measured without its line spacing and drawn taller than its room)."""
+
+    @pytest.mark.parametrize("build_", [flow_wrapped_thin, flow_wrapped_all,
+                                        lambda: flow_wrapped_all(LONG_NAMES[1]), flow_max],
+                             ids=["thin", "all", "all_emphasis", "max"])
+    def test_wrapped_neighbours_do_not_touch(self, draw, build_):
+        fig, qa, _p = draw(build_())
+        _clean(qa)
+        assert qa["size_px"][1] <= 2100
+        assert _meeting_pairs(_label_boxes(fig)) == 0
+        labels = _by_gid(fig.axes[0], "flow-label")
+        assert any("\n" in t.get_text() for t in labels.values())          # (the scenario does wrap)
+        for side in ("L", "R"):
+            column = [labels[key] for key in sorted(k for k in labels if k[0] == side)]
+            for a, b in zip(column, column[1:]):
+                gap = _box(fig, a).y0 - _box(fig, b).y1
+                assert gap > 0
+                if "\n" in a.get_text() or "\n" in b.get_text():
+                    # more air around a wrapped block than between its own lines
+                    lines = max(a.get_text().count("\n"), b.get_text().count("\n")) + 1
+                    tallest = max(_box(fig, a).height, _box(fig, b).height)
+                    assert gap >= 0.25 * tallest / lines
+
+    def test_a_label_is_measured_as_it_is_drawn(self, draw):
+        fig, _qa, _p = draw(flow_wrapped_all())
+        for text in _by_gid(fig.axes[0], "flow-label").values():
+            assert text._linespacing == RP._FLOW_LINESPACING
+
+    @pytest.mark.parametrize("seed", range(40))
+    def test_random_tables_with_long_names_have_no_overlapping_labels(self, draw, seed):
+        rnd = random.Random(1000 + seed)
+        n, m = rnd.randint(2, 8), rnd.randint(2, 6)
+        table = [[rnd.choice([1, 2, 5, 40, 900, 1250000]) if rnd.random() > 0.1 else 0 for _j in range(m)]
+                 for _i in range(n)]
+        for i in range(n):
+            table[i][i % m] = max(table[i][i % m], 1)
+        for j in range(m):
+            table[j % n][j] = max(table[j % n][j], 1)
+        table.sort(key=lambda r: -sum(r))
+        order = sorted(range(m), key=lambda j: -sum(r[j] for r in table))
+        table = [[r[j] for j in order] for r in table]
+        names = rnd.sample(LONG_NAMES, n)
+        panel = build(f"s3_w{seed}", names, rnd.sample(LONG_PARTS, m), table,
+                      emphasis=rnd.choice([None, names[rnd.randrange(n)]]))
+        fig, qa, _p = draw(panel)
+        assert _meeting_pairs(_label_boxes(fig)) == 0
+        _clean(qa)
+        assert qa["size_px"][0] == 1100 and qa["size_px"][1] <= 2100
+
+    def test_the_overlap_fact_counts_every_pair_of_label_boxes_that_meet(self, draw, monkeypatch):
+        """Labels pushed into each other on purpose: the QA fact reports
+        exactly the pairs an independent measurement finds."""
+        monkeypatch.setattr(RP, "_FLOW_BLOCK_AIR", -0.6)
+        fig, qa, _p = draw(flow_wrapped_thin())
+        found = _meeting_pairs(_label_boxes(fig))
+        assert found >= 3
+        assert qa["label_overlaps"] == found
+        monkeypatch.setattr(RP, "_FLOW_BLOCK_AIR", -0.035)                   # boxes that overlap by half a pixel
+        fig, qa, _p = draw(flow_wrapped_thin())
+        found = _meeting_pairs(_label_boxes(fig))
+        assert found >= 1 and qa["label_overlaps"] == found
+
+
 class TestRefusal:
     def test_classic_refuses_the_form(self, tmp_path):
         with pytest.raises(ValueError, match="この形式は描画できません"):

@@ -1914,6 +1914,10 @@ _FLOW_ALPHA = {"plain": 0.45, "emphasis": 0.62, "context": 0.3}
 # a band never draws thinner than this many image pixels (its place in the
 # node keeps the true thickness: the nodes do not grow)
 _FLOW_MIN_PX = 1.2
+# node labels: line spacing (used for measuring and for drawing), and the
+# extra height (inches) a wrapped label keeps free around itself
+_FLOW_LINESPACING = 1.1
+_FLOW_BLOCK_AIR = 0.09
 
 
 def _flow_ease(u: float) -> float:
@@ -1974,29 +1978,41 @@ def _draw_flow(fig, panel, L):
     def number(v: float) -> str:
         return _heat_text(v, decimals, True)
 
-    def measure(text: str, size: float):
-        t = fig.text(0, 0, text, fontsize=size)
+    bold = emphasis is not None and _has_bold()
+
+    def measure(text: str, size: float, heavy: bool = False):
+        # exactly as the labels are drawn (line spacing, weight): a wrapped
+        # label measured with another line spacing comes out shorter than it is
+        t = fig.text(0, 0, text, fontsize=size, linespacing=_FLOW_LINESPACING,
+                     fontweight="bold" if heavy else "normal")
         b = t.get_window_extent(renderer=renderer)
         t.remove()
         return b.width, b.height
 
     # node labels 'name  total' outside the columns; a long name is wrapped
     # (the total then takes its own line) so that the bands keep their room
-    def node_labels(names: List[str], totals: List[float], size: float, cap: float):
+    def node_labels(names: List[str], totals: List[float], size: float, cap: float, strong: Optional[str] = None):
         out = []
         for name, value in zip(names, totals):
+            heavy = bold and name == strong
             text = f"{name}  {number(value)}"
-            w, h = measure(text, size)
+            w, h = measure(text, size, heavy)
             if w > cap:
                 for chars in (16, 14, 12, 10, 8, 6):
                     text = _wrap(name, max(chars, _word_floor(name))) + "\n" + number(value)
-                    w, h = measure(text, size)
+                    w, h = measure(text, size, heavy)
                     if w <= cap:
                         break
             out.append((text, w, h))
         return out
+
+    def rooms(labels) -> List[float]:
+        # the height a label keeps free: a wrapped one gets more air above and
+        # below, so that it reads as one block (its total on the last line
+        # belongs to it, not to the next node's name)
+        return [h + (_FLOW_BLOCK_AIR * dpi if "\n" in text else 0.0) for text, _w, h in labels]
     for label_size in (L["cat"], 7.5, 7.0, 6.5, 6.0):
-        lab_l = node_labels(names_l, tot_l, label_size, 0.28 * width)
+        lab_l = node_labels(names_l, tot_l, label_size, 0.28 * width, emphasis)
         lab_r = node_labels(names_r, tot_r, label_size, 0.28 * width)
         x_l = max(w for _t, w, _h in lab_l) + pad    # left edge of the left column
         x_r = width - max(w for _t, w, _h in lab_r) - pad   # right edge of the right column
@@ -2028,8 +2044,8 @@ def _draw_flow(fig, panel, L):
         while True:
             k = values_in * dpi / total
             room = 0.03 * dpi
-            ys_l, hs_l, end_l = _flow_columns(tot_l, [h for _t, _w, h in lab_l], k, gap, room)
-            ys_r, hs_r, end_r = _flow_columns(tot_r, [h for _t, _w, h in lab_r], k, gap, room)
+            ys_l, hs_l, end_l = _flow_columns(tot_l, rooms(lab_l), k, gap, room)
+            ys_r, hs_r, end_r = _flow_columns(tot_r, rooms(lab_r), k, gap, room)
             height = max(end_l, end_r)
             if height <= budget or values_in <= 1.0:
                 break
@@ -2059,7 +2075,7 @@ def _draw_flow(fig, panel, L):
         # labels, centred on their nodes
         for i, (text, _w, _h) in enumerate(lab_l):
             t = ax.text(x_l - pad, ys_l[i] + hs_l[i] / 2, text, ha="right", va="center", fontsize=label_size,
-                        color=INK, linespacing=1.1, zorder=6, gid=f"flow-label:L:{i}")
+                        color=INK, linespacing=_FLOW_LINESPACING, zorder=6, gid=f"flow-label:L:{i}")
             if emphasis is not None and names_l[i] == emphasis:
                 t.set_color("#0b0b0b")
                 if _has_bold():
@@ -2068,7 +2084,7 @@ def _draw_flow(fig, panel, L):
                     t.set_path_effects([withStroke(linewidth=0.3, foreground="#0b0b0b")])
         for j, (text, _w, _h) in enumerate(lab_r):
             ax.text(x_r + pad, ys_r[j] + hs_r[j] / 2, text, ha="left", va="center", fontsize=label_size,
-                    color=INK, linespacing=1.1, zorder=6, gid=f"flow-label:R:{j}")
+                    color=INK, linespacing=_FLOW_LINESPACING, zorder=6, gid=f"flow-label:R:{j}")
         if head:
             ax.text(xm, -0.06 * dpi, head, ha="center", va="bottom", fontsize=L["tick"], color=INK,
                     clip_on=False, zorder=6, gid="flow-head")
@@ -2137,6 +2153,17 @@ def _draw_flow(fig, panel, L):
         # two values never print over each other (the larger band keeps its number)
         _drop_overlapping(fig, band_labels)
         facts["band_labels"] = sum(1 for t in band_labels if t.figure is not None)
+        # label_overlaps for this form: every pair of node labels (and the
+        # heading) whose boxes meet at all, and any other pair of texts that
+        # overlap as the shared fact counts them
+        fig.canvas.draw()
+        r = fig.canvas.get_renderer()
+        texts = [t for t in ax.texts if t.get_visible() and t.get_text()]
+        boxes = [t.get_window_extent(renderer=r) for t in texts]
+        outer = [not str(t.get_gid() or "").startswith("flow-value") for t in texts]
+        facts["label_overlaps"] = sum(
+            1 for a in range(len(boxes)) for b in range(a + 1, len(boxes))
+            if _overlaps(boxes[a], boxes[b], pad=0.0 if outer[a] and outer[b] else -1.0))
     return [ax], [], place, (0.0, total), plot_h, dict(
         ticks_in=0.1, left=left, right=right, top_extra=top_extra, fit_right=False, auto_notes=False,
         extra_facts=facts)
