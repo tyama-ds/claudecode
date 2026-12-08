@@ -259,9 +259,14 @@ def _source(page, value):
 
 def _start(page, sent):
     before = len(sent)
+    page.wait_for_function("!document.getElementById('startBtn').disabled")
     page.click("#startBtn")
-    page.wait_for_timeout(500)
-    assert len(sent) == before + 1, "the start did not send a request"
+    for _ in range(50):                              # the request, then the page's own handling of it
+        if len(sent) > before:
+            break
+        page.wait_for_timeout(100)
+    page.wait_for_timeout(300)
+    assert len(sent) == before + 1, "the start did not send exactly one request"
     return sent[-1]
 
 
