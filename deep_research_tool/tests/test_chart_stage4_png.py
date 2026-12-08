@@ -25,6 +25,7 @@ import copy
 import importlib
 import math
 import random
+from decimal import ROUND_HALF_UP, Decimal
 
 import pytest
 
@@ -41,6 +42,8 @@ RP = importlib.import_module("deep_research_tool.chartkit.render_png")
 QA_KEYS = {"size_px", "spill", "label_overlaps", "tick_overlaps", "label_on_title", "label_on_ticks",
            "value_lim", "plot_in"}
 SIZE_NOTE = "円の面積＝従業員数 2024（人）"
+FLOOR_NOTE = "値が最大の約 1.3% に満たない円は、見える最小の大きさで描いています（面積は値に比例していません）"
+FLOOR_MARK = "（最小サイズ）"
 DROPPED_NOTE = "片方の値しかない 3 件は描いていません"
 RANK_NOTE = "順位は、図に載せた {n} 系列の中での値の大きい順です（プログラムが計算）"
 TIE_NOTE = "同じ値は同じ順位です"
@@ -72,8 +75,14 @@ def bubble():
 def _bubble_of(pid, labels, xs, ys, zs, emphasis=None, notes=None):
     panel = bubble()
     n = len(labels)
+    # (as the spec writes them: the floor value, and its note right after
+    # notes[0] when a value is below it)
+    floor = float(max(zs)) * (3 / 26) ** 2
+    notes = list(notes or [SIZE_NOTE])
+    if min(zs) < floor:
+        notes.insert(1, FLOOR_NOTE)
     panel.update(id=pid, labels=list(labels), x_range=_pad(xs), y_range=_pad(ys), emphasis=emphasis,
-                 size_range=[float(min(zs)), float(max(zs))], notes=notes or [SIZE_NOTE])
+                 size_range=[float(min(zs)), float(max(zs))], size_floor=floor, notes=notes)
     for s, values in zip(panel["series"], (xs, ys, zs)):
         s.update(values=list(values), basis=["公表"] * n, sources=[None] * n)
     return panel
@@ -164,6 +173,18 @@ def rank():
                     estimated=[(0, 3)])
 
 
+def rank_tie_ends(emphasis=None):
+    """The review's case: two series tied at BOTH ends that cross in between."""
+    return _rank_of("s4_rkt", ["A社", "B社", "C社"], [[100, 120, 80, 100], [100, 80, 120, 100], [50, 100, 100, 50]],
+                    ["2021", "2022", "2023", "2024"], [2021.0, 2022.0, 2023.0, 2024.0], emphasis=emphasis)
+
+
+def rank_rounding():
+    """Values that a binary float rounds the wrong way at 2 decimals."""
+    return _rank_of("s4_rkh", ["A社", "B社", "C社"], [[2.675, 1.5, 1.115], [0.125, 2.5, 1.005], [-0.004, 0.5, 0.045]],
+                    ["2022", "2023", "2024"], [2022.0, 2023.0, 2024.0], decimals=2)
+
+
 def rank_min():
     """3 series, 3 periods, ties at both ends."""
     return _rank_of("s4_rk3", ["A社", "B社", "C社"], [[10, 10, 12], [10, 11, 11], [5, 12, 12]],
@@ -194,7 +215,8 @@ def rank_max(emphasis=None, seed=3, pid="s4_rkm", series=8, periods=24):
 EXAMPLES = {"bubble": bubble, "rank": rank}
 LIMITS = {"bubble_max": bubble_max, "bubble_max_plain": lambda: bubble_max(None),
           "bubble_hollow": lambda: bubble_max(hollow=True), "bubble_overlap": bubble_overlap,
-          "bubble_wide": bubble_wide, "rank_min": rank_min, "rank_max": rank_max,
+          "bubble_wide": bubble_wide, "rank_min": rank_min, "rank_max": rank_max, "rank_tie_ends": rank_tie_ends,
+          "rank_rounding": rank_rounding,
           "rank_max_emphasis": lambda: rank_max("日産自動車"),
           "rank_8x3": lambda: rank_max(periods=3, pid="s4_rk83"),
           "rank_3x24": lambda: rank_max(series=3, pid="s4_rk324")}
@@ -316,9 +338,25 @@ def _rank_labels(ax, panel):
     return ax.texts[0:2 * n:2], ax.texts[1:2 * n:2]
 
 
+def _rounded(v, decimals):
+    """The rule both renderers share: half away from zero on the number's
+    shortest decimal form, no minus sign on a zero."""
+    q = Decimal(repr(float(v))).quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_HALF_UP)
+    return f"{abs(q) if q == 0 else q:,f}"
+
+
 def _rank_text(panel, i, j):
     s = panel["series"][i]
-    return _squeeze(f"{s['name']}{s['values'][j]:,.{panel['decimals']}f}")
+    return _squeeze(s["name"] + _rounded(s["values"][j], panel["decimals"]))
+
+
+def _luminance(color):
+    lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in to_rgba(color)[:3]]
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+
+def _on_white(color):
+    return 1.05 / (_luminance(color) + 0.05)
 
 
 class TestBothFormsDraw:
@@ -363,15 +401,22 @@ class TestBothFormsDraw:
         _fig, qa, _path = draw(panel)
         _clean(qa)
 
-    @pytest.mark.parametrize("name", ["bubble", "bubble_max", "rank", "rank_min"])
+    @pytest.mark.parametrize("name", ["bubble", "bubble_max", "rank", "rank_max"])
     def test_the_specs_notes_are_printed_verbatim_and_first(self, draw, name):
         panel = {**EXAMPLES, **LIMITS}[name]()
         fig, _qa, _path = draw(panel)
         got = [_squeeze(t) for t in _legend_texts(fig)]
         for note in panel["notes"]:
             assert _squeeze(note) in got
-        # the notes are the bottom legend, in the spec's order
-        assert [_squeeze(t.get_text()) for t in fig.legends[0].get_texts()] == [_squeeze(n) for n in panel["notes"]]
+        # the notes are one block in the spec's order, printed FIRST: over the encoding key
+        fig.draw(fig._get_renderer())                # (a legend lays its rows out when it is drawn)
+        block = fig.legends[-1]
+        assert [_squeeze(t.get_text()) for t in block.get_texts()] == [_squeeze(n) for n in panel["notes"]]
+        rows = [_box(fig, t) for t in block.get_texts()]
+        assert all(a.y0 > b.y1 - 1 for a, b in zip(rows, rows[1:]))          # notes[0] on top
+        for other in fig.legends[:-1]:
+            assert _box(fig, other).y1 <= _box(fig, block).y0 + 2
+        assert len(fig.legends) == 2                 # (all four have an encoding key)
 
 
 class TestBubble:
@@ -499,35 +544,67 @@ class TestBubble:
         assert qa["bubbles_outside"] == 0 and qa["spill"] == []
         assert all(not ln.get_clip_on() for ln in _bubbles(fig.axes[0]))
 
-    @pytest.mark.parametrize("build", [bubble, bubble_max, bubble_overlap, bubble_wide])
-    def test_the_size_key_shows_the_largest_and_the_smallest_circle_with_real_values(self, draw, build):
+    @pytest.mark.parametrize("build,big_text,small_text", [
+        (bubble, "12,000 人", "900 人"),
+        (bubble_max, "660,000 人", "37 人（最小サイズ）"),
+        (bubble_overlap, "1,000 人", "20 人"),
+        (bubble_wide, "10,000 人", "1 人（最小サイズ）"),
+    ])
+    def test_the_size_key_shows_the_largest_and_the_smallest_circle_with_real_values(self, draw, build, big_text,
+                                                                                    small_text):
         panel = build()
         fig, qa, _path = draw(panel)
         marks = _bubbles(fig.axes[0])
         sizes = panel["series"][2]["values"]
-        # (the legend over the notes: the two key circles, then the encoding notes)
-        key_legend, note_legend = fig.legends[1], fig.legends[0]
+        # (the notes on top, under them the two key circles and the encoding notes)
+        key_legend, note_legend = fig.legends
         keys = [(h, t.get_text()) for h, t in zip(key_legend.legend_handles, key_legend.get_texts())
                 if t.get_text() not in (RP.HOLLOW_NOTE, RP.FORECAST_NOTE)]
-        assert len(keys) == 2 and len(fig.legends) == 2
+        assert len(keys) == 2
         assert all(h.get_marker() == "o" and to_rgba(h.get_markerfacecolor())[3] == pytest.approx(RP._BUBBLE_ALPHA)
                    for h, _t in keys)
-        (big, big_text), (small, small_text) = keys
+        (big, big_label), (small, small_label) = keys
         assert big.get_markersize() == pytest.approx(marks[sizes.index(max(sizes))].get_markersize())
         assert small.get_markersize() == pytest.approx(marks[sizes.index(min(sizes))].get_markersize())
-        assert big_text == f"{max(sizes):,} {panel['size_unit']}"
-        assert small_text == f"{min(sizes):,} {panel['size_unit']}"
+        assert (big_label, small_label) == (big_text, small_text)
         assert [v for _r, v in qa["size_key"]] == [max(sizes), min(sizes)]
-        # the key sits right over the note that says what the area means
+        # the key sits right under the note that says what the area means
         fig.draw(fig._get_renderer())                # (a legend lays its rows out when it is drawn)
         assert _squeeze(note_legend.get_texts()[0].get_text()) == _squeeze(panel["notes"][0])
         kb, nb = _box(fig, key_legend), _box(fig, note_legend)
-        assert kb.y0 >= nb.y1 - 2
-        # … and neither it nor its tall circle reaches the plot or the note
+        assert kb.y1 <= nb.y0 + 2
+        # … and its tall circle reaches neither the notes nor the caption under it
         half = big.get_markersize() / 2 * fig.dpi / 72.0
         mid = (kb.y0 + kb.y1) / 2
-        ticks = min(_box(fig, t).y0 for t in fig.axes[0].texts[len(marks):])
-        assert mid + half < ticks and mid - half > _box(fig, note_legend.get_texts()[0]).y1
+        below = max(_box(fig, t).y1 for t in fig.texts if _box(fig, t).y1 < mid)
+        assert mid + half < min(_box(fig, t).y0 for t in note_legend.get_texts()) and mid - half > below
+
+    def test_a_value_below_the_floor_is_drawn_at_the_smallest_radius_and_marked(self, draw):
+        panel = bubble()
+        floor = 12000.0 * (3 / 26) ** 2              # 159.76…
+        panel["series"][2]["values"] = [12000, 7000, 160, 159]
+        panel.update(size_range=[159.0, 12000.0], size_floor=floor, notes=[SIZE_NOTE, FLOOR_NOTE])
+        fig, qa, _path = draw(panel)
+        _clean(qa)
+        assert qa["bubble_floored"] == 1 and qa["size_floor"] == floor
+        assert qa["bubble_radii"][3] == 3.0 and qa["bubble_radii"][2] == pytest.approx(3.0, abs=0.01)
+        assert qa["bubble_radii"][2] >= 3.0
+        key = [t.get_text() for t in fig.legends[0].get_texts()]
+        assert key[:2] == ["12,000 人", "159 人（最小サイズ）"]
+        assert [_squeeze(t.get_text()) for t in fig.legends[1].get_texts()] == [_squeeze(SIZE_NOTE),
+                                                                              _squeeze(FLOOR_NOTE)]
+        # a hand-built panel without size_floor: the same circles and the same key
+        del panel["size_floor"]
+        fig2, qa2, _path = draw(panel)
+        assert qa2["bubble_radii"] == qa["bubble_radii"] and qa2["bubble_floored"] == 1
+        assert [t.get_text() for t in fig2.legends[0].get_texts()][:2] == key[:2]
+        # nothing below the floor: no mark
+        panel["series"][2]["values"] = [12000, 7000, 160, 160]
+        panel.update(size_range=[160.0, 12000.0], notes=[SIZE_NOTE])
+        fig3, qa3, _path = draw(panel)
+        assert qa3["bubble_floored"] == 0
+        assert [t.get_text() for t in fig3.legends[0].get_texts()][:2] == ["12,000 人", "160 人"]
+        assert FLOOR_MARK not in "".join(_legend_texts(fig3))
 
     def test_the_size_key_keeps_a_decimal_value_as_it_is(self, draw):
         panel = bubble()
@@ -535,7 +612,14 @@ class TestBubble:
         panel["size_range"] = [0.25, 1234.5]
         fig, _qa, _path = draw(panel)
         texts = _legend_texts(fig)
-        assert "1,234.5 人" in texts and "0.25 人" in texts
+        assert "1,234.5 人" in texts and "0.25 人（最小サイズ）" in texts
+        # nothing is rounded: the value's own digits
+        for value, text in ((1234567.891, "1,234,567.891 人"), (2.675, "2.675 人"), (1.0000005, "1.0000005 人"),
+                            (1250000, "1,250,000 人")):
+            panel["series"][2]["values"] = [value, value / 2, value / 3, value / 4]
+            panel["size_range"] = [value / 4, value]
+            fig, _qa, _path = draw(panel)
+            assert _legend_texts(fig)[0] == text
 
     @pytest.mark.parametrize("build", [bubble, bubble_max, lambda: bubble_max(None), bubble_overlap, bubble_wide])
     def test_every_circle_is_named_and_the_name_reads_as_its_own(self, draw, build):
@@ -698,15 +782,91 @@ class TestRank:
         assert qa["rank_labels"] == 2 * n == len(left) + len(right)
         assert [_squeeze(t.get_text()) for t in left] == [_rank_text(panel, i, 0) for i in range(n)]
         assert [_squeeze(t.get_text()) for t in right] == [_rank_text(panel, i, -1) for i in range(n)]
+        if panel["id"] == "s4_rk":
+            assert [t.get_text() for t in left] == ["B社  80", "A社  120", "C社  90", "D社  40"]
+            assert [t.get_text() for t in right] == ["B社  130", "A社  112", "C社  96", "D社  70"]
+        if panel["id"] == "s4_rk3":
+            assert [t.get_text() for t in left] == ["A社  10", "C社  5", "B社  10"]
+            assert [t.get_text() for t in right] == ["A社  12", "C社  12", "B社  11"]
         for i, s in enumerate(panel["series"]):
             assert left[i].xy == (panel["x"][0], s["ranks"][0]) and right[i].xy == (panel["x"][-1], s["ranks"][-1])
+
+    def test_values_round_half_away_from_zero_as_the_html_page_does(self, draw):
+        panel = rank_rounding()
+        assert [s["name"] for s in panel["series"]] == ["A社", "B社", "C社"]
+        fig, qa, _path = draw(panel)
+        _clean(qa)
+        left, right = _rank_labels(fig.axes[0], panel)
+        assert [t.get_text() for t in left] == ["A社  2.68", "B社  0.13", "C社  0.00"]      # (never '-0.00')
+        assert [t.get_text() for t in right] == ["A社  1.12", "B社  1.01", "C社  0.05"]
+
+    @pytest.mark.parametrize("decimals,texts", [
+        (0, ["A社  1,235", "B社  3", "C社  0"]),          # 1234.5 -> 1,235; 2.5 -> 3
+        (1, ["A社  1,234.5", "B社  2.5", "C社  0.3"]),      # 0.25 -> 0.3
+        (3, ["A社  1,234.500", "B社  2.500", "C社  0.250"]),
+        (4, ["A社  1,234.5000", "B社  2.5000", "C社  0.2500"]),
+    ])
+    def test_decimals_0_to_4_are_drawn(self, draw, decimals, texts):
+        panel = _rank_of(f"s4_rkd{decimals}", ["A社", "B社", "C社"], [[1234.5, 3, 9], [2.5, 2, 8], [0.25, 1, 7]],
+                         ["2022", "2023", "2024"], [2022.0, 2023.0, 2024.0], decimals=decimals)
+        fig, qa, _path = draw(panel)
+        _clean(qa)
+        assert [t.get_text() for t in _rank_labels(fig.axes[0], panel)[0]] == texts
+
+    def test_four_decimals_tell_close_values_apart(self, draw):
+        panel = _rank_of("s4_rkc", ["A社", "B社", "C社"], [[0.12345, 3, 9], [0.1234, 2, 8], [0.12335, 1, 7]],
+                         ["2022", "2023", "2024"], [2022.0, 2023.0, 2024.0], decimals=4)
+        fig, _qa, _path = draw(panel)
+        assert [t.get_text() for t in _rank_labels(fig.axes[0], panel)[0]] == ["A社  0.1235", "B社  0.1234",
+                                                                              "C社  0.1234"]
+
+    def test_series_tied_at_both_ends_are_told_apart_by_colour(self, draw):
+        panel = rank_tie_ends()
+        assert [(s["name"], s["ranks"][0], s["ranks"][-1]) for s in panel["series"]] == [
+            ("A社", 1, 1), ("B社", 1, 1), ("C社", 3, 3)]
+        fig, qa, _path = draw(panel)
+        _clean(qa)
+        self._check_labels(fig, qa, panel)
+        ax = fig.axes[0]
+        left, right = _rank_labels(ax, panel)
+        assert [t.get_text() for t in left] == ["A社  100", "B社  100", "C社  50"]
+        tones = []
+        for i in range(3):
+            segments, _markers = _rank_parts(ax, i)
+            line = to_hex(segments[0].get_color())
+            assert line == RP.CAT[i]
+            tone = to_hex(left[i].get_color())
+            assert tone == to_hex(right[i].get_color())          # the name and the value, at both ends
+            # the line's own hue (the same or a darker shade of it), readable as text
+            ratio = [t / c for t, c in zip(to_rgba(tone)[:3], to_rgba(line)[:3]) if c > 0.02]
+            assert max(ratio) - min(ratio) < 0.02 and 0.5 < min(ratio) <= 1.0
+            assert _on_white(tone) >= 4.5
+            tones.append(tone)
+        assert len(set(tones)) == 3
+
+    def test_every_categorical_colour_reads_as_text(self, draw):
+        panel = rank_max()
+        fig, _qa, _path = draw(panel)
+        left, right = _rank_labels(fig.axes[0], panel)
+        tones = [to_hex(t.get_color()) for t in left]
+        assert tones == [to_hex(t.get_color()) for t in right] and len(set(tones)) == 8
+        assert all(_on_white(tone) >= 4.5 for tone in tones)
+        assert _on_white(RP.CAT[3]) < 3                  # (the yellow as it is would not read)
+
+    def test_with_an_emphasis_the_labels_stay_ink(self, draw):
+        panel = rank_tie_ends("B社")
+        fig, _qa, _path = draw(panel)
+        left, right = _rank_labels(fig.axes[0], panel)
+        for i, s in enumerate(panel["series"]):
+            want = "#0b0b0b" if s["role"] == "emphasis" else RP.INK
+            assert left[i].get_color() == right[i].get_color() == want
 
     def test_values_keep_their_decimals_and_separators(self, draw):
         panel = rank_max()
         fig, _qa, _path = draw(panel)
         left, _right = _rank_labels(fig.axes[0], panel)
         s = panel["series"][0]
-        assert f"{s['values'][0]:,.1f}" in left[0].get_text().replace("\n", " ") and "," in left[0].get_text()
+        assert _rounded(s["values"][0], 1) in left[0].get_text().replace("\n", " ") and "," in left[0].get_text()
         panel = rank()
         fig, _qa, _path = draw(panel)
         assert _rank_labels(fig.axes[0], panel)[1][0].get_text() == "B社  130"
@@ -842,6 +1002,9 @@ class TestRefusal:
         ("bubble", lambda p: p.update(size_range=[900.0, 20000.0])),
         ("bubble", lambda p: p.update(size_range=[100.0, 12000.0])),
         ("bubble", lambda p: p.update(size_unit=3)),
+        ("bubble", lambda p: p.update(size_floor=900.0)),
+        ("bubble", lambda p: p.update(size_floor="159.76")),
+        ("bubble", lambda p: p.update(size_floor=None)),
         ("bubble", lambda p: p.pop("x_range")),
         ("bubble", lambda p: p.update(y_range=[16.2, 0.0])),
         ("bubble", lambda p: p.update(emphasis=["A社"])),
@@ -856,6 +1019,7 @@ class TestRefusal:
         ("rank", lambda p: p.pop("n")),
         ("rank", lambda p: p.pop("decimals")),
         ("rank", lambda p: p.update(decimals=1.5)),
+        ("rank", lambda p: p.update(decimals=-1)),
         ("rank", lambda p: p["series"][0]["values"].__setitem__(1, None)),
         ("rank", lambda p: p["series"][0].pop("ranks")),
         ("rank", lambda p: p["series"][0]["ranks"].pop()),
@@ -897,6 +1061,7 @@ def _other_panels():
 
 
 STAGE4_FACTS = {"bubbles", "bubble_radii", "bubble_floored", "bubble_hollow", "bubbles_outside", "size_key",
+                "size_floor",
                 "rank_lines", "rank_labels", "rank_periods", "rank_label_leaders"}
 
 
@@ -904,7 +1069,7 @@ class TestOtherFormsUntouched:
     def test_they_never_take_the_stage_4_code(self, tmp_path, monkeypatch):
         def boom(*args, **kwargs):
             raise AssertionError("another form went through the stage-4 code")
-        for name in ("_draw_bubble", "_draw_rank", "_bubble_radius_px", "_amount"):
+        for name in ("_draw_bubble", "_draw_rank", "_bubble_radius_px", "_bubble_floor", "_amount", "_text_tone"):
             monkeypatch.setattr(RP, name, boom)
         old, new = _other_panels()
         assert {p["form"] for p in old + new} == set(RP._DRAWN_FORMS + RP._NEW_FORMS) - set(RP._STAGE4_FORMS)

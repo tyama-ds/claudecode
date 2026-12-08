@@ -46,7 +46,9 @@ SCATTER_DROPPED = "片方の値しかない 3 件は描いていません"
 CAT = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
 BLUE, GREY = "#2a78d6", "#888780"
 CLEAR = "rgba(0,0,0,0)"
-ALPHA, FLOOR = 0.55, 3
+ALPHA, LEAST = 0.55, 3 / 26           # (the smallest circle: 3/26 of the largest radius, at every width)
+BUBBLE_FLOOR_NOTE = "値が最大の約 1.3% に満たない円は、見える最小の大きさで描いています（面積は値に比例していません）"
+SMALLEST = "（最小サイズ）"
 EVIL = '</script><img src=x onerror="window.__x=1">\'"&<b>'
 LONG_WORD = "Supercalifragilisticexpialidocious_International_Holdings_Corporation_Limited"
 
@@ -54,6 +56,11 @@ LONG_WORD = "Supercalifragilisticexpialidocious_International_Holdings_Corporati
 def rmax(width):
     """The largest bubble's radius at a chart width (26 px wide, 18 px on a phone)."""
     return max(18.0, min(26.0, 18 + (width - 318) * 8 / 510))
+
+
+def radius(big, value, top):
+    """A bubble's radius: the area is the value; below (3/26)² of the largest value, the smallest circle."""
+    return big * max(LEAST, math.sqrt(value / top))
 
 
 def _ser(name, values, basis=None, forecast=None, role="context"):
@@ -78,7 +85,9 @@ def bubble(pid, labels, xs, ys, zs, *, emphasis=None, basis=None, forecast=None,
             "judgment": "j", "labels": list(labels), "x_title": "売上高 2024", "y_title": "営業利益率 2024",
             "x_unit": x_unit, "y_unit": y_unit, "x_range": _pad(xs), "y_range": _pad(ys), "emphasis": emphasis,
             "size_title": size_title, "size_unit": size_unit, "size_range": [float(min(zs)), float(max(zs))],
-            "notes": [BUBBLE_SIZE_NOTE.format(title=size_title, unit=size_unit)] + list(notes or []),
+            "size_floor": float(max(zs)) * LEAST ** 2,
+            "notes": [BUBBLE_SIZE_NOTE.format(title=size_title, unit=size_unit)]
+            + ([BUBBLE_FLOOR_NOTE] if min(zs) < max(zs) * LEAST ** 2 else []) + list(notes or []),
             "series": [_ser("売上高 2024", xs, basis[0], forecast[0]), _ser("営業利益率 2024", ys, basis[1], forecast[1]),
                        _ser(size_title, zs, basis[2], forecast[2])]}
 
@@ -136,8 +145,14 @@ def bubble_hollow():
                   forecast=[None, None, [False, False, False, True, False]])
 
 
+def bubble_tiny():
+    """Size values far below 1: printed as they are, never as 0."""
+    return bubble("bbtiny", ["A社", "B社", "C社", "D社"], [300, 520, 780, 900], [5.0, 9.0, 12.0, 8.0],
+                  [0.00001, 0.00002, 0.00003, 0.00004], size_title="時価総額 2024", size_unit="兆円")
+
+
 def bubble_gallery():
-    return [bubble_example(), dict(bubble_example(), id="bbnoem", emphasis=None), bubble12(),
+    return [bubble_tiny(), bubble_example(), dict(bubble_example(), id="bbnoem", emphasis=None), bubble12(),
             dict(bubble12(), id="bb12n", emphasis=None), bubble_span(), bubble_overlap(), bubble_long(),
             bubble_negative(), bubble_hollow()]
 
@@ -433,7 +448,7 @@ for (const p of SPEC1) {
         hover: d.pointHoverBackgroundColor[i], edge: d.pointBorderColor[i], line: d.pointBorderWidth[i] })),
       r828: at(828), r318: at(318), r600: at(600), hover828: d.data.map(q => d.pointHoverRadius({ raw: q, chart: { width: 828 } })),
       showLine: d.showLine, style: d.pointStyle, clip: d.clip,
-      key18: cfg.data.$key(18).join(''), items: cfg.data.$items,
+      key18: cfg.data.$key(18).head.join(''), head: cfg.data.$head, tail: cfg.data.$items,
       tips: d.data.map(q => ({ title: tt.title([{ raw: q }]), label: tt.label({ raw: q }) })) });
   } else {
     const axis = {}; sc.y.afterBuildTicks(axis);
@@ -545,11 +560,16 @@ class TestBubbleConfig:
         sizes = [q["size"] for q in sp["points"]]
         assert sizes == sorted(sizes, reverse=True) and sizes[0] / sizes[-1] == 10000
         want = [26 * math.sqrt(v / 5000000) for v in sizes]
-        assert sp["r828"] == pytest.approx([max(FLOOR, r) for r in want])
-        assert sum(r < FLOOR for r in want) == 3 and sp["r828"][-3:] == [FLOOR] * 3     # 6,000 / 1,200 / 500: visible
-        assert sp["r318"] == pytest.approx([max(FLOOR, 18 * math.sqrt(v / 5000000)) for v in sizes])
-        # the key shows the smallest at the radius it is drawn with (the floor), and its real value
-        assert _key(sp["legend"]) == [(26.0, "5,000,000 人"), (3.0, "500 人")]
+        assert sp["r828"] == pytest.approx([max(3, r) for r in want])
+        assert sum(r < 3 for r in want) == 3 and sp["r828"][-3:] == pytest.approx([3] * 3)   # 6,000 / 1,200 / 500: visible
+        # the same values are at the floor at every width: the floor is 3/26 of the largest radius
+        assert sp["r318"] == pytest.approx([radius(18, v, 5000000) for v in sizes])
+        assert sp["r318"][-3:] == pytest.approx([18 * 3 / 26] * 3) and sp["r318"][2] > 18 * 3 / 26
+        assert [a / b for a, b in zip(sp["r318"], sp["r828"])] == pytest.approx([18 / 26] * 6)
+        # the key shows the smallest at the radius it is drawn with (the floor), its real value, and says so
+        assert _key(sp["legend"]) == [(26.0, "5,000,000 人"), (3.0, "500 人" + SMALLEST)]
+        assert _key(sp["key18"]) == [(18.0, "5,000,000 人"), (2.08, "500 人" + SMALLEST)]
+        assert _spans(sp["legend"])[:2] == ["円の面積＝従業員数 2024（人）", BUBBLE_FLOOR_NOTE]
         ov = d["bbover"]
         sizes = [q["size"] for q in ov["points"]]
         assert sizes == sorted(sizes, reverse=True)                      # (the emphasised one is not moved to the end)
@@ -577,7 +597,7 @@ class TestBubbleConfig:
         assert {x["name"]: x["fill"] == CLEAR for x in d["sz"]["points"]} == {"A社": False, "B社": True, "C社": False, "D社": False}
         assert {x["name"]: x["fill"] == CLEAR for x in d["fc"]["points"]} == {"A社": True, "B社": False, "C社": False, "D社": False}
         assert _spans(d["sz"]["legend"])[2:] == [NOTE_HOLLOW]
-        assert _spans(d["fc"]["legend"])[2:] == [NOTE_FORECAST, SCATTER_DROPPED]
+        assert _spans(d["fc"]["legend"]) == ["円の面積＝従業員数 2024（人）", SCATTER_DROPPED, NOTE_FORECAST, "○40 人○10 人"]
 
     def test_negative_ranges_units_and_exact_values(self, tmp_path):
         p = bubble_negative()
@@ -597,8 +617,8 @@ class TestBubbleConfig:
         d = _node(tmp_path, [q])["panels"]["s4_bb"]
         tip = {x["title"]: x["label"] for x in d["tips"]}
         assert tip["A社"] == ["1,234,567.891 億円", "営業利益率 2024: 12.5%", "12,000.5"]
-        assert tip["D社"] == ["0 億円", "営業利益率 2024: 5.5%", "0.75"]
-        assert [t for _, t in _key(d["legend"])] == ["12,000.5", "0.75"]
+        assert tip["D社"] == ["0.0000001 億円", "営業利益率 2024: 5.5%", "0.75"]
+        assert [t for _, t in _key(d["legend"])] == ["12,000.5", "0.75" + SMALLEST]
 
     def test_a_broken_contract_is_refused_per_panel(self, tmp_path):
         def broken(pid, **kw):
@@ -623,6 +643,54 @@ class TestBubbleConfig:
         assert len(out["errors"]) == len(bad) and all("形式が不正です" in e for e in out["errors"])
         for q in bad:
             assert sum(f"panel {q['id']} " in e for e in out["errors"]) == 1
+
+    def test_the_floor_is_the_specs_and_is_disclosed(self, tmp_path):
+        # size_floor = the largest value x (3/26)²: a value is floored exactly when it is below it
+        top = 10000.0
+        floor = top * LEAST ** 2
+        zs = [top, floor * 1.001, floor * 0.999, 1.0]
+        p = bubble("fl", ["A社", "B社", "C社", "D社"], [1, 2, 3, 4], [1, 3, 2, 4], zs)
+        assert p["size_floor"] == floor and p["notes"][1] == BUBBLE_FLOOR_NOTE
+        assert json.loads(RH._spec_json_stage1([p]))[0]["size_floor"] == floor
+        assert "size_floor" not in json.loads(RH._spec_json_stage1([dict(scatter(), size_floor=1.0)]))[0]
+        hand = dict(p, id="hand")                                         # a hand-built panel without the key
+        del hand["size_floor"]
+        own = dict(p, id="own", size_floor=floor * 1.01)                  # the spec's floor decides, not the script's
+        above = bubble("ab", ["A社", "B社", "C社", "D社"], [1, 2, 3, 4], [1, 3, 2, 4], [top, 5000, 900, floor * 1.5])
+        d = _node(tmp_path, [p, hand, own, above])["panels"]
+        for k in ("fl", "hand"):
+            for key, big in (("r828", 26.0), ("r318", 18.0), ("r600", rmax(600))):
+                assert d[k][key] == pytest.approx([big, big * math.sqrt(zs[1] / top), big * LEAST, big * LEAST])
+                assert d[k][key][1] > d[k][key][2]
+            assert _key(d[k]["legend"])[1] == (3.0, "1 人" + SMALLEST)
+            assert _spans(d[k]["legend"])[:2] == ["円の面積＝従業員数 2024（人）", BUBBLE_FLOOR_NOTE]
+        assert d["own"]["r828"] == pytest.approx([26.0, 3.0, 3.0, 3.0])
+        # nothing below the floor: no word about it (the note is the spec's, the mark the script's)
+        assert SMALLEST not in d["ab"]["legend"] and BUBBLE_FLOOR_NOTE not in d["ab"]["legend"]
+        assert d["ab"]["r318"][-1] > 18 * LEAST
+        js = FORMS_JS.read_text(encoding="utf-8")
+        assert "約 1.3%" not in js and "比例していません" not in js
+        bad = [dict(p, id=f"bad{k}", size_floor=v) for k, v in enumerate((0, -1.0, "14", top))]
+        out = _node(tmp_path, bad + [p])
+        assert sorted(out["panels"]) == ["fl"] and len(out["errors"]) == 4
+
+    def test_small_values_are_never_printed_as_zero(self, tmp_path):
+        p = bubble("tiny", ["A社", "B社", "C社", "D社"], [0.00012, 0.5, 1234.56789, -0.000034], [1e-7, 2.5, 3.25, 4.0],
+                   [0.00001, 0.00002, 0.00003, 0.00004], size_title="時価総額 2024", size_unit="兆円")
+        d = _node(tmp_path, [p])["panels"]["tiny"]
+        assert _key(d["legend"]) == [(26.0, "0.00004 兆円"), (13.0, "0.00001 兆円")]
+        tip = {q["title"]: q["label"] for q in d["tips"]}
+        assert tip["A社"] == ["売上高 2024: 0.00012 億円", "営業利益率 2024: 0.0000001%", "時価総額 2024: 0.00001 兆円"]
+        assert tip["C社"] == ["売上高 2024: 1,234.57 億円", "営業利益率 2024: 3.25%", "時価総額 2024: 0.00003 兆円"]
+        assert tip["D社"] == ["売上高 2024: -0.000034 億円", "営業利益率 2024: 4%", "時価総額 2024: 0.00004 兆円"]
+        # up to 6 significant digits, thousands separators, no exponent, no padding zeros
+        q = bubble("sig", ["A社", "B社", "C社", "D社"], [1, 2, 3, 4], [1, 3, 2, 4], [1234567.891, 0.123456789, 1e-9, 98765.4321],
+                   size_unit="")
+        d = _node(tmp_path, [q])["panels"]["sig"]
+        assert {x["title"]: x["label"][2] for x in d["tips"]} == \
+            {"A社": "従業員数 2024: 1,234,567.891", "B社": "従業員数 2024: 0.123457", "C社": "従業員数 2024: 0.000000001",
+             "D社": "従業員数 2024: 98,765.4321"}
+        assert [t for _, t in _key(d["legend"])] == ["1,234,567.891", "0.000000001" + SMALLEST]
 
     def test_one_size_for_all_draws_one_key_circle(self, tmp_path):
         p = bubble("one", ["A社", "B社", "C社", "D社"], [1, 2, 3, 4], [1, 3, 2, 4], [50, 50, 50, 50])
@@ -717,13 +785,13 @@ class TestRankConfig:
         # the spec's own notes are printed once, in its order, before what the script adds
         q = dict(rank_uncertain(), id="own", notes=[RANK_NOTE.format(n=4), NOTE_FORECAST, "会計年度は各社の決算期"])
         assert _spans(_node(tmp_path, [q])["panels"]["own"]["legend"]) == \
-            [RANK_NOTE.format(n=4), "単位：万台", NOTE_FORECAST, "会計年度は各社の決算期", NOTE_HOLLOW]
+            [RANK_NOTE.format(n=4), NOTE_FORECAST, "会計年度は各社の決算期", "単位：万台", NOTE_HOLLOW]
 
     def test_ties_share_a_rank(self, tmp_path):
         p = rank_ties()
         assert [s["ranks"][0] for s in p["series"]] == [1, 1, 3, 3, 5] and [s["ranks"][-1] for s in p["series"]] == [1, 1, 3, 3, 3]
         d = _node(tmp_path, [p])["panels"]["rktie"]
-        assert _spans(d["legend"]) == [RANK_NOTE.format(n=5), "単位：万台", RANK_TIE_NOTE]
+        assert _spans(d["legend"]) == [RANK_NOTE.format(n=5), RANK_TIE_NOTE, "単位：万台"]
         assert [s["data"][0]["y"] for s in d["sets"]] == [1, 1, 3, 3, 5]
         assert d["tips"][0][0] == "A社, 2020: 100 万台（1位）" and d["tips"][1][0] == "B社, 2020: 100 万台（1位）"
         assert d["y"]["ticks"] == [1, 2, 3, 4, 5]                          # every rank has its tick, used or not
@@ -753,7 +821,7 @@ class TestRankConfig:
             if fn:
                 fn(p)
             return p
-        bad = [broken("r_n", n=3), broken("r_d", decimals=3), broken("r_x", x=[2021.0, 2022.0, 2023.0]),
+        bad = [broken("r_n", n=3), broken("r_d", decimals=5), broken("r_dm", decimals=-1), broken("r_x", x=[2021.0, 2022.0, 2023.0]),
                broken("r_nx", fn=lambda p: p.pop("x")),
                broken("r_none", fn=lambda p: p["series"][2]["values"].__setitem__(1, None)),      # a gap is never bridged
                broken("r_miss", fn=lambda p: p["series"][1].pop("ranks")),
@@ -787,7 +855,7 @@ class TestRankConfig:
         assert cap == EVIL + "（" + EVIL + "）" and head[0] == EVIL and list(rows)[0] == EVIL
         assert rows["A社"][0] == "120（1位・" + EVIL + "）"
         assert d["tips"][0][0] == EVIL + ", " + EVIL + ": 80 " + EVIL + "（3位）"     # (canvas text: drawn as it is)
-        assert _spans(e["legend"])[0] == EVIL and _spans(e["legend"])[-1] == EVIL + "2"
+        assert _spans(e["legend"])[:2] == [EVIL, EVIL + "2"]
         assert [t for _, t in _key(e["legend"])] == ["12,000 " + EVIL, "900 " + EVIL]
 
 
@@ -843,6 +911,7 @@ BUBBLE_JS = """id => { const c = Chart.getChart('cv_' + id), cv = c.canvas, k = 
     surface: at(a.left + 3, a.top + 3), placed: c.$placed, legend: lg.innerText, section: box(cv.closest('section')), lg: box(lg),
     key: Array.from(lg.querySelectorAll('.bbk circle')).map(e => Object.assign(box(e), { r: +e.getAttribute('r'),
       text: e.closest('svg').nextElementSibling.innerText, fill: getComputedStyle(e).fill, stroke: getComputedStyle(e).stroke })),
+    order: Array.from(lg.children).map(e => e.classList.contains('bbk') ? 'key' : e.querySelector('.sw') ? 'name' : 'note'),
     keys: lg.querySelectorAll('.bbk').length, styles: document.querySelectorAll('#s4_css').length }; }"""
 
 
@@ -869,9 +938,12 @@ def _check_bubbles(p, f):
         assert q["vx"] == pytest.approx(x, abs=(p["x_range"][1] - p["x_range"][0]) / 200)
         assert q["vy"] == pytest.approx(y, abs=(p["y_range"][1] - p["y_range"][0]) / 200)
         # the area is the value: r² / value is the same for every bubble (above the 3 px floor)
-        assert q["r"] == pytest.approx(max(FLOOR, big * math.sqrt(z / top)), abs=0.01), q
-        if q["r"] > FLOOR + 0.01:
+        # ... above the spec's floor; below it, the smallest circle (3/26 of the largest radius at every width)
+        assert q["r"] == pytest.approx(radius(big, z, top), abs=0.01), q
+        if z >= p["size_floor"]:
             assert q["r"] ** 2 / z == pytest.approx(big ** 2 / top, rel=1e-3)
+        else:
+            assert q["r"] == pytest.approx(big * LEAST, abs=0.01)
         # the whole circle is inside the plot's box (the ranges are padded for it)
         assert f["area"][0] - 1 <= q["x"] - q["r"] and q["x"] + q["r"] <= f["w"] and q["y"] - q["r"] >= 0
         assert q["y"] + q["r"] <= f["area"][3] + 1
@@ -880,7 +952,8 @@ def _check_bubbles(p, f):
     assert max(q["r"] for q in f["points"]) == pytest.approx(big, abs=0.01)
     # the key: the largest and the smallest bubble at the radius they are drawn with, the real values
     lo, hi = min(zs), max(zs)
-    assert [k["r"] for k in f["key"]] == pytest.approx([big, max(FLOOR, big * math.sqrt(lo / hi))][:len(f["key"])], abs=0.006)
+    assert [k["r"] for k in f["key"]] == pytest.approx([big, radius(big, lo, hi)][:len(f["key"])], abs=0.006)
+    assert all(k["text"].endswith(SMALLEST) == (i == 1 and lo < p["size_floor"]) for i, k in enumerate(f["key"]))
     for k in f["key"]:
         assert k["w"] == pytest.approx(2 * k["r"], abs=0.1) and k["h"] == pytest.approx(2 * k["r"], abs=0.1)   # true size on the page
         assert f["lg"]["l"] - 0.5 <= k["l"] and k["r"] > 0 and k["l"] + k["w"] <= f["lg"]["r"] + 0.5
@@ -911,14 +984,23 @@ def _check_bubbles(p, f):
             assert mine <= 16.5 and all(_gap(b, pt) - pt["r"] > mine for n, pt in by.items() if n != a["name"]), a
     for q in placed:
         assert q["omitted"] == (q["box"] is None)
-    # a name that is cut or left out on the plot is in the list of full names, above the notes
-    listed = f["legend"].split("\n")
-    if any(q["omitted"] or q["text"] != q["name"] for q in placed):
-        assert listed[:len(p["labels"])] == [str(x) for x in p["labels"]]
-        assert listed[len(p["labels"])] == p["notes"][0]
-    else:
-        assert listed[0] == p["notes"][0]
+    # the spec's notes come first, then the key; a name that is cut or left out on the plot is in the
+    # list of full names after them
+    listed, names = f["legend"].split("\n"), [str(x) for x in p["labels"]]
+    assert listed[:len(p["notes"])] == p["notes"]
+    assert f["order"][:len(p["notes"]) + 1] == ["note"] * len(p["notes"]) + ["key"]
+    assert f["order"].count("name") == (len(names) if any(q["omitted"] or q["text"] != q["name"] for q in placed) else 0)
+    rest = f["order"][len(p["notes"]) + 1:]
+    assert rest == sorted(rest, key=lambda k: k != "name")                      # the names, then the encoding notes
+    if "name" in rest:
+        at = _find(listed, names)
+        assert at >= len(p["notes"])
     return placed
+
+
+def _find(lines, part):
+    """Where a run of lines starts in a list of lines (-1: nowhere)."""
+    return next((i for i in range(len(lines) - len(part) + 1) if lines[i:i + len(part)] == part), -1)
 
 
 def _rgba(hex_color, alpha=ALPHA):
@@ -960,8 +1042,14 @@ class TestBubbleBrowser:
         assert got["bbopen"]["legend"].split("\n")[-2:] == [NOTE_HOLLOW, NOTE_FORECAST]
         # 1 : 10,000 — the small ones are drawn at the floor, and the key says so with the real value
         span = got["bbspan"]
-        assert sorted(q["r"] for q in span["points"])[:3] == [FLOOR] * 3
-        assert [k["text"] for k in span["key"]] == ["5,000,000 人", "500 人"] and span["key"][1]["r"] == FLOOR
+        least = rmax(span["w"]) * LEAST
+        assert least == pytest.approx(3 if width == 900 else 18 * 3 / 26)
+        assert sorted(q["r"] for q in span["points"])[:4] == pytest.approx([least] * 3 + [rmax(span["w"]) * math.sqrt(90000 / 5000000)], abs=0.01)
+        assert [k["text"] for k in span["key"]] == ["5,000,000 人", "500 人" + SMALLEST]
+        assert span["key"][1]["r"] == pytest.approx(least, abs=0.006)
+        assert span["legend"].split("\n")[:2] == ["円の面積＝従業員数 2024（人）", BUBBLE_FLOOR_NOTE]
+        tiny = got["bbtiny"]
+        assert [k["text"] for k in tiny["key"]] == ["0.00004 兆円", "0.00001 兆円"]
         assert [k["text"] for k in f["key"]] == ["12,000 人", "900 人"]
         # overlapping bubbles: every name is still outside every circle (checked above), some on leaders
         assert any(q["line"] for q in got["bbover"]["placed"])
@@ -1111,12 +1199,14 @@ def _check_ranks(p, f, width):
         if len(alone) == len(col):
             assert all((q["box"]["t"] + q["box"]["b"]) / 2 == pytest.approx(q["at"], abs=0.01) for q in col)
     # a cut name is listed in full above the notes
-    listed = f["legend"].split("\n")
+    # the spec's notes first (the first says what the ranks are), the unit, then the full names while one is cut
+    listed, head = f["legend"].split("\n"), p["notes"] + ["単位：" + p["unit"]]
+    assert listed[:len(head)] == head
+    full = [s["name"] + " " + _fixed(s["values"][-1], p["decimals"]) for s in p["series"]]
     if any("…" in q["text"] and "…" not in q["name"] for q in labels):
-        assert listed[1:n + 1] == [s["name"] + " " + _fixed(s["values"][-1], p["decimals"]) for s in p["series"]]
-        assert listed[n + 1] == p["notes"][0]
+        assert listed[len(head) + 1:len(head) + 1 + n] == full
     else:
-        assert listed[0] == p["notes"][0]
+        assert not set(full) & set(listed)
     # the hidden table: every value with its rank, one pixel on the page
     h = f["hidden"]
     assert h["w"] <= 1.5 and h["h"] <= 1.5 and h["caption"].startswith(p["title"])
@@ -1287,7 +1377,7 @@ class TestALongWordNeverWidensThePage:
         _check_bubbles(b, fb)
         cut = next(q for q in fb["placed"] if q["name"] == LONG_WORD)
         assert cut["omitted"] or cut["text"].endswith("…")
-        assert fb["legend"].split("\n")[:4] == b["labels"]                     # the full names, the long word whole
+        assert _find(fb["legend"].split("\n"), b["labels"]) >= 2               # the full names, the long word whole
         fr = page.evaluate(RANK_JS, "lw_r")
         _check_ranks(r, fr, width)
         texts = {q["side"]: q["text"] for q in fr["labels"] if q["name"] == LONG_WORD}

@@ -34,9 +34,10 @@ function check1(p) {
     const r = p.size_range;
     if (!range(r, true) || !(r[0] > 0)
         || !p.series[2].values.every(v => v > 0 && v >= r[0] * (1 - 1e-9) && v <= r[1] * (1 + 1e-9))) bad('size_range');
+    if (p.size_floor != null && !(isNum(p.size_floor) && p.size_floor > 0 && p.size_floor < r[1])) bad('size_floor');
   }
   if (p.form === 'rank') {
-    if (!n || p.n !== p.series.length || ![0, 1, 2].includes(p.decimals)) bad('n / decimals');
+    if (!n || p.n !== p.series.length || ![0, 1, 2, 3, 4].includes(p.decimals)) bad('n / decimals');
     if (!p.series.every(s => s.values.every(isNum) && Array.isArray(s.ranks) && s.ranks.length === n
         && s.ranks.every(r => Number.isInteger(r) && r >= 1 && r <= p.n))) bad('ranks');
     // the ranks are the spec's; a larger value never has the worse rank
@@ -146,7 +147,8 @@ function cut(x, name, tail, room) {
 function fullNames(c, on) {
   const d = c.data; if (!d.$names || d.$named === on) return;
   d.$named = on;
-  const lg = document.getElementById(d.$lg); setLegend(lg, (on ? d.$names : []).concat(d.$items));
+  // (bubble and rank: the spec's notes and the key stay first, the names follow)
+  const lg = document.getElementById(d.$lg); setLegend(lg, (d.$head || []).concat(on ? d.$names : [], d.$items));
 }
 // ridge: the first and last round number inside the range, as the PNG's
 // _two_ticks (step = the largest of 5 / 2 / 1 x 10^n within 80% of the range)
@@ -569,10 +571,22 @@ function flow(p) {
 // ---- stage 4 ----
 // bubble: the circle's AREA is the value (radius = R * sqrt(value / largest
 // value)); R follows the chart's width (26 px on a wide page, 18 px on a
-// phone); a circle that would be smaller than 3 px is drawn at 3 px
-const BUBBLE_ALPHA = 0.55, BUBBLE_FLOOR = 3;
+// phone). A value below the spec's size_floor (the largest value x (3/26)²)
+// is drawn at the smallest visible circle, R * 3/26, at every width
+const BUBBLE_ALPHA = 0.55, BUBBLE_LEAST = 3 / 26;
 const bubbleRmax = (w) => !isNum(w) ? 26 : Math.max(18, Math.min(26, 18 + (w - 318) * 8 / 510));
-const bubbleRadius = (w, v, most) => Math.max(BUBBLE_FLOOR, bubbleRmax(w) * Math.sqrt(v / most));
+const bubbleFloor = (p) => isNum(p.size_floor) ? p.size_floor : p.size_range[1] * BUBBLE_LEAST * BUBBLE_LEAST;
+const bubbleShare = (p, v) => v < bubbleFloor(p) ? BUBBLE_LEAST : Math.max(BUBBLE_LEAST, Math.sqrt(v / p.size_range[1]));
+// a value in its shortest exact form: as scatter prints it when that is the
+// value; else up to 6 significant digits (0.00001 is never "0")
+function precise(v) {
+  const t = exact(v);
+  if (Number(t.replace(/,/g, '')) === v || !isNum(v) || v === 0) return t;
+  const n = Number(v.toPrecision(6)), d = Math.max(0, Math.min(20, 5 - Math.floor(Math.log10(Math.abs(n)))));
+  const [whole, frac = ''] = Math.abs(n).toFixed(d).split('.'), tail = frac.replace(/0+$/, '');
+  return (n < 0 ? '-' : '') + whole.replace(/\B(?=(\d{3})+$)/g, ',') + (tail ? '.' + tail : '');
+}
+const preciseUnit = (v, u) => precise(v) + (u ? (u === '%' ? '%' : ' ' + u) : '');
 const STAGE4_CSS = '.bbk{display:inline-flex;align-items:center;flex-wrap:wrap;gap:4px 6px}.bbk svg{flex:none;display:block}'
   + '.bbk circle{fill:rgba(136,135,128,.3);stroke:#888780;stroke-width:1.2}'
   + '.rkv{position:absolute;left:0;top:0;width:1px;height:1px;margin:-1px;padding:0;border:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}';
@@ -580,28 +594,28 @@ function stage4Css() {
   if (document.getElementById('s4_css')) return;
   const st = document.createElement('style'); st.id = 's4_css'; st.textContent = STAGE4_CSS; document.head.appendChild(st);
 }
-// the legend box of a bubble panel: the spec's first note (what the area
-// means), the size key — the largest and the smallest circle at the radius
-// they are drawn with, each with its real value and the unit —, the encoding
-// notes, then the spec's other notes (a note is never printed twice)
+// the legend box of a bubble panel. Head: the spec's notes, in its order (the
+// first says what the area means), then the size key — the largest and the
+// smallest circle at the radius they are drawn with, each with its real value
+// and the unit; a smallest value below the floor says that its circle is the
+// smallest one drawn. Tail (after the list of full names, when one is shown):
+// the encoding notes the spec did not write. A note is never printed twice
 function bubbleItems(p, R) {
-  const [lo, hi] = p.size_range, items = [], notes = (p.notes || []).slice(), fc = p.series.map(forecastOf);
-  const circle = (v) => { const r = Math.max(BUBBLE_FLOOR, R * Math.sqrt(v / hi)), w = Math.ceil(2 * r + 2);
+  const [lo, hi] = p.size_range, notes = p.notes || [], fc = p.series.map(forecastOf), head = [], tail = [];
+  const circle = (v, least) => { const r = R * bubbleShare(p, v), w = Math.ceil(2 * r + 2);
     return '<svg width="' + w + '" height="' + w + '" viewBox="0 0 ' + w + ' ' + w + '" aria-hidden="true"><circle cx="' + w / 2 + '" cy="' + w / 2
-      + '" r="' + Number(r.toFixed(2)) + '"/></svg><span>' + esc(withUnit(v, p.size_unit)) + '</span>'; };
-  if (notes.length) items.push('<span>' + esc(notes.shift()) + '</span>');
-  items.push('<span class="bbk">' + circle(hi) + (lo < hi ? circle(lo) : '') + '</span>');
-  const more = [];
-  if (p.labels.some((_, j) => !fc.some(f => f[j]) && p.series.some(s => !published((s.basis || [])[j])))) more.push(NOTE_HOLLOW);
-  if (fc.some(f => f.some(Boolean))) more.push(NOTE_FORECAST);
-  notes.forEach(t => { if (!more.includes(t) && t !== p.notes[0]) more.push(t); });
-  more.forEach(t => items.push('<span>' + esc(t) + '</span>'));
-  return items;
+      + '" r="' + Number(r.toFixed(2)) + '"/></svg><span>' + esc(preciseUnit(v, p.size_unit)) + (least ? '（最小サイズ）' : '') + '</span>'; };
+  notes.forEach((t, k) => { if (notes.indexOf(t) === k) head.push('<span>' + esc(t) + '</span>'); });
+  head.push('<span class="bbk">' + circle(hi) + (lo < hi ? circle(lo, lo < bubbleFloor(p)) : '') + '</span>');
+  if (p.labels.some((_, j) => !fc.some(f => f[j]) && p.series.some(s => !published((s.basis || [])[j]))) && !notes.includes(NOTE_HOLLOW))
+    tail.push('<span>' + NOTE_HOLLOW + '</span>');
+  if (fc.some(f => f.some(Boolean)) && !notes.includes(NOTE_FORECAST)) tail.push('<span>' + NOTE_FORECAST + '</span>');
+  return { head, tail };
 }
 // (the circles of the key follow the chart's width, as the bubbles do)
 const bubbleKey = { id: 'bkey', beforeDatasetsDraw(c) {
   const R = bubbleRmax(c.width); if (c.$R === R || !c.data.$key) return;
-  c.$R = R; c.data.$items = c.data.$key(R); c.data.$named = null;
+  c.$R = R; c.data.$head = c.data.$key(R).head; c.data.$named = null;
 }};
 
 // rank: "name  value" beside the first and the last period (the value with the
@@ -657,15 +671,17 @@ const rankLabels = { id: 'rank', afterDatasetsDraw(c) {
   c.$rank = out;
   fullNames(c, short);
 }};
-// the legend box of a rank panel: the spec's notes first (the first one says
-// what the ranks are), the unit, then the encoding notes the spec did not write
+// the legend box of a rank panel. Head: the spec's notes, in its order (the
+// first one says what the ranks are), then the unit. Tail (after the list of
+// full names, when one is shown): the encoding notes the spec did not write
 function rankItems(p) {
-  const notes = (p.notes || []).slice(), fc = p.series.map(forecastOf), items = [];
-  if (p.series.some((s, i) => (s.basis || []).some((b, j) => !published(b) && !fc[i][j])) && !notes.includes(NOTE_HOLLOW)) notes.push(NOTE_HOLLOW);
-  if (fc.some(f => f.some(Boolean)) && !notes.includes(NOTE_FORECAST)) notes.push(NOTE_FORECAST);
-  notes.forEach((t, k) => { if (notes.indexOf(t) === k) items.push('<span>' + esc(t) + '</span>'); });
-  if (p.unit) items.splice(Math.min(1, items.length), 0, '<span>単位：' + esc(p.unit) + '</span>');
-  return items;
+  const notes = p.notes || [], fc = p.series.map(forecastOf), head = [], tail = [];
+  notes.forEach((t, k) => { if (notes.indexOf(t) === k) head.push('<span>' + esc(t) + '</span>'); });
+  if (p.unit) head.push('<span>単位：' + esc(p.unit) + '</span>');
+  if (p.series.some((s, i) => (s.basis || []).some((b, j) => !published(b) && !fc[i][j])) && !notes.includes(NOTE_HOLLOW))
+    tail.push('<span>' + NOTE_HOLLOW + '</span>');
+  if (fc.some(f => f.some(Boolean)) && !notes.includes(NOTE_FORECAST)) tail.push('<span>' + NOTE_FORECAST + '</span>');
+  return { head, tail };
 }
 // the same numbers as text for a screen reader: every value with its rank
 function rankTable(p) {
@@ -687,7 +703,7 @@ function renderPanel1(p) {
   const options = { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } } };
   const valueAxis = { beginAtZero: lineFromZero(p), grace: '5%', grid: { color: grid }, border: { display: false },
     title: { display: !!p.unit, text: p.unit } };
-  let type = 'line', data, plugins = [], items = [], names = null;
+  let type = 'line', data, plugins = [], items = [], names = null, head = null;
   if (p.form === 'donut') {
     const s = p.series[0], fc = forecastOf(s), colors = p.labels.map((_, i) => CAT[i % CAT.length]);
     type = 'doughnut';
@@ -755,7 +771,7 @@ function renderPanel1(p) {
       pointHoverBackgroundColor: pts.map(q => q.open ? hollow : q.color), pointHoverBorderColor: pts.map(q => q.color) }] };
     if (bub) {
       // translucent discs with a thin outline in the same colour; open = the outline alone, a little thicker
-      const rOf = (w, q) => bubbleRadius(w, q.size, p.size_range[1]), rad = ctx => ctx.raw ? rOf(ctx.chart.width, ctx.raw) : BUBBLE_FLOOR;
+      const rOf = (w, q) => bubbleRmax(w) * bubbleShare(p, q.size), rad = ctx => ctx.raw ? rOf(ctx.chart.width, ctx.raw) : 3;
       const fill = pts.map(q => q.open ? 'rgba(0,0,0,0)' : tint(q.color, BUBBLE_ALPHA));
       Object.assign(data.datasets[0], { $bubble: rOf, pointRadius: rad, pointHoverRadius: ctx => rad(ctx) + 1,
         pointBorderWidth: pts.map(q => q.em ? 2 : q.open ? 1.8 : 1.2), pointBackgroundColor: fill, pointHoverBackgroundColor: fill });
@@ -768,9 +784,10 @@ function renderPanel1(p) {
     options.scales = { x: axis(p.x_range), y: axis(p.y_range) };
     options.layout = { padding: { top: 6, right: 12 } };
     options.plugins.tooltip = { displayColors: false, callbacks: { title: its => its.length ? its[0].raw.name : '',
-      label: it => [(p.x_title == null ? '' : p.x_title + ': ') + withUnit(it.raw.x, p.x_unit),
-        (p.y_title == null ? '' : p.y_title + ': ') + withUnit(it.raw.y, p.y_unit)]
-        .concat(bub ? [(p.size_title == null ? '' : p.size_title + ': ') + withUnit(it.raw.size, p.size_unit)] : []) } };
+      label: it => { const text = bub ? preciseUnit : withUnit;
+        return [(p.x_title == null ? '' : p.x_title + ': ') + text(it.raw.x, p.x_unit),
+          (p.y_title == null ? '' : p.y_title + ': ') + text(it.raw.y, p.y_unit)]
+          .concat(bub ? [(p.size_title == null ? '' : p.size_title + ': ') + text(it.raw.size, p.size_unit)] : []); } } };
     plugins = bub ? [bubbleKey, pointNames] : [pointNames];
     // (listed only while a name is cut on the plot)
     names = p.labels.map(l => pts.find(q => q.name === String(l))).map(q => swatch(q.color, q.name));
@@ -779,7 +796,7 @@ function renderPanel1(p) {
       const lg = document.getElementById('lg_' + p.id); if (lg && lg.style) lg.style.alignItems = 'center';
       const cv = document.getElementById('cv_' + p.id), w0 = cv && cv.parentNode ? cv.parentNode.clientWidth : null;
       data.$key = (R) => bubbleItems(p, R);
-      items = data.$key(bubbleRmax(w0 > 0 ? w0 : null));
+      ({ head, tail: items } = data.$key(bubbleRmax(w0 > 0 ? w0 : null)));
     }
   } else if (p.form === 'rank') {
     stage4Css();
@@ -805,20 +822,21 @@ function renderPanel1(p) {
         ticks: { display: false }, afterFit: axis => { axis.width = rankSide(axis.chart, 0).room; } } };
     options.layout = { padding: { right: ctx => rankSide(ctx.chart, 1).room } };
     const unit = p.unit ? (p.unit === '%' ? '%' : ' ' + p.unit) : '';
-    const own = (v) => { const t = exact(v), d = (t.split('.')[1] || '').length; return d < p.decimals ? rankValue(p, v) : t; };
+    const own = (v) => { const t = precise(v), d = (t.split('.')[1] || '').length; return d < p.decimals ? rankValue(p, v) : t; };
     options.plugins.tooltip = { callbacks: { title: () => '',
       label: it => it.dataset.label + ', ' + p.labels[it.dataIndex] + ': ' + own(it.dataset.vals[it.dataIndex]) + unit
         + '（' + it.raw.y + '位）' } };
     plugins = [rankLabels];
     // (listed only while a name is cut; the order tells same-coloured lines apart)
     names = ['<span>右端の順位が高い順：</span>'].concat(data.datasets.map(d => swatch(d.legendColor, d.label + ' ' + d.shown[1])));
-    items = rankItems(p);
+    ({ head, tail: items } = rankItems(p));
     const hid = document.getElementById('rt_' + p.id); if (hid) hid.innerHTML = rankTable(p);
   } else {
     throw new Error('この形式は描画できません（' + p.form + '）');
   }
-  buildLegend1(p, items, p.form !== 'donut');
+  buildLegend1(p, head ? head.concat(items) : items, p.form !== 'donut');
   if (names) Object.assign(data, { $names: names, $items: items, $lg: 'lg_' + p.id });
+  if (head) data.$head = head;
   const chart = new Chart(document.getElementById('cv_' + p.id), { type, data, options, plugins });
   chart.$unit = p.unit; chart.$center = p.center; chart.$zero = p.form === 'ridge' && p.y_range[0] < 0;
 }

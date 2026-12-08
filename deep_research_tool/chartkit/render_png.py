@@ -999,6 +999,11 @@ def _check_new(panel: Dict[str, Any], form: str) -> None:
             for key in ("size_title", "size_unit"):
                 if not isinstance(panel.get(key, ""), str):
                     bad(f"{key} が文字列ではありません")
+            if "size_floor" in panel:
+                # the value below which a circle is drawn at the smallest radius
+                f, want = panel["size_floor"], float(r[1]) * (_BUBBLE_R_MIN / _BUBBLE_R_MAX) ** 2
+                if not (_is_num(f) and math.isfinite(f) and abs(float(f) - want) <= 1e-6 * want):
+                    bad("size_floor が size_range と合いません")
             # the chart says what the area means (the spec writes the sentence)
             if not (panel.get("notes") and isinstance(panel["notes"][0], str) and panel["notes"][0].strip()):
                 bad("円の面積の注記（notes[0]）がありません")
@@ -1745,25 +1750,67 @@ def _scatter_fit(fig, ax, renderer, L, x_title, texts: List[Any], labels: List[A
 
 # a bubble's radius in px of the 1100 px wide image: the largest value
 # (size_range[1]) gets _BUBBLE_R_MAX, the others r = R_MAX * sqrt(v / max)
-# (the AREA is proportional to the value); a circle smaller than
-# _BUBBLE_R_MIN is drawn at that radius so that it stays visible
+# (the AREA is proportional to the value); a value below the panel's
+# size_floor (= size_range[1] * (R_MIN / R_MAX)**2, about 1.3 % of the
+# largest) is drawn at _BUBBLE_R_MIN so that it stays visible — the spec
+# says so in a note, and the size key marks such a circle
 _BUBBLE_R_MAX = 26.0
 _BUBBLE_R_MIN = 3.0
 _BUBBLE_ALPHA = 0.55
 _BUBBLE_EDGE = 0.8                                   # outline (pt); a hollow bubble: _BUBBLE_EDGE_HOLLOW
 _BUBBLE_EDGE_HOLLOW = 1.3
 _BUBBLE_GID = "bubble"
+# the size key's words for a circle drawn at the floor radius
+_BUBBLE_FLOOR_MARK = "（最小サイズ）"
 
 
-def _bubble_radius_px(value: float, largest: float) -> float:
-    """Radius in px of the 1100 px wide image (area proportional to value)."""
+def _bubble_floor(panel: Dict[str, Any]) -> float:
+    """The value below which a circle is drawn at the floor radius: the
+    panel's size_floor, or the same number computed for a hand-built panel."""
+    floor = panel.get("size_floor")
+    if _is_num(floor) and math.isfinite(floor) and floor > 0:
+        return float(floor)
+    return float(panel["size_range"][1]) * (_BUBBLE_R_MIN / _BUBBLE_R_MAX) ** 2
+
+
+def _bubble_radius_px(value: float, largest: float, floor: Optional[float] = None) -> float:
+    """Radius in px of the 1100 px wide image (area proportional to the
+    value; exactly _BUBBLE_R_MIN for a value below ``floor``)."""
+    if floor is not None and float(value) < floor:
+        return _BUBBLE_R_MIN
     return max(_BUBBLE_R_MIN, _BUBBLE_R_MAX * math.sqrt(max(0.0, float(value)) / float(largest)))
 
 
 def _amount(v: float) -> str:
-    """A data value as it is (thousands separators, its own decimals)."""
-    text = f"{float(v):,.6f}".rstrip("0").rstrip(".")
-    return text or "0"
+    """A data value as it is: thousands separators and its own decimals
+    (the number's shortest decimal form — nothing is rounded)."""
+    from decimal import Decimal
+    text = f"{Decimal(repr(float(v))):,f}"
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return "0" if not text.strip("-0.,") else text
+
+
+# text in a categorical colour is darkened until it reads on white
+_TEXT_CONTRAST = 4.5
+
+
+def _luminance(rgb) -> float:
+    lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb[:3]]
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+
+def _text_tone(color: str) -> str:
+    """The colour for TEXT of a categorical colour: the same hue, darkened
+    in 5 % steps until its contrast on white is at least 4.5 : 1 (the
+    palette has no text variants; yellow '#eda100' on white is 2.2 : 1)."""
+    from matplotlib.colors import to_hex, to_rgb
+    rgb = to_rgb(color)
+    for step in range(21):
+        tone = tuple(c * (1 - 0.05 * step) for c in rgb)
+        if 1.05 / (_luminance(tone) + 0.05) >= _TEXT_CONTRAST:
+            return to_hex(tone)
+    return "#000000"
 
 
 def _draw_bubble(fig, panel, L, forecast):
@@ -1776,7 +1823,8 @@ def _draw_bubble(fig, panel, L, forecast):
     largest = float(panel["size_range"][1])
     to_pt = 72.0 * L["width"] / 1100.0               # px of the 1100 px image -> points
     sizes = [float(v) for v in sz["values"]]
-    radii_pt = [_bubble_radius_px(v, largest) * to_pt for v in sizes]
+    floor = _bubble_floor(panel)
+    radii_pt = [_bubble_radius_px(v, largest, floor) * to_pt for v in sizes]
     # the largest first: a small bubble is never hidden under a large one
     order = sorted(range(len(labels)), key=lambda j: (-sizes[j], j))
     depth = {j: k for k, j in enumerate(order)}
@@ -1801,18 +1849,20 @@ def _draw_bubble(fig, panel, L, forecast):
                                  color="#0b0b0b" if emph else INK, annotation_clip=False, zorder=5))
     x0, x1, y0, y1, x_title = _scatter_frame(ax, panel, L)
     # the size key: the largest and the smallest bubble at their drawn radii,
-    # each with its REAL value (no invented reference sizes)
+    # each with its REAL value (no invented reference sizes); a circle at the
+    # floor radius says that its size is the smallest drawn, not its value's
     unit = str(panel.get("size_unit") or "")
     ends = [order[0]] + ([order[-1]] if sizes[order[-1]] != sizes[order[0]] else [])
     handles = [Line2D([0], [0], linestyle="none", marker="o", markersize=2 * radii_pt[j],
                       markerfacecolor=to_rgba(ROLE["context"], _BUBBLE_ALPHA), markeredgecolor=ROLE["context"],
                       markeredgewidth=_BUBBLE_EDGE,
-                      label=f"{_amount(sizes[j])} {unit}".strip()) for j in ends]
+                      label=f"{_amount(sizes[j])} {unit}".strip()
+                      + (_BUBBLE_FLOOR_MARK if sizes[j] < floor else "")) for j in ends]
     px = L["dpi"] / 72.0                             # points -> px of the saved image
     facts: Dict[str, Any] = {
         "label_on_marks": 0, "label_leaders": 0, "label_misattached": 0, "x_lim": (x0, x1), "y_lim": (y0, y1),
         "bubbles": len(labels), "bubble_radii": [round(r * px, 2) for r in radii_pt],
-        "bubble_floored": sum(1 for v in sizes if _BUBBLE_R_MAX * math.sqrt(v / largest) < _BUBBLE_R_MIN),
+        "bubble_floored": sum(1 for v in sizes if v < floor), "size_floor": floor,
         "bubble_hollow": sum(hollows), "bubbles_outside": 0,
         "size_key": [(round(radii_pt[j] * px, 2), sizes[j]) for j in ends]}
 
@@ -1862,9 +1912,13 @@ def _draw_rank(fig, panel, L, unit, forecast):
         for ln in ax.lines[before:]:
             ln.set_gid(f"{_RANK_LINE_GID}-{i}")
             ln.set_clip_on(False)
+        # without an emphasis a label takes its line's colour (series tied at
+        # both ends are told apart by it), darkened to read as text
+        ink = ("#0b0b0b" if emph else INK) if emphasised else _text_tone(color)
         kw = dict(textcoords="offset points", va="center", fontsize=L["value"],
-                  color="#0b0b0b" if emph else INK, annotation_clip=False, zorder=5)
-        texts = [f"{s.get('name', '')}  {float(s['values'][j]):,.{decimals}f}" for j in (0, -1)]
+                  color=ink, annotation_clip=False, zorder=5)
+        # (rounded as the HTML page rounds: half away from zero, never '-0.00')
+        texts = [f"{s.get('name', '')}  {_heat_text(float(s['values'][j]), decimals, True)}" for j in (0, -1)]
         ends.append((i, ax.annotate(texts[0], (x[0], s["ranks"][0]), xytext=(-8, 0), ha="right",
                                     multialignment="right", **kw),
                      ax.annotate(texts[1], (x[-1], s["ranks"][-1]), xytext=(8, 0), ha="left",
@@ -2504,14 +2558,14 @@ def _render_new_form(panel: Dict[str, Any], path: Path, form: str, L: Dict[str, 
             plot_h = lambda overhead: math.ceil((overhead + 3.3) * 100 - 1e-6) / 100 - overhead  # noqa: E731
             # (the size key's largest circle is taller than a legend row)
             kw = dict(ticks_in=0.62, top_extra=0.24, fit_right=False, extra_facts=facts,
-                      handle_pad=max(0.0, _BUBBLE_R_MAX * L["width"] / 1100.0 - 0.07))
+                      handle_pad=max(0.0, _BUBBLE_R_MAX * L["width"] / 1100.0 - 0.07), notes_first=True)
         elif form == "rank":
             axes, handles, place, value_lim, facts = _draw_rank(fig, panel, L, unit, forecast)
             # (a row per rank, at most a page; a whole number of pixels high)
             plot_h = lambda overhead: math.ceil(  # noqa: E731
                 (overhead + min(max(2.3, 0.4 * n + 0.3), 10.4 - overhead)) * 100 - 1e-6) / 100 - overhead
             kw = dict(ticks_in=0.4, left=0.07, top_extra=0.2, fit_right=False, period_axis=axes[-1],
-                      extra_facts=facts)
+                      extra_facts=facts, notes_first=True)
         else:
             axes, handles, place, value_lim = _draw_ridge(fig, panel, L, unit, forecast, fmt)
             # a band shrinks before the chart grows past a page (10.5 in)
@@ -2528,7 +2582,7 @@ def _finish_new(fig, axes, panel, path, L, dpi, qa, embed_text, handles, forecas
                 ticks_in: float = 0.45, left: float = 0.12, right: float = 0.98, top_extra: float = 0.0,
                 hspace: Optional[float] = None, line: bool = True, fit_right: bool = True,
                 period_axis=None, auto_notes: bool = True, extra_facts: Optional[Dict[str, Any]] = None,
-                handle_pad: float = 0.0) -> Path:
+                handle_pad: float = 0.0, notes_first: bool = False) -> Path:
     """The shared tail of the stage-1 forms. Top-down in inches: title,
     plot (``plot_h(overhead)``), tick labels, legend with the encoding
     notes, the panel's own notes, caption, judgment. Then the labels are
@@ -2562,7 +2616,7 @@ def _finish_new(fig, axes, panel, path, L, dpi, qa, embed_text, handles, forecas
         y_in += line_in * (text.count("\n") + 1) + line_in * 0.6
     # the panel's own notes (written by the spec), verbatim, under the legend
     notes = [Line2D([], [], linestyle="none", label=str(note)) for note in (panel.get("notes") or []) if note]
-    if notes:
+    if notes and not notes_first:
         legend, rows = _fit_legend(fig, notes, L, 1, handlelength=0, handletextpad=0)
         placed.append((legend, y_in))
         y_in += line_in * 1.3 * rows
@@ -2585,6 +2639,12 @@ def _finish_new(fig, axes, panel, path, L, dpi, qa, embed_text, handles, forecas
         legend, rows = _fit_legend(fig, handles, L, 3)
         placed.append((legend, y_in))
         y_in += line_in * 1.3 * rows + handle_pad
+    if notes and notes_first:
+        # bubble / rank: the note that says what the chart shows comes first
+        # (on top), the encoding key under it
+        legend, rows = _fit_legend(fig, notes, L, 1, handlelength=0, handletextpad=0)
+        placed.append((legend, y_in))
+        y_in += line_in * 1.3 * rows
     bottom_in = y_in + ticks_in + line_in * 0.5
     plot_in = plot_h(top_in + bottom_in)
     fig_h = top_in + plot_in + bottom_in

@@ -46,7 +46,7 @@ _STAGE2_KEYS = {"scatter": ("x_title", "y_title", "x_unit", "y_unit", "x_range",
                 "heatmap": ("v_range", "diverging", "decimals"),
                 "flow": ("left_totals", "right_totals", "total", "decimals", "emphasis", "part_of")}
 # ... and for a stage-4 panel (a rank series also keeps its ranks)
-_STAGE4_KEYS = {"bubble": _STAGE2_KEYS["scatter"] + ("size_title", "size_unit", "size_range"),
+_STAGE4_KEYS = {"bubble": _STAGE2_KEYS["scatter"] + ("size_title", "size_unit", "size_range", "size_floor"),
                 "rank": ("n", "decimals")}
 _SCATTER_HEIGHT = 340
 _BUBBLE_HEIGHT = 360

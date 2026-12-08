@@ -45,6 +45,10 @@ BUBBLE_POINTS = (4, 12)       # entities with all three values
 BUBBLE_SIZES_MAX = 5          # size series named in a series' hint
 RANK_SERIES = (3, 8)
 RANK_PERIODS = (3, 24)        # periods of a rank chart (every series has every one)
+RANK_DECIMALS_MAX = 4         # values that differ only beyond this share a rank
+# a circle is never drawn smaller than 3/26 of the largest radius: a
+# value below this share of the largest is not shown by its area
+BUBBLE_FLOOR_RATIO = (3 / 26) ** 2
 
 SLOPE_NOTE = "青＝上昇、赤＝下落、灰＝横ばい"
 SLOPE_XSRC_NOTE = "薄灰＝出典の異なる2時点（増減は判定しない）"
@@ -58,6 +62,7 @@ FLOW_BASIS_NOTE = "斜線＝換算・二次の値"
 FLOW_PARTIAL_NOTE = "内訳の合計は、各社の全体の値より小さい場合があります"
 BUBBLE_SIZE_NOTE = "円の面積＝{title}（{unit}）"
 BUBBLE_DROPPED_NOTE = "3 つの値がそろわない {n} 件は描いていません"
+BUBBLE_FLOOR_NOTE = "値が最大の約 1.3% に満たない円は、見える最小の大きさで描いています（面積は値に比例していません）"
 RANK_NOTE = "順位は、図に載せた {n} 系列の中での値の大きい順です（プログラムが計算）"
 RANK_TIE_NOTE = "同じ値は同じ順位です"
 
@@ -464,6 +469,14 @@ _AVERAGE_ROW = re.compile(r"平均|中央値|業界全体|average|mean|median")
 # (not 日建設計 / セイコー時計, 全日本空輸, 合同会社…, 三社電機)
 _TOTAL_ROW = re.compile(r"合計|総計|小計|(?<![時設会統家])計$|[0-9]+\s*社|^(?:主要|上位|大手)(?:各社|[0-9一二三四五六七八九十]*社)"
                         r"|^全社|全体$|^業界|^市場(?:計|全体)|\btotal$|^total\b")
+# the whole under a name of its own: 全国 next to the prefectures, 世界
+# next to the countries, 全産業 next to the industries, 連結 next to the
+# segments. The whole label only (a parenthesis may follow): 世界銀行,
+# 全国農業協同組合連合会, 全日本空輸 and 連結会計システム株式会社 are names
+_WHOLE_ROW = re.compile(r"^(?:全国|日本全国|全世界|世界|世界市場|国内市場|海外市場|全産業|全業種|全業界|全メーカー|全店|全店舗"
+                        r"|全地域|全都道府県|全事業|全部門|全セグメント|連結|グローバル"
+                        r"|worldwide|world|global|nationwide|national|all industries|all companies|consolidated)"
+                        r"\s*(?:\(.*\))?$")
 
 
 def is_aggregate_label(label: Any) -> bool:
@@ -473,7 +486,7 @@ def is_aggregate_label(label: Any) -> bool:
     size would squeeze the companies into a corner."""
     name = unicodedata.normalize("NFKC", str(label or "")).strip().lower()
     return bool(_AGGREGATE_ROW.search(name) or _OTHER_ROW.search(name) or _AVERAGE_ROW.search(name)
-                or _TOTAL_ROW.search(name))
+                or _TOTAL_ROW.search(name) or _WHOLE_ROW.search(name))
 
 
 def _scatter_common(rows) -> List[Any]:
@@ -898,11 +911,62 @@ def bubble_size_note(title: Any, unit: Any) -> str:
     return note if str(unit or "") else note[:-len("（）")]
 
 
+# what the area of a circle may show: a count or an amount. The unit is
+# on this list (anything else — 歳, 点, ℃, 年, ppm, no unit — is not), …
+_SIZE_UNIT = re.compile(r"^[十百千]?(?:人|名|社|件|台|店|店舗|個|本|基|戸|世帯|棟|拠点|トン|t|kg|g|[kmgt]?wh|[kmgt]?w"
+                        r"|円|ドル|ユーロ|元|ポンド|ウォン|usd|jpy|eur|cny|gbp|yen|dollars?|euros?"
+                        r"|people|persons?|employees|companies|stores?|units?|vehicles|households|tons?|tonnes?)$")
+# … and the metric is not a level, a price or a per-head value that
+# happens to be written in such a unit (年収 in 万円, 定価 in 円)
+_SIZE_LEVEL_METRIC = re.compile(r"年齢|年収|給与|給料|賃金|時給|月給|報酬|料金|運賃|家賃|地価|定価|単価|価格|スコア|満足度"
+                                r"|偏差値|生産性|指数|気温|濃度|年数|期間|日数|時間"
+                                r"|(?<![a-z])(?:arpu|arppu|cpi|age|salary|salaries|wages?|pay|fees?|fares?|rent|score"
+                                r"|satisfaction|productivity|temperature|concentration|tenure|duration|hours?|days"
+                                r"|years)(?![a-z])")
+
+
 def _size_unfit(row) -> bool:
-    """The measure cannot be an area: a rate, a price, a per-unit value,
-    an index or a share (twice the area would not be twice anything)."""
+    """The measure cannot be an area: its unit is not a count or an
+    amount, or it is a rate, a price, a per-unit value, a level or an
+    index (twice the area would not be twice anything)."""
+    from .data_layer import parse_unit               # (the data layer imports this module)
     d = row[1]
-    return (_norm(d.get("unit")) == "%" or _norm(d.get("base_unit")) == "%" or _not_additive([row]))
+    if not _SIZE_UNIT.match(parse_unit(str(d.get("unit") or ""))[0]) or _norm(d.get("base_unit")) == "%":
+        return True
+    return bool(_not_additive([row])
+                or _SIZE_LEVEL_METRIC.search(_norm(split_metric_key(d.get("metric_key"))[0]))
+                or _SIZE_LEVEL_METRIC.search(_bare_name(d)))
+
+
+def _written_decimals(values: List[float]) -> int:
+    """The most decimals any value is written with (at most 6)."""
+    d = 0
+    for v in values:
+        text = f"{float(v):.6f}".rstrip("0")
+        d = max(d, len(text) - text.index(".") - 1)
+    return d
+
+
+def _same_measure(xs: List[float], ys: List[float]) -> bool:
+    """ys is xs again under another name: every ratio y / x is nearly
+    the same (連結売上高 next to 売上高), or y is a multiple of x within
+    the rounding of how both are written (1,200 億円 and 0.12 十兆円)."""
+    if _proportional(xs, ys):
+        return True
+    if len(xs) < 2 or any(x == 0 for x in xs):
+        return False
+    ratios = [y / x for x, y in zip(xs, ys)]
+    if min(ratios) > 0 and max(ratios) < 1.1 * min(ratios):
+        return True
+    # the factor from the largest pair, with the error its rounding
+    # leaves; every other pair must fit within half a last digit
+    half_x, half_y = 0.5 * 10 ** -_written_decimals(xs), 0.5 * 10 ** -_written_decimals(ys)
+    x0, y0 = max(zip(xs, ys), key=lambda pair: abs(pair[1]))
+    if not y0:
+        return False
+    k = y0 / x0
+    slack = (half_y + abs(k) * half_x) / abs(y0)    # relative error of k
+    return all(abs(y - k * x) <= half_y + abs(k) * half_x + slack * abs(k * x) + 1e-12 for x, y in zip(xs, ys))
 
 
 @_total
@@ -955,7 +1019,7 @@ def gate_bubble(data: Any, keys: Any) -> Optional[str]:
         return "non_positive_size"                  # a circle has no negative area
     if len(set(size)) < 2:
         return "no_spread"
-    if _proportional(x, size) or _proportional(y, size):
+    if _same_measure(x, size) or _same_measure(y, size):
         return "same_metric"                        # the area would repeat an axis
     return None
 
@@ -967,10 +1031,33 @@ def gate_bubble(data: Any, keys: Any) -> Optional[str]:
 _RANK_METRIC = re.compile(r"順位|ランキング|ランク|(?<![a-z])rank")
 
 
+# 1位 would be the worst: defects, costs, delays
+_LOWER_IS_BETTER = re.compile(r"不良|欠陥|故障|事故|離職|失業|赤字|損失|負債|コスト|費用|原価|納期|リードタイム|待ち時間"
+                              r"|所要時間|遅延|排出|誤差|エラー"
+                              r"|(?<![a-z])(?:defects?|failures?|accidents?|attrition|churn|unemployment|deficits?"
+                              r"|loss(?:es)?|debts?|liabilit(?:y|ies)|costs?|expenses?|lead times?|wait(?:ing)? times?"
+                              r"|delays?|emissions?|errors?|downtime|latency)(?![a-z])")
+
+
 def rank_by_size(values: List[float]) -> List[int]:
     """The rank of each value among the others, the largest first; equal
-    values share the better rank (1, 1, 3)."""
-    return [1 + sum(1 for other in values if other > v) for v in values]
+    values share the better rank (1, 1, 3). Values are compared at 4
+    decimals — the most a chart prints — so two values that print the
+    same never get two ranks."""
+    shown = [round(float(v), RANK_DECIMALS_MAX) for v in values]
+    return [1 + sum(1 for other in shown if other > v) for v in shown]
+
+
+def rank_decimals(columns: List[List[float]]) -> int:
+    """The decimals a rank chart prints its values with: as the data is
+    written (at most 2), and more (at most 4) where two values of one
+    period with different ranks would otherwise print the same."""
+    d = donut_decimals([v for column in columns for v in column])
+    while d < RANK_DECIMALS_MAX and any(
+            len({f"{v:.{d}f}" for v in column}) < len({round(float(v), RANK_DECIMALS_MAX) for v in column})
+            for column in columns):
+        d += 1
+    return d
 
 
 def _period_values(rows) -> List[Dict[int, float]]:
@@ -1005,6 +1092,9 @@ def gate_rank(data: Any, keys: Any) -> Optional[str]:
     if any(_norm(d.get("unit")).endswith("位") or _RANK_METRIC.search(_norm(d.get("metric_key")))
            for _k, d, _l in rows):
         return "already_rank"
+    if any(_LOWER_IS_BETTER.search(_norm(split_metric_key(d.get("metric_key"))[0]))
+           or _LOWER_IS_BETTER.search(_bare_name(d)) for _k, d, _l in rows):
+        return "lower_is_better"                    # the largest would be 1位
     t = _Time(rows)
     axis = t.axis()
     if len(axis) > RANK_PERIODS[1]:

@@ -391,7 +391,10 @@ def _finish_rank(q: Dict[str, Any]) -> None:
     q["decimals"] = stage1.donut_decimals([v for s in series for v in s["values"]])
     notes = [stage1.RANK_NOTE.format(n=n)]
     if periods and all(v is not None for s in series for v in s["values"]):
-        columns = [stage1.rank_by_size([s["values"][j] for s in series]) for j in range(periods)]
+        by_period = [[s["values"][j] for s in series] for j in range(periods)]
+        # two values with different ranks never print as the same number
+        q["decimals"] = stage1.rank_decimals(by_period)
+        columns = [stage1.rank_by_size(column) for column in by_period]
         for i, s in enumerate(series):
             s["ranks"] = [column[i] for column in columns]
         if any(len(set(column)) < n for column in columns):
@@ -458,7 +461,12 @@ def _resolve_scatter(q: Dict[str, Any], data: Dict[str, Any]) -> None:
         ss, dsize = read[2][0], read[2][1]
         q["size_title"], q["size_unit"] = ss["name"], str(dsize.get("unit") or "")
         q["size_range"] = [min(ss["values"]), max(ss["values"])]
+        # below this value a circle is drawn at the smallest visible
+        # radius: its area no longer shows its value, and the chart says so
+        q["size_floor"] = q["size_range"][1] * stage1.BUBBLE_FLOOR_RATIO
         q["notes"].append(stage1.bubble_size_note(q["size_title"], q["size_unit"]))
+        if q["size_range"][0] < q["size_floor"]:
+            q["notes"].append(stage1.BUBBLE_FLOOR_NOTE)
         units.add(q["size_unit"])
         pad = 0.14                                  # the largest circles stay inside
     # a title written for one unit (「…（億円）」) would name one axis only
@@ -934,6 +942,11 @@ def _validate_stage4(pid: str, p: Dict[str, Any], form: str, series: List[Dict[s
             raise bad("x_range / y_range がありません")
         if p.get("size_range") != [min(sizes), max(sizes)] or not is_range(p["size_range"]):
             raise bad("size_range が値の最小・最大と一致しません")
+        floor = p.get("size_floor")
+        if not _is_finite(floor) or not math.isclose(floor, max(sizes) * stage1.BUBBLE_FLOOR_RATIO, rel_tol=1e-9):
+            raise bad("size_floor が最大値と一致しません")
+        if (min(sizes) < floor) != (notes[1:2] == [stage1.BUBBLE_FLOOR_NOTE]):
+            raise bad("最小の大きさで描く円の注記が値と一致しません")
         if notes[:1] != [stage1.bubble_size_note(p["size_title"], p["size_unit"])]:
             raise bad("円の面積の注記がありません")
         if p.get("emphasis") is not None and p.get("emphasis") not in labels:
@@ -948,7 +961,7 @@ def _validate_stage4(pid: str, p: Dict[str, Any], form: str, series: List[Dict[s
         raise bad(f"{stage1.RANK_PERIODS[0]} 時点以上の時間軸が必要です（{len(labels)} 時点）")
     if p.get("n") != n or isinstance(p.get("n"), bool):
         raise bad("n が系列数と一致しません")
-    if not _is_number(p.get("decimals")) or p["decimals"] not in (0, 1, 2):
+    if not _is_number(p.get("decimals")) or p["decimals"] not in range(stage1.RANK_DECIMALS_MAX + 1):
         raise bad("decimals がありません")
     if notes[:1] != [stage1.RANK_NOTE.format(n=n)]:
         raise bad("順位の注記がありません")

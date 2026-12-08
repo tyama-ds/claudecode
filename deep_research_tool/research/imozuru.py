@@ -62,6 +62,7 @@ MAX_POINTS = 6
 MIN_POINTS = 3
 MAX_LEADS = 400
 MAX_STATE_BYTES = 20_000_000
+MAP_LEADS_SHOWN = 15
 MAX_QUOTE_CHARS = 300
 MIN_QUOTE_CHARS = 4
 
@@ -170,7 +171,7 @@ class Lead:
     why: str = ""
     title: str = ""
     snippet: str = ""
-    status: str = "open"          # open / saved / failed / refused
+    status: str = "open"          # open / saved / failed / refused / unresolved
     reason: str = ""
     mentions: int = 1
     approaches: List[str] = field(default_factory=list)
@@ -396,9 +397,10 @@ class ImozuruTracer:
             self._prepare_dirs()
             self._round0(plan)
             while True:
-                rnd = self.state.rounds + 1
+                rnd = self._rounds_finished + 1
+                self._current_round = rnd
                 self._round(rnd)
-                self.state.rounds = rnd
+                self._rounds_finished = self.state.rounds = rnd
                 code, text = self._stop_check(rnd)
                 if code:
                     self._set_stop(code, text)
@@ -413,6 +415,8 @@ class ImozuruTracer:
         except Exception as exc:  # noqa: BLE001 - the mode is optional: it must not break the research
             self._set_stop(STOP_ERROR, f"内部エラーで止めた（{type(exc).__name__}: {_one_line(exc, 200)}）。"
                                        f"{self._progress_text()}")
+        # a round that was interrupted still did work: report it
+        self.state.rounds = max(self._rounds_finished, self._current_round)
         self._finished_at = datetime.now().isoformat(timespec="seconds")
         self._elapsed = self._seconds()
         try:
@@ -425,14 +429,18 @@ class ImozuruTracer:
 
     def documents(self) -> List[Dict[str, Any]]:
         """The saved originals: [{"title", "url", "text", "file", ...}].
-        ``file`` is relative to the run folder ("sources/001-example-com.md")."""
+        ``file`` is relative to the run folder ("sources/001-example-com.md").
+        The text is exactly what is in the file (at most MAX_SOURCE_CHARS)."""
         docs: List[Dict[str, Any]] = []
-        for src in self.state.sources:
+        seen: set = set()
+        for src in self.state.sources[:MAX_SOURCES_CAP]:
             path = self._source_path(src.file)
-            if path is None or not path.is_file():
+            if path is None or src.file in seen or not path.is_file():
                 continue
+            seen.add(src.file)
             try:
-                text = path.read_text(encoding="utf-8", errors="replace")
+                with open(path, "r", encoding="utf-8", errors="replace", newline="") as handle:
+                    text = handle.read(MAX_SOURCE_CHARS)
             except OSError:
                 continue
             if not text.strip():
@@ -448,6 +456,7 @@ class ImozuruTracer:
             "stop_reason": self.state.stop_reason,
             "stop_code": self.state.stop_code,
             "rounds": self.state.rounds,
+            "rounds_finished": self._rounds_finished,
             "searches": self.searches,
             "fetches": self.fetches,
             "llm_calls": self.llm_calls,
@@ -458,6 +467,7 @@ class ImozuruTracer:
             "folder_name": self.out_dir.name,
             "files": {"map": "map.md", "locations": "locations.md", "log": "log.md"},
             "refused": self.refused,
+            "unresolved": self.unresolved,
             "fetch_failures": self.fetch_failures,
             "quotes_dropped": self.quotes_dropped,
             "elapsed_seconds": round(self._elapsed, 1),
@@ -469,57 +479,83 @@ class ImozuruTracer:
 
     @classmethod
     def load(cls, out_dir: Path) -> Optional["ImozuruTracer"]:
-        """Reload a FINISHED run from state.json (no network, no LLM).
+        """Reload a FINISHED run from state.json (no network, no LLM, no DNS).
         Returns None when there is no finished run in ``out_dir`` — also for
-        a run that was cancelled or ended with an internal error
-        (state.json: "done": false, "status": "cancelled" / "error")."""
+        a run that was cancelled, failed, or stopped before round 1 had
+        finished (state.json: "done": false).
+
+        state.json is read as untrusted data: a source is kept only when
+        its file name is one the tracer writes and its URL is plain
+        http(s) without credentials (and not a private address literal);
+        repeated files are dropped and the list is cut at the limits."""
         try:
-            data = json.loads((Path(out_dir) / "state.json").read_text(encoding="utf-8"))
+            path = Path(out_dir) / "state.json"
+            if path.stat().st_size > MAX_STATE_BYTES:
+                return None
+            data = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(data, dict) or data.get("done") is not True:
                 return None
-            if (data.get("state") or {}).get("stop_code") in (STOP_CANCELLED, STOP_ERROR):
+            if data.get("status", "finished") != "finished":
                 return None
-            raw_limits = data.get("limits") or {}
+            raw = data.get("state")
+            if not isinstance(raw, dict) or raw.get("stop_code") in _NOT_DONE_CODES:
+                return None
+            raw_limits = data.get("limits") if isinstance(data.get("limits"), dict) else {}
             limits = ImozuruLimits(**{k: raw_limits[k] for k in
                                       ("max_rounds", "max_sources", "max_seconds", "chunks_per_section")
                                       if k in raw_limits})
             tracer = cls(None, None, Path(out_dir), limits)
-            raw = data.get("state") or {}
-            state = ImozuruState(rounds=int(raw.get("rounds", 0)),
-                                 stop_reason=str(raw.get("stop_reason", "")),
-                                 stop_code=str(raw.get("stop_code", "")))
-            for p in raw.get("points") or []:
+            state = ImozuruState(rounds=_clamp(raw.get("rounds"), 0, MAX_ROUNDS_CAP, 0),
+                                 stop_reason=_one_line(raw.get("stop_reason"), 600),
+                                 stop_code=_one_line(raw.get("stop_code"), 40))
+            files: set = set()
+            for s in _dicts(raw.get("sources")):
+                name, url = s.get("file"), s.get("url")
+                if (not isinstance(name, str) or not _SOURCE_NAME.match(name) or name in files
+                        or not check_http_url_syntax(url)[0] or len(state.sources) >= limits.max_sources):
+                    continue
+                files.add(name)
+                state.sources.append(Source(file=name, url=url.strip(), title=_text(s.get("title"), 200),
+                                            round=_clamp(s.get("round"), 0, MAX_ROUNDS_CAP, 0),
+                                            move=_text(s.get("move"), 40),
+                                            chars=_clamp(s.get("chars"), 0, MAX_SOURCE_CHARS, 0)))
+            for p in _dicts(raw.get("points"))[:MAX_POINTS]:
                 loc = p.get("location")
-                location = (Location(file=str(loc["file"]), line=int(loc["line"]),
-                                     quote=str(loc["quote"]), verified=bool(loc.get("verified")))
-                            if isinstance(loc, dict) else None)
-                state.points.append(Point(id=str(p["id"]), text=str(p["text"]),
-                                          keywords=[str(k) for k in p.get("keywords") or []],
+                location = None
+                if (isinstance(loc, dict) and loc.get("file") in files and type(loc.get("line")) is int
+                        and isinstance(loc.get("quote"), str)):
+                    location = Location(file=loc["file"], line=loc["line"],
+                                        quote=_one_line(loc["quote"], MAX_QUOTE_CHARS),
+                                        verified=loc.get("verified") is True)
+                state.points.append(Point(id=_text(p.get("id"), 8), text=_text(p.get("text"), 200),
+                                          keywords=[_text(k, 40) for k in _list(p.get("keywords"))[:8]],
                                           location=location))
             for name in ("terms", "people", "venues"):
-                setattr(state, name, [{str(k): str(v) for k, v in e.items()}
-                                      for e in raw.get(name) or [] if isinstance(e, dict)])
-            for s in raw.get("sources") or []:
-                if not _SOURCE_NAME.match(str(s.get("file", ""))):
+                setattr(state, name, [{key: _text(e.get(key), 300) for key in ("name", "note", "url", "confirmed")}
+                                      for e in _dicts(raw.get(name))[:30]])
+            for item in _dicts(raw.get("leads"))[:MAX_LEADS]:
+                if not check_http_url_syntax(item.get("url"))[0]:
                     continue
-                state.sources.append(Source(file=str(s["file"]), url=str(s.get("url", "")),
-                                            title=str(s.get("title", "")), round=int(s.get("round", 0)),
-                                            move=str(s.get("move", "")), chars=int(s.get("chars", 0))))
-            lead_fields = set(Lead.__dataclass_fields__)
-            for lead in raw.get("leads") or []:
-                if isinstance(lead, dict):
-                    state.leads.append(Lead(**{k: v for k, v in lead.items() if k in lead_fields}))
+                state.leads.append(Lead(
+                    url=item["url"].strip(), query=_text(item.get("query"), 200), move=_text(item.get("move"), 40),
+                    round=_clamp(item.get("round"), 0, MAX_ROUNDS_CAP, 0), why=_text(item.get("why"), 160),
+                    title=_text(item.get("title"), 200), snippet=_text(item.get("snippet"), 300),
+                    status=_text(item.get("status"), 20) or "open", reason=_text(item.get("reason"), 200),
+                    mentions=_clamp(item.get("mentions"), 0, 10_000, 1),
+                    approaches=[_text(a, 30) for a in _list(item.get("approaches"))[:4]],
+                    canonical=item.get("canonical") is True))
             tracer.state = state
-            counters = data.get("counters") or {}
-            tracer.searches = int(counters.get("searches", 0))
-            tracer.fetches = int(counters.get("fetches", 0))
-            tracer.llm_calls = int(counters.get("llm_calls", 0))
-            tracer.refused = int(counters.get("refused", 0))
-            tracer.fetch_failures = int(counters.get("fetch_failures", 0))
-            tracer.quotes_dropped = int(counters.get("quotes_dropped", 0))
-            tracer._elapsed = float(counters.get("elapsed_seconds", 0.0))
-            tracer.query = str(data.get("query", ""))
-            tracer.requirements = str(data.get("requirements", ""))
+            counters = data.get("counters") if isinstance(data.get("counters"), dict) else {}
+            for name in ("searches", "fetches", "llm_calls", "refused", "unresolved", "fetch_failures",
+                         "quotes_dropped"):
+                setattr(tracer, name, _clamp(counters.get(name), 0, 10**6, 0))
+            try:
+                tracer._elapsed = max(0.0, float(counters.get("elapsed_seconds", 0.0)))
+            except (TypeError, ValueError):
+                tracer._elapsed = 0.0
+            tracer._rounds_finished = tracer._current_round = state.rounds
+            tracer.query = _one_line(data.get("query"), 2000)
+            tracer.requirements = str(data.get("requirements") or "")[:4000]
             tracer.loaded = True
             return tracer
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -535,8 +571,13 @@ class ImozuruTracer:
         self.fetches = 0
         self.llm_calls = 0
         self.refused = 0
+        self.unresolved = 0
         self.fetch_failures = 0
         self.quotes_dropped = 0
+        self._rounds_finished = 0
+        self._current_round = 0
+        self._notes_logged: set = set()
+        self._round_info: Dict[str, Any] = {}
         self.loaded = False
         self._skipped = ""
         self._elapsed = 0.0
@@ -601,9 +642,18 @@ class ImozuruTracer:
 
     def _halt_text(self, code: str) -> str:
         if code == STOP_CANCELLED:
-            return f"利用者の操作で中止した（{self.state.rounds}周まで終了。{self._progress_text()}）"
-        note = "" if self.state.rounds >= 1 else "1周目が終わる前に上限へ着いた。"
+            return f"利用者の操作で中止した（{self._rounds_finished}周まで終了。{self._progress_text()}）"
+        note = "" if self._rounds_finished >= 1 else "1周目が終わる前に上限へ着いた。"
         return f"約束で打ち切った（時間の上限）。{note}{self._progress_text()}"
+
+    def _remaining(self) -> float:
+        """Seconds left in the run's time budget (at least one)."""
+        return max(1.0, float(self.limits.max_seconds) - self._seconds())
+
+    def _note_once(self, key: str, line: str) -> None:
+        if key not in self._notes_logged:
+            self._notes_logged.add(key)
+            self._log(line)
 
     def _set_stop(self, code: str, text: str) -> None:
         self.state.stop_code = code
@@ -626,7 +676,8 @@ class ImozuruTracer:
         self._guard()
         self.llm_calls += 1
         try:
-            response = self.llm.generate(prompt, system_prompt=SYSTEM_PROMPT)
+            extra = {"timeout": self._remaining()} if _accepts(self.llm.generate, "timeout") else {}
+            response = self.llm.generate(prompt, system_prompt=SYSTEM_PROMPT, **extra)
             content = getattr(response, "content", "") or ""
         except RunCancelled:
             raise
@@ -657,13 +708,14 @@ class ImozuruTracer:
         hits: List[Dict[str, str]] = []
         error = ""
         try:
-            results = self.search.search(query, max_results=RESULTS_PER_SEARCH) or []
+            extra = {"timeout": self._remaining()} if _accepts(self.search.search, "timeout") else {}
+            results = self.search.search(query, max_results=RESULTS_PER_SEARCH, **extra) or []
         except RunCancelled:
             raise
         except Exception as exc:  # noqa: BLE001
             results = []
             error = f"{type(exc).__name__}: {_one_line(exc, 160)}"
-        for result in list(results)[:RESULTS_PER_SEARCH]:
+        for result in _list(results if isinstance(results, list) else list(results or []))[:RESULTS_PER_SEARCH]:
             url = str(_field(result, "url") or "").strip()
             if not _valid_url(url):
                 continue
@@ -765,6 +817,8 @@ class ImozuruTracer:
         lead.reason = reason
         if status == "refused":
             self.refused += 1
+        elif status == "unresolved":
+            self.unresolved += 1
         else:
             self.fetch_failures += 1
         record = {"url": lead.url, "status": "FAIL", "reason": reason, "round": rnd,
@@ -775,27 +829,61 @@ class ImozuruTracer:
         self._unreached.append((lead.url, reason))
         self._log(f"  - 取得できなかった: {_one_line(lead.url, 200)} — {reason}")
 
+    def _fetch_kwargs(self) -> Dict[str, Any]:
+        """Keywords for the client's get_page_content: the redirect check
+        and a per-call timeout, when its signature takes them (a ``**kwargs``
+        catch-all counts: the tool's wrappers forward what they are given)."""
+        getter = self.search.get_page_content
+        kwargs: Dict[str, Any] = {}
+        if _accepts(getter, "url_check", loose=True):
+            kwargs["url_check"] = is_public_http_url
+        else:
+            self._note_once("no-url-check", "  - 注意: この取得クライアントは転送先を1つずつ確かめる仕組み（url_check）に"
+                                            "対応していないため、転送の途中の宛先は確かめられない（取得後に最後の宛先だけ確かめる）")
+        if _accepts(getter, "timeout", loose=True):
+            own = getattr(self.search, "timeout", None)
+            budget = self._remaining()
+            if isinstance(own, (int, float)) and not isinstance(own, bool) and own > 0:
+                budget = min(budget, float(own))
+            kwargs["timeout"] = budget
+        return kwargs
+
     def _fetch_and_save(self, lead: Lead, rnd: int) -> Optional[Source]:
         """Fetch one lead and save its text. Returns the Source or None."""
+        self._round_info["attempted"] = self._round_info.get("attempted", 0) + 1
         ok, why = check_public_http_url(lead.url)
+        if not ok and why == UNRESOLVED:
+            self._round_info["unresolved"] = self._round_info.get("unresolved", 0) + 1
+            self._fail(lead, rnd, "unresolved", "この環境では名前を解決できず、宛先が公開のものか確かめられないため取得しなかった")
+            return None
         if not ok:
             self._fail(lead, rnd, "refused", f"安全のため取得しなかった（{why}）")
             return None
         self._guard()
         self.fetches += 1
         self._emit(f"{rnd}周目 原文を取得中（{self.fetches}/{self.limits.max_fetches}）")
+        kwargs = self._fetch_kwargs()
         try:
-            page = self.search.get_page_content(lead.url)
+            page = self.search.get_page_content(lead.url, **kwargs)
         except RunCancelled:
             raise
         except Exception as exc:  # noqa: BLE001
             self._fail(lead, rnd, "failed", f"取得エラー（{type(exc).__name__}: {_one_line(exc, 120)}）")
             return None
-        meta = _field(page, "metadata") or {}
-        if isinstance(meta, dict) and meta.get("error"):
+        meta = _field(page, "metadata")
+        meta = meta if isinstance(meta, dict) else {}
+        if meta.get("url_check") == "refused":
+            target = _text(meta.get("refused_url"), 300)
+            self._fail(lead, rnd, "refused", "転送先が公開の宛先ではないため取得を止めた（転送の途中で確認）", target)
+            return None
+        if meta.get("error"):
             self._fail(lead, rnd, "failed", f"取得エラー（{_one_line(meta.get('error'), 120)}）")
             return None
-        final = str(_field(page, "url") or lead.url).strip() or lead.url
+        if "url_check" in kwargs and meta.get("url_check") != "applied" and not meta.get("cached"):
+            self._note_once("url-check-unconfirmed", "  - 注意: 取得クライアントが転送先を確かめたという印を返さなかった"
+                                                     "（転送の途中の宛先は確かめられていない可能性がある。最後の宛先は確かめる）")
+        final = _field(page, "url")
+        final = final.strip() if isinstance(final, str) and final.strip() else lead.url
         if url_key(final) != url_key(lead.url):
             ok, why = check_public_http_url(final)
             if not ok:
@@ -810,7 +898,9 @@ class ImozuruTracer:
                                     "file": f"sources/{self._saved_keys[final_key]}"})
             return None
         text = _field(page, "text_content")
-        text = text if isinstance(text, str) else ""
+        # line ends are normalised ONCE, here: the saved file, the prompt, the
+        # quote check and documents() all see the same lines
+        text = normalise_newlines(text) if isinstance(text, str) else ""
         if len(text.strip()) < MIN_CHARS:
             self._fail(lead, rnd, "failed", f"本文が短すぎる（{len(text.strip())} 字）", final)
             return None
@@ -824,10 +914,13 @@ class ImozuruTracer:
         try:
             with open(path, "w", encoding="utf-8", errors="replace", newline="") as handle:
                 handle.write(text)
+            # what the file really holds (an unencodable character was replaced on write)
+            with open(path, "r", encoding="utf-8", errors="replace", newline="") as handle:
+                text = handle.read()
         except OSError as exc:
             self._fail(lead, rnd, "failed", f"保存できなかった（{type(exc).__name__}）", final)
             return None
-        title = _one_line(_field(page, "title"), 200) or lead.title or final
+        title = _text(_field(page, "title"), 200) or lead.title or final
         source = Source(file=name, url=final, title=title, round=rnd, move=lead.move, chars=len(text))
         self.state.sources.append(source)
         self._saved_keys[final_key] = name
@@ -835,8 +928,7 @@ class ImozuruTracer:
         self._seen.add(final_key)
         self._lines_cache[name] = text.split("\n")
         links = _field(page, "links")
-        self._links[name] = [link for link in (links if isinstance(links, list) else [])
-                             if isinstance(link, dict)][:50]
+        self._links[name] = _dicts(links)[:50]
         lead.status = "saved"
         record = {"url": lead.url, "status": "OK", "file": f"sources/{name}", "chars": len(text),
                   "round": rnd, "via": "search-client", "resolved_url": final}
@@ -859,7 +951,7 @@ class ImozuruTracer:
         (at most 2 per source)."""
         found: List[Tuple[str, str]] = []
         for link in self._links.get(source.file, []):
-            found.append((str(link.get("url") or ""), _one_line(link.get("text"), 100)))
+            found.append((_text(link.get("url"), 2000), _text(link.get("text"), 100)))
         text = "\n".join(self._lines_cache.get(source.file, []))
         for match in list(_URL_IN_TEXT.finditer(text))[:30]:
             found.append((match.group(0).rstrip(".,;:、。"), ""))
@@ -893,39 +985,40 @@ class ImozuruTracer:
 
     def _round_queries(self, saved: List[Source]) -> List[Tuple[str, str, str]]:
         """Up to SEARCHES_PER_ROUND (query, approach, move) for this round,
-        alternating the two approaches."""
+        alternating the two approaches. Every piece of text that came from
+        the Web or from the LLM goes through ``query_text`` (no search
+        operators, no quotation marks); the operators in the queries below
+        are the tracer's own."""
+        first = query_text(self._first_queries[0] if self._first_queries else self.query, 60)
         anchor = ""
         for entry in self.state.terms:
-            anchor = entry["name"]
+            anchor = query_text(entry["name"], 60)
             if entry.get("confirmed"):
                 break
-        anchor = anchor or (self._first_queries[0] if self._first_queries else self.query)
+        anchor = anchor or first
         chain: List[Tuple[str, str, str]] = []
         # forward: who mentions this original? Approximation — a search for the
         # quoted title that leaves out the source's own host.
         for source in saved or self.state.sources[-1:]:
-            title = _one_line(source.title, 80).replace('"', " ").strip()
+            title = query_text(source.title, 80)
             host = _host(source.url)
-            if title and host and title != source.url:
+            if title and host and not title.lower().startswith(("http:", "https:")):
                 chain.append((f'"{title}" -site:{host}', APPROACH_CHAIN, MOVE_FORWARD))
         for person in self.state.people:
-            name = person["name"].replace('"', " ").strip()
+            name = query_text(person["name"], 60)
             if name:
                 chain.append((f'"{name}" {anchor}', APPROACH_CHAIN, MOVE_AUTHOR))
         words: List[Tuple[str, str, str]] = []
-        terms = [e["name"] for e in self.state.terms]
+        terms = [t for t in (query_text(e["name"], 60) for e in self.state.terms) if t]
         for i, term in enumerate(reversed(terms)):      # newest terms first
-            other = self._first_queries[0] if self._first_queries else self.query
-            words.append((f"{term} {_one_line(other, 60)}" if i % 2 == 0 else f'"{term}"',
-                          APPROACH_WORDS, MOVE_REQUERY))
+            words.append((f"{term} {first}" if i % 2 == 0 else f'"{term}"', APPROACH_WORDS, MOVE_REQUERY))
         for venue in self.state.venues:
             host = _host(venue.get("url", ""))
-            if host:
+            if host and re.fullmatch(r"[a-z0-9.-]+", host):
                 words.append((f"site:{host} {anchor}", APPROACH_WORDS, MOVE_VENUE))
         chain = [q for q in chain if q[0] not in self._queried]
         words = [q for q in words if q[0] not in self._queried]
         # one forward, one author, then fill; one re-query, one venue, then fill
-        chain.sort(key=lambda q: 0 if q[2] == MOVE_FORWARD else 1)
         chain = self._interleave(chain, MOVE_FORWARD, MOVE_AUTHOR)
         words = self._interleave(words, MOVE_REQUERY, MOVE_VENUE)
         out: List[Tuple[str, str, str]] = []
@@ -951,32 +1044,31 @@ class ImozuruTracer:
     # ---- map bookkeeping --------------------------------------------------
 
     def _refresh_confirmed(self) -> None:
-        """An entry stays （未確認） until a saved original contains its name."""
+        """An entry stays （未確認） until a saved original contains its name
+        (``name_in_text``: word boundaries and a minimum length)."""
         texts = [(src.file, "\n".join(self._lines_cache.get(src.file, [])).lower())
                  for src in self.state.sources]
         for entries in (self.state.terms, self.state.people, self.state.venues):
             for entry in entries:
                 if entry.get("confirmed"):
                     continue
-                name = entry.get("name", "").lower()
-                if len(name) < 2:
-                    continue
                 for file, text in texts:
-                    if name in text:
+                    if name_in_text(entry.get("name", ""), text):
                         entry["confirmed"] = file
                         break
 
     def _add_entry(self, entries: List[Dict[str, str]], name: Any, note: Any = "", url: str = "",
                    limit: int = 30) -> bool:
-        name = _one_line(name, 80)
+        name = _text(name, 80)
         if len(name) < 2 or len(entries) >= limit:
             return False
-        # a name is a word or a person, never an address the LLM would like visited
-        if "://" in name or name.lower().startswith(("www.", "site:")) or not re.search(r"\w", name):
+        # a name is a word or a person: never an address, never a search operator
+        if ("://" in name or name.lower().startswith("www.") or _SEARCH_OPERATOR.search(name)
+                or not re.search(r"\w", name)):
             return False
         if any(e["name"].lower() == name.lower() for e in entries):
             return False
-        entries.append({"name": name, "note": _one_line(note, 120), "url": url, "confirmed": ""})
+        entries.append({"name": name, "note": _text(note, 120), "url": url, "confirmed": ""})
         return True
 
     # ---- round 0 ----------------------------------------------------------
@@ -1044,14 +1136,12 @@ class ImozuruTracer:
 
     def _set_points(self, data: Optional[Dict[str, Any]], sections: List[str]) -> None:
         texts: List[Tuple[str, List[str]]] = []
-        for item in (data or {}).get("points") or []:
-            if not isinstance(item, dict):
-                continue
-            text = _one_line(item.get("text"), 160)
+        for item in _dicts((data or {}).get("points")):
+            text = _text(item.get("text"), 160)
             if len(text) < 4 or text == FIRST_POINT or any(text == t for t, _ in texts):
                 continue
-            raw = item.get("keywords") if isinstance(item.get("keywords"), list) else []
-            keywords = [k for k in dict.fromkeys(_one_line(k, 40).lower() for k in raw) if len(k) >= 2][:8]
+            raw = [_text(k, 40).lower() for k in _list(item.get("keywords"))]
+            keywords = [k for k in dict.fromkeys(raw) if len(k) >= 2][:8]
             texts.append((text, keywords or _tokens(text)))
         own = _one_line(self.query, 120)
         if not texts:
@@ -1077,12 +1167,12 @@ class ImozuruTracer:
 
     def _set_approaches(self, data: Optional[Dict[str, Any]]) -> List[Tuple[str, List[str]]]:
         out: List[Tuple[str, List[str]]] = []
-        for item in (data or {}).get("approaches") or []:
-            if not isinstance(item, dict) or len(out) >= 2:
-                continue
-            raw = item.get("queries") if isinstance(item.get("queries"), list) else []
-            queries = [q for q in dict.fromkeys(_one_line(q, 200) for q in raw) if q]
-            name = _one_line(item.get("name"), 30)
+        for item in _dicts((data or {}).get("approaches")):
+            if len(out) >= 2:
+                break
+            raw = [query_text(q, 200) for q in _list(item.get("queries"))]
+            queries = [q for q in dict.fromkeys(raw) if q]
+            name = _text(item.get("name"), 30)
             if queries and name and name not in [n for n, _ in out]:
                 out.append((name, queries[:ROUND0_QUERIES_PER_APPROACH]))
         if len(out) < 2:
@@ -1130,26 +1220,22 @@ class ImozuruTracer:
                 return self._leads[url_key(value)].url if url_key(value) in self._leads else ""
             return ""
 
-        for item in data.get("terms") or []:
-            if isinstance(item, dict):
-                self._add_entry(self.state.terms, item.get("name"), item.get("note"), hit_url(item.get("source")))
-        for item in data.get("people") or []:
-            if isinstance(item, dict):
-                note = "・".join(x for x in (_one_line(item.get("affiliation"), 60),
-                                            _one_line(item.get("work"), 80)) if x)
-                self._add_entry(self.state.people, item.get("name"), note, hit_url(item.get("source")), limit=20)
-        for item in data.get("venues") or []:
-            if isinstance(item, dict):
-                url = hit_url(item.get("source"))
-                if url:
-                    self._add_entry(self.state.venues, item.get("name"), "", url, limit=20)
-        for item in data.get("canonical") or []:
+        for item in _dicts(data.get("terms")):
+            self._add_entry(self.state.terms, item.get("name"), item.get("note"), hit_url(item.get("source")))
+        for item in _dicts(data.get("people")):
+            note = "・".join(x for x in (_text(item.get("affiliation"), 60), _text(item.get("work"), 80)) if x)
+            self._add_entry(self.state.people, item.get("name"), note, hit_url(item.get("source")), limit=20)
+        for item in _dicts(data.get("venues")):
+            url = hit_url(item.get("source"))
+            if url:
+                self._add_entry(self.state.venues, item.get("name"), "", url, limit=20)
+        for item in _list(data.get("canonical")):
             source = item.get("source") if isinstance(item, dict) else item
             url = hit_url(source)
             lead = self._leads.get(url_key(url)) if url else None
             if lead is not None:
                 lead.canonical = True
-                why = _one_line(item.get("why"), 120) if isinstance(item, dict) else ""
+                why = _text(item.get("why"), 120) if isinstance(item, dict) else ""
                 lead.why = f"定番として挙がった{('（' + why + '）') if why else ''}"
 
     # ---- rounds 1..N ------------------------------------------------------
@@ -1158,7 +1244,16 @@ class ImozuruTracer:
         self._emit(f"{rnd}周目 手がかりをたどる")
         self._log("")
         self._log(f"## {rnd}周目")
-        self._round_info = {"saved": 0, "candidates": 0, "known": 0, "approaches": 0, "moved": False}
+        self._round_info = {"saved": 0, "candidates": 0, "known": 0, "approaches": 0, "moved": False,
+                            "attempted": 0, "unresolved": 0}
+        # "Already in the map" for the saturation count is fixed at the START
+        # of the round: the saved originals and what map.md shows (the URLs
+        # of its entries and the leads it lists). A hit nobody opened and the
+        # map does not show is new, however often a search returned it.
+        known_before = set(self._saved_keys)
+        known_before.update(url_key(e["url"]) for entries in (self.state.terms, self.state.people, self.state.venues)
+                            for e in entries if e.get("url"))
+        known_before.update(url_key(lead.url) for lead in self._open_leads()[:MAP_LEADS_SHOWN])
         saved: List[Source] = []
         round_fetches = 0
         picked = self._pick(self._open_leads(), LEADS_PER_ROUND)
@@ -1203,7 +1298,6 @@ class ImozuruTracer:
                   f"{len(external)} 件、うち {followed} 件を保存。「{MOVE_NEARBY}」: 同じサイトの中 {nearby} 件")
         self._refresh_confirmed()
         # the two search approaches of this round
-        known_before = set(self._seen)
         candidates: Dict[str, bool] = {}
         used: Dict[str, int] = {}
         moves: List[str] = []
@@ -1225,9 +1319,9 @@ class ImozuruTracer:
         moved = followed > 0 or MOVE_FORWARD in moves or MOVE_AUTHOR in moves
         if not moved:
             self._log("- たどり（後ろへ・前へ・著者で追う）は1回もできなかった")
-        self._round_info = {"saved": len(saved), "candidates": len(candidates),
-                            "known": sum(1 for known in candidates.values() if known),
-                            "approaches": len(used), "moved": moved}
+        self._round_info.update({"saved": len(saved), "candidates": len(candidates),
+                                 "known": sum(1 for known in candidates.values() if known),
+                                 "approaches": len(used), "moved": moved})
         self._locate(rnd, saved)
         self._refresh_confirmed()
 
@@ -1467,7 +1561,7 @@ class ImozuruTracer:
             lines.append(f"| {_cell(src.title)} | sources/{src.file} | {_cell(src.url, 300)} | "
                          f"{src.round}周・{_cell(src.move, 40)} |")
         lines += ["", "## 次の手がかり"]
-        open_leads = self._open_leads()[:15]
+        open_leads = self._open_leads()[:MAP_LEADS_SHOWN]
         for lead in open_leads:
             both = "2つの探し方の両方で挙がった" if len(lead.approaches) >= 2 else ""
             why = "・".join(x for x in (lead.move, both or _one_line(lead.why, 120),
