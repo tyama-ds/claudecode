@@ -1,6 +1,7 @@
 """
-Stage-1 chart forms (enhanced style only): which data may be drawn as a
-donut, a slope chart, ridge bands or a line over sub-year periods.
+The new chart forms (enhanced style only): which data may be drawn as a
+donut, a slope chart, ridge bands or a line over sub-year periods
+(stage 1), as a scatter of two measures or a heatmap (stage 2).
 
 The program decides, never the LLM: every gate is a pure function over
 one chapter's data (``SectionCatalog.to_data(extended=True)``) and
@@ -18,16 +19,27 @@ from math import gcd, isfinite
 from typing import Any, Dict, List, Optional, Tuple
 
 STAGE1_FORMS = ("donut", "slope", "ridge", "line_period")
+STAGE2_FORMS = ("scatter", "heatmap")
+NEW_FORMS = STAGE1_FORMS + STAGE2_FORMS
 DONUT_ITEMS = (3, 6)
 DONUT_TOL_MAX = 1.5
 RIDGE_SERIES = (3, 8)
 RIDGE_AUTO_MIN = 5            # a line_xy with this many series may become ridge bands
 SLOPE_SERIES_MAX = 8
 MAX_AXIS = 72                 # periods on one time axis (six years of months)
+SCATTER_POINTS = (4, 15)      # entities with both values
+SCATTER_PARTNERS_MAX = 5      # partners named in a series' hint
+HEATMAP_ROWS = (4, 12)
+HEATMAP_COLS = (3, 24)
+HEATMAP_MIN_FILL = 0.6        # cells with a number / all cells
 
 SLOPE_NOTE = "青＝上昇、赤＝下落、灰＝横ばい"
 SLOPE_XSRC_NOTE = "薄灰＝出典の異なる2時点（増減は判定しない）"
 FISCAL_NOTE = "会計年度ベースの期（暦年とずれる場合あり）"
+SCATTER_DROPPED_NOTE = "片方の値しかない {n} 件は描いていません"
+SCATTER_AGGREGATE_NOTE = "合計・平均・その他の行 {n} 件は描いていません"
+HEATMAP_BASIS_NOTE = "（ ）＝換算・導出・推定・二次"
+HEATMAP_FORECAST_NOTE = "破線の枠＝予測値"
 
 _PERIOD = re.compile(r"^((?:19|20)\d{2})(?:Q([1-4])|H([12])|-(0[1-9]|1[0-2]))?$")
 _PER_YEAR = {"annual": 1, "half": 2, "quarter": 4, "month": 12}
@@ -401,27 +413,149 @@ def gate_ridge(data: Any, keys: Any, strict: bool = False) -> Optional[str]:
     return _ridge_rows(rows, strict)
 
 
-def _ridge_rows(rows, strict: bool = False) -> Optional[str]:
-    """gate_ridge without the series count."""
+def _one_metric(rows) -> Tuple[_Time, Optional[str]]:
+    """(the points, None) when the rows are time series of one
+    granularity, metric and unit, one entity each; else the code."""
     t = _Time(rows)
     if not t.ok:
-        return "not_time"
+        return t, "not_time"
     if len(t.grans) != 1:
-        return "mixed_gran"
+        return t, "mixed_gran"
     if not all(d.get("metric_key") for _k, d, _l in rows):
-        return "metric_unknown"
+        return t, "metric_unknown"
     if len({(d.get("metric_key"), d.get("base_unit")) for _k, d, _l in rows}) != 1:
-        return "metric_mixed"
+        return t, "metric_mixed"
     if len(t.units) != 1:
-        return "unit_mixed"
+        return t, "unit_mixed"
     entities = [str(d.get("entity") or "") for _k, d, _l in rows]
     if len(set(entities)) != len(entities):
+        return t, "duplicate_entity"
+    return t, None
+
+
+def _ridge_rows(rows, strict: bool = False) -> Optional[str]:
+    """gate_ridge without the series count."""
+    t, code = _one_metric(rows)
+    return code or _time_tail(t, strict)
+
+
+_AVERAGE_ROW = re.compile(r"平均|中央値|業界全体|average|mean|median")
+
+
+def is_aggregate_label(label: Any) -> bool:
+    """A row that is not one entity among the others: a total, a top-N
+    sum, an average or the source's remainder (合計, 上位3社, 業界平均,
+    その他). Among companies it would be a point no company is, and its
+    size would squeeze the companies into a corner."""
+    name = unicodedata.normalize("NFKC", str(label or "")).strip().lower()
+    return bool(_AGGREGATE_ROW.search(name) or _OTHER_ROW.search(name) or _AVERAGE_ROW.search(name))
+
+
+def _scatter_common(rows) -> List[Any]:
+    """The labels with a number in both series, in the order of the
+    first; totals, averages and remainders are not entities."""
+    (_kx, dx, lx), (_ky, dy, ly) = rows
+    have = {lab for lab, v in zip(ly, dy["values"]) if _num(v)}
+    return [lab for lab, v in zip(lx, dx["values"]) if _num(v) and lab in have and not is_aggregate_label(lab)]
+
+
+def _proportional(xs: List[float], ys: List[float]) -> bool:
+    """Every y is the same multiple of its x: one measure written twice
+    (売上高 in 億円 and in 億ドル, a value and its share of the total)."""
+    pairs = [(x, y) for x, y in zip(xs, ys) if x]
+    if len(pairs) < len(xs) or len(pairs) < 2:
+        return False
+    k = pairs[0][1] / pairs[0][0]
+    return all(abs(y - k * x) <= 5e-3 * max(abs(y), abs(k * x), 1e-12) for x, y in pairs)
+
+
+def _forecast_by_label(d: Dict[str, Any], labels: List[Any]) -> Dict[Any, bool]:
+    sources = d.get("sources") if isinstance(d.get("sources"), list) else []
+    return {lab: bool(isinstance(src, dict) and src.get("forecast"))
+            for lab, src in zip(labels, sources + [None] * len(labels))}
+
+
+@_total
+def gate_scatter(data: Any, keys: Any) -> Optional[str]:
+    """Two comparisons of the same year, of two different measures,
+    with 4-15 entities that have both values: None, else the first
+    failing condition. The first key is the x measure."""
+    rows = _rows(data, keys)
+    if rows is None:
+        return "unresolved"
+    if len(rows) != 2:
+        return "series_count"
+    (_kx, dx, lx), (_ky, dy, ly) = rows
+    if dx.get("kind") != "comparison" or dy.get("kind") != "comparison":
+        return "not_comparison"
+    if dx.get("year") is None or dy.get("year") is None:
+        return "undated"
+    # the year, and the period where the data says it (2024Q1 and 2024Q2
+    # are one year but not one point in time)
+    px, py = dx.get("period"), dy.get("period")
+    if dx["year"] != dy["year"] or (px and py and px != py):
+        return "year_mismatch"
+    # one metric in two units (億円 and 億ドル) is still one measure;
+    # an unknown metric is not known to differ
+    if not dx.get("metric_key") or not dy.get("metric_key") or dx["metric_key"] == dy["metric_key"]:
+        return "same_metric"
+    fx, fy = _forecast_by_label(dx, lx), _forecast_by_label(dy, ly)
+    common = _scatter_common(rows)
+    if any(fx[lab] != fy[lab] for lab in common):
+        return "mixed_forecast"                     # an actual value against a forecast
+    if len(set(lx)) != len(lx) or len(set(ly)) != len(ly):
         return "duplicate_entity"
-    return _time_tail(t, strict)
+    if len(common) < SCATTER_POINTS[0]:
+        return "too_few_common"
+    if len(common) > SCATTER_POINTS[1]:
+        return "too_many"
+    xy = []
+    for d, labels in ((dx, lx), (dy, ly)):
+        at = dict(zip(labels, d["values"]))
+        if len({at[lab] for lab in common}) < 2:
+            return "no_spread"                      # every entity on one line: no second measure
+        xy.append([float(at[lab]) for lab in common])
+    if _proportional(*xy):
+        return "same_metric"                        # the points would lie on one straight line by construction
+    return None
+
+
+@_total
+def gate_heatmap(data: Any, keys: Any, strict: bool = False) -> Optional[str]:
+    """4-12 time series of one metric and unit, one entity each, shown
+    as a grid of 3-24 periods with a number in most cells. ``strict``:
+    no series may have a gap."""
+    rows = _rows(data, keys)
+    if rows is None:
+        return "unresolved"
+    if not HEATMAP_ROWS[0] <= len(rows) <= HEATMAP_ROWS[1]:
+        return "series_count"
+    t, code = _one_metric(rows)
+    if code:
+        return code
+    if any(is_aggregate_label(d.get("entity")) for _k, d, _l in rows):
+        return "aggregate_row"                      # a total among the rows sets the colour scale
+    try:
+        axis = t.axis()
+    except ValueError:
+        return "axis_too_long"
+    # periods that HAVE data (the filled axis may add empty columns)
+    if len(axis) < HEATMAP_COLS[0] or len(t.periods()) < HEATMAP_COLS[0]:
+        return "too_few_periods"
+    if len(axis) > HEATMAP_COLS[1]:
+        return "axis_too_long"
+    filled = sum(len(pts) for pts in t.points)
+    if filled < HEATMAP_MIN_FILL * len(axis) * len(rows) or any(len(pts) < 2 for pts in t.points):
+        return "too_sparse"
+    if t.fiscal_mixed():
+        return "fiscal_mixed"
+    if strict and t.gaps(axis):
+        return "has_gap"
+    return None
 
 
 _GATES = {"donut": gate_donut, "slope": gate_slope, "line_period": gate_line_period,
-          "ridge": gate_ridge}
+          "ridge": gate_ridge, "scatter": gate_scatter, "heatmap": gate_heatmap}
 
 
 # ----------------------------------------------------------------------
@@ -463,13 +597,39 @@ def ridge_groups(data: Any, keys: Any = None) -> List[List[str]]:
     return out
 
 
+def scatter_pairs(data: Any, keys: Any = None) -> List[Tuple[str, str]]:
+    """The pairs of comparison series a scatter may be drawn from (each
+    pair once, in key order; either series may be the x measure)."""
+    listed = [k for k in _series_keys(data, keys) if data[k].get("kind") == "comparison"]
+    return [(a, b) for i, a in enumerate(listed) for b in listed[i + 1:]
+            if gate_scatter(data, [a, b]) is None]
+
+
+def heatmap_groups(data: Any, keys: Any = None) -> List[List[str]]:
+    """The ridge groups (see ridge_groups) whose members, 4-12 of them,
+    pass the heatmap gate together."""
+    out = []
+    for members in ridge_groups(data, keys):
+        members = [k for k in members if not is_aggregate_label(data[k].get("entity"))]
+        if gate_heatmap(data, members) is None:
+            out.append(members)
+    return out
+
+
 def drawable_forms(data: Any, keys: Any = None) -> Dict[str, Dict[str, Any]]:
-    """{series key: {"forms": [...], "ridge_group": "r1"}} — a hint for
-    the prompt (which forms a series fits); validation never reads it.
-    ``keys`` limits the hints (and the ridge groups) to those series."""
+    """{series key: {"forms": [...], "ridge_group": "r1", "scatter_with":
+    [keys]}} — a hint for the prompt (which forms a series fits);
+    validation never reads it. ``keys`` limits the hints (the ridge
+    groups, the scatter partners) to those series. A ``ridge_group``
+    whose series list 'heatmap' is also the set a heatmap is made of."""
     listed = _series_keys(data, keys)
-    group_of = {key: f"r{n}" for n, members in enumerate(ridge_groups(data, listed), 1)
-                for key in members}
+    groups = ridge_groups(data, listed)
+    group_of = {key: f"r{n}" for n, members in enumerate(groups, 1) for key in members}
+    in_heatmap = {key for members in heatmap_groups(data, listed) for key in members}
+    partners: Dict[str, List[str]] = {}
+    for a, b in scatter_pairs(data, listed):
+        partners.setdefault(a, []).append(b)
+        partners.setdefault(b, []).append(a)
     out: Dict[str, Dict[str, Any]] = {}
     for key in listed:
         d = data[key]
@@ -489,22 +649,29 @@ def drawable_forms(data: Any, keys: Any = None) -> Dict[str, Dict[str, Any]]:
                 forms.append("bar")
             if key in group_of:
                 forms.append("ridge")
+            if key in in_heatmap:
+                forms.append("heatmap")
         elif d.get("kind") == "comparison" and points >= 2:
             forms += ["bar", "hbar"]
             if gate_donut(data, [key]) is None:
                 forms.append("donut")
+            if key in partners:
+                forms.append("scatter")
         if points >= 2:
             forms += ["stacked_bar", "stacked_hbar"]
         out[key] = {"forms": forms}
         if key in group_of:
             out[key]["ridge_group"] = group_of[key]
+        if key in partners:
+            out[key]["scatter_with"] = partners[key][:SCATTER_PARTNERS_MAX]
     return out
 
 
 def candidate_counts(data: Any) -> Dict[str, int]:
-    """How many series (ridge: sets of series, see ridge_groups) of a
-    chapter fit each new form."""
-    counts = dict.fromkeys(("donut", "slope", "line_period", "ridge"), 0)
+    """How many series (ridge, heatmap: sets of series, see
+    ridge_groups; scatter: pairs of series) of a chapter fit each new
+    form."""
+    counts = dict.fromkeys(("donut", "slope", "line_period", "ridge", "scatter", "heatmap"), 0)
     for key in _series_keys(data):
         kind = data[key].get("kind")
         if kind == "comparison":
@@ -513,6 +680,8 @@ def candidate_counts(data: Any) -> Dict[str, int]:
             counts["slope"] += gate_slope(data, [key]) is None
             counts["line_period"] += gate_line_period(data, [key]) is None
     counts["ridge"] = len(ridge_groups(data))
+    counts["scatter"] = len(scatter_pairs(data))
+    counts["heatmap"] = len(heatmap_groups(data))
     return counts
 
 
@@ -565,10 +734,20 @@ def _choose(requested: Any, keys: Any, data: Any, has_highlight: bool,
             line = "line_xy"
         elif requested == "ridge" and code == "series_count" and len(keys) < RIDGE_SERIES[0]:
             line = _line_fallback(data, keys)
+        elif requested == "ridge" and code == "series_count" and gate_heatmap(data, keys) is None:
+            return "heatmap", "many_series", None   # 9-12 bands: a grid instead
+        elif requested == "heatmap" and code == "series_count" and len(keys) < HEATMAP_ROWS[0]:
+            if len(keys) < RIDGE_SERIES[0]:
+                line = _line_fallback(data, keys)
+            elif gate_ridge(data, keys) is None:
+                return "ridge", "heatmap_unfit:series_count", None
         if line:
             return line, f"{requested}_unfit:{code}", None
         return requested, None, code
     if requested == "line_xy":
+        # more than 8 lines cannot be drawn, whatever the panel is about
+        if len(keys) > RIDGE_SERIES[1] and gate_heatmap(data, keys) is None:
+            return "heatmap", "many_series", None
         if gate_slope(data, keys) is None:
             return "slope", "two_periods", None
         if (len(keys) >= RIDGE_AUTO_MIN and gate_ridge(data, keys, strict=True) is None
@@ -577,9 +756,15 @@ def _choose(requested: Any, keys: Any, data: Any, has_highlight: bool,
             return "ridge", "many_series", None
         if gate_line_period(data, keys) is None:
             return "line_period", "subyear_labels", None
-    elif requested in ("bar", "hbar", "stacked_hbar"):
+    elif requested in ("bar", "hbar", "stacked_bar", "stacked_hbar"):
+        # two measures in two units have no common bar axis (rejected
+        # before): where each entity stands on both
+        if (len(keys) == 2 and len({str(data[k].get("unit") or "") for k in keys}) == 2
+                and gate_scatter(data, keys) is None):
+            return "scatter", "two_measures", None
         # a ring nobody asked for needs the source's own sign of one whole
-        if len(keys) == 1 and not has_highlight and gate_donut(data, keys, strict=True) is None:
+        if (requested != "stacked_bar" and len(keys) == 1 and not has_highlight
+                and gate_donut(data, keys, strict=True) is None):
             return "donut", "composition_100", None
     return keep
 
@@ -589,9 +774,11 @@ def choose_form(requested: Any, keys: Any, data: Any, has_highlight: bool = Fals
     """(final form, why it replaces the requested one, failing gate code).
 
     A new form whose gate fails falls back to the form that still shows
-    the data (donut → hbar, slope / ridge → a line) or, when there is
-    none, fails with the gate's code. An old form is replaced only where
-    the data has the new form's exact shape. Unresolved keys and unknown
+    the data (donut → hbar, slope / ridge / heatmap → a line, a heatmap
+    of 3 series → ridge) or, when there is none (always so for a
+    scatter), fails with the gate's code. An old form is replaced only
+    where the data has the new form's exact shape; bars of two measures
+    in two units become a scatter, and 9-12 lines or bands a heatmap. Unresolved keys and unknown
     forms come back unchanged (resolve / validate report those).
 
     ``text`` (title, caption and judgment) and ``emphasis`` (the key of

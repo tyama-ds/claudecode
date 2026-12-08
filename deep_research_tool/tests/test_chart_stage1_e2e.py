@@ -339,9 +339,9 @@ class TestRecording:
 
     def test_census_counts_what_the_gates_count(self, run):
         r = run(AUTO)
-        want = {"donut": 1, "slope": 2, "line_period": 2, "ridge": 1}
+        want = {"donut": 1, "slope": 2, "line_period": 2, "ridge": 1, "scatter": 0, "heatmap": 1}
         assert r.ch["candidates"] == chart_census.census_stage1(r.data) == forms.candidate_counts(r.data) == want
-        assert set(want) == set(STAGE1_FORMS)
+        assert set(want) == set(forms.NEW_FORMS)
         # the file is the extended catalog the validator read
         assert all({"metric_key", "base_unit", "fiscal"} <= set(s) for s in r.data.values()
                    if isinstance(s, dict) and "values" in s)
@@ -418,7 +418,7 @@ class TestSwitchedOff:
         # every series the off run wrote is in the on run under the same key
         for k, v in off.data.items():
             w = on.data[k]
-            assert v == ({kk: vv for kk, vv in w.items() if kk not in ("metric_key", "base_unit", "fiscal")}
+            assert v == ({kk: vv for kk, vv in w.items() if kk not in ("metric_key", "base_unit", "fiscal", "period")}
                          if isinstance(w, dict) else w), k
         assert [f.caption for f in on.figs] == [f.caption for f in off.figs]
         assert [f.chart_data for f in on.figs] == [f.chart_data for f in off.figs]
@@ -440,7 +440,7 @@ class TestParity:
     def test_form_tuples(self):
         assert RP._STAGE1_FORMS == RH._STAGE1_FORMS == forms.STAGE1_FORMS == STAGE1_FORMS
         assert RP._DRAWN_FORMS == RH._DRAWN_FORMS == spec.FORMS
-        assert spec.FORMS_BY_STYLE == {"classic": spec.FORMS, "enhanced": spec.FORMS + forms.STAGE1_FORMS}
+        assert spec.FORMS_BY_STYLE == {"classic": spec.FORMS, "enhanced": spec.FORMS + forms.NEW_FORMS}
         js = (HERE / "prelude_forms.js").read_text(encoding="utf-8")
         for form in forms.STAGE1_FORMS:
             assert f"'{form}'" in js, form

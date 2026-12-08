@@ -2,7 +2,7 @@
 HTML renderer: one self-contained page (Chart.js 4.4.1 embedded from
 ``vendor/chart.umd.js``, no network, no LLM-written script) drawing the
 resolved panels with the fixed rules in ``prelude.js`` (and, for the
-stage-1 forms, ``prelude_forms.js``).
+stage-1 and stage-2 forms, ``prelude_forms.js``).
 """
 
 from __future__ import annotations
@@ -33,13 +33,20 @@ def kpi_card(k: Dict[str, Any]) -> str:
 _DRAWN_FORMS = ("bar", "hbar", "stacked_bar", "stacked_hbar", "line_xy")
 # the forms prelude_forms.js draws (enhanced only; the spec decides the form)
 _STAGE1_FORMS = ("donut", "slope", "ridge", "line_period")
+# stage 2: scatter is a canvas chart, heatmap is a table built in the page
+_STAGE2_FORMS = ("scatter", "heatmap")
+_NEW_FORMS = _STAGE1_FORMS + _STAGE2_FORMS
+# what the spec decided for a stage-2 panel (passed through to the script)
+_STAGE2_KEYS = {"scatter": ("x_title", "y_title", "x_unit", "y_unit", "x_range", "emphasis"),
+                "heatmap": ("v_range", "diverging", "decimals")}
+_SCATTER_HEIGHT = 340
 
 
 def _drawn_form(p: Dict[str, Any]) -> str:
     """The form the PNG was drawn in (enhanced turns a crowded bar chart into
     horizontal bars: form_rendered), so the page and the report agree."""
     form = p.get("form_rendered") or p.get("form", "bar")
-    if form not in _DRAWN_FORMS + _STAGE1_FORMS:
+    if form not in _DRAWN_FORMS + _NEW_FORMS:
         raise ValueError(f"{p.get('id')}: この形式は描画できません（{form!r}）")
     return form
 
@@ -52,6 +59,29 @@ def panel_html(p: Dict[str, Any]) -> str:
     if form in _STAGE1_FORMS:
         default_h = {"donut": 280, "slope": 300, "line_period": 280}.get(
             form, max(260, 84 * len(p.get("series") or []) + 60))
+    if form == "heatmap":
+        # a table, not a canvas: it takes the height its rows need and
+        # scrolls sideways inside the panel when the periods do not fit
+        return (f'<section class="panel"><p class="lb">{e(str(p.get("title", "")))}</p>'
+                f'<div class="lg" id="lg_{e(str(p["id"]))}"></div>'
+                f'<div class="hm" id="hm_{e(str(p["id"]))}"></div>'
+                f'<p class="cap">{e(str(p.get("caption", "")))}</p>'
+                f'<p class="jd">{e(str(p.get("judgment", "")))}</p></section>')
+    if form == "scatter":
+        # the axis titles are text outside the canvas (the y title above the
+        # plot at the left, the x title below it at the right, as in the PNG):
+        # a long title wraps and is never cut, and keeps its unit
+        h = max(_px(p.get("height"), _SCATTER_HEIGHT), _SCATTER_HEIGHT)
+        style = "font-size:12px;line-height:1.4;color:var(--text-secondary);overflow-wrap:anywhere;margin:"
+        yt, xt = _axis_title(p.get("y_title"), p.get("y_unit")), _axis_title(p.get("x_title"), p.get("x_unit"))
+        return (f'<section class="panel"><p class="lb">{e(str(p.get("title", "")))}</p>'
+                f'<div class="lg" id="lg_{e(str(p["id"]))}"></div>'
+                + (f'<p id="yt_{e(str(p["id"]))}" style="{style}0 0 4px">{e(yt)}</p>' if yt else "")
+                + f'<div style="position:relative;width:100%;height:{h}px">'
+                f'<canvas id="cv_{e(str(p["id"]))}" role="img" aria-label="{e(str(p.get("title", "")))}"></canvas></div>'
+                + (f'<p id="xt_{e(str(p["id"]))}" style="{style}2px 0 0;text-align:right">{e(xt)}</p>' if xt else "")
+                + f'<p class="cap">{e(str(p.get("caption", "")))}</p>'
+                f'<p class="jd">{e(str(p.get("judgment", "")))}</p></section>')
     h = _px(p.get("height"), default_h)
     if form in _STAGE1_FORMS:
         # these forms need their room (bands, end labels): never below the default
@@ -66,6 +96,12 @@ def panel_html(p: Dict[str, Any]) -> str:
             f'<canvas id="cv_{e(str(p["id"]))}" role="img" aria-label="{e(str(p.get("title", "")))}"></canvas></div>'
             f'<p class="cap">{e(str(p.get("caption", "")))}</p>'
             f'<p class="jd">{e(str(p.get("judgment", "")))}</p></section>')
+
+
+def _axis_title(title: Any, unit: Any) -> str:
+    """"name（unit）"; either part may be missing."""
+    t = "" if title is None else str(title)
+    return t + (f"（{unit}）" if unit not in (None, "") else "")
 
 
 def _px(value: Any, default: int) -> int:
@@ -102,6 +138,9 @@ def _spec_json_stage1(panels: Sequence[Dict[str, Any]]) -> str:
     for p in panels:
         q = {k: p[k] for k in keep if k in p}
         q["form"] = _drawn_form(p)
+        for k in _STAGE2_KEYS.get(q["form"], ()):
+            if k in p:
+                q[k] = p[k]
         series = []
         for s in (p.get("series") or []):
             t = dict({k: s.get(k) for k in ("name", "role", "values", "basis")},
@@ -140,10 +179,10 @@ def render_html(panels: Sequence[Dict[str, Any]], kpis: Optional[Sequence[Dict[s
     if not chartjs:
         panels_html = ('<p class="empty">Chart.js が同梱されていないため描画できません'
                        '（deep_research_tool/chartkit/vendor/chart.umd.js）。</p>' + panels_html)
-    # the stage-1 forms have their own spec and script, added only when such
+    # the stage-1 and stage-2 forms have their own spec and script, added only when such
     # a panel exists (a page without one is the page it always was)
-    old = [p for p in panels if _drawn_form(p) not in _STAGE1_FORMS]
-    new = [p for p in panels if _drawn_form(p) in _STAGE1_FORMS]
+    old = [p for p in panels if _drawn_form(p) not in _NEW_FORMS]
+    new = [p for p in panels if _drawn_form(p) in _NEW_FORMS]
     if new:
         prelude += "\nconst SPEC1 = " + _spec_json_stage1(new) + ";\n" + _read("prelude_forms.js")
     # one pass: a placeholder-like string inside a title / label is never

@@ -4917,8 +4917,8 @@ Output only the text (no JSON, no heading):"""
         max_total = max(0, int(getattr(rp, "chart_max_total", 0) or 0))
         # classic keeps the v1.5 look; enhanced = the recommended changes
         style = str(getattr(rp, "chart_style", "enhanced") or "enhanced")
-        # the enhanced style's new forms (donut / slope / ridge / line_period);
-        # off = the five forms, made exactly as before
+        # the enhanced style's new forms (donut / slope / ridge / line_period /
+        # scatter / heatmap); off = the five forms, made exactly as before
         new_forms = style == "enhanced" and bool(getattr(rp, "chart_new_forms", True))
         primary = tuple(DEFAULT_PRIMARY_DOMAINS) + tuple(getattr(rp, "chart_primary_domains", None) or [])
         policy = SourcePolicy.for_style(style, primary)
@@ -4955,7 +4955,8 @@ Output only the text (no JSON, no heading):"""
                                         new_forms=new_forms)
             chart_yield["chapters"][str(sid)] = {"catalog": dict(cat.stats)}
             if new_forms:
-                # how many series fit each new form (whatever the LLM picks)
+                # how many series (ridge / heatmap: sets, scatter: pairs) fit
+                # each new form, whatever the LLM picks
                 chart_yield["chapters"][str(sid)]["candidates"] = \
                     chart_forms.candidate_counts(cat.to_data(extended=True))
             if not cat.is_empty():
