@@ -52,4 +52,8 @@ jobs:
             deep_research_tool/tests/test_chart_stage4_forms.py \
             deep_research_tool/tests/test_chart_stage4_png.py \
             deep_research_tool/tests/test_chart_stage4_html.py \
-            deep_research_tool/tests/test_chart_stage4_e2e.py
+            deep_research_tool/tests/test_chart_stage4_e2e.py \
+            deep_research_tool/tests/test_chart_stage5_forms.py \
+            deep_research_tool/tests/test_chart_stage5_png.py \
+            deep_research_tool/tests/test_chart_stage5_html.py \
+            deep_research_tool/tests/test_chart_stage5_e2e.py
