@@ -414,8 +414,12 @@ class TestBothFormsDraw:
         assert [_squeeze(t.get_text()) for t in block.get_texts()] == [_squeeze(n) for n in panel["notes"]]
         rows = [_box(fig, t) for t in block.get_texts()]
         assert all(a.y0 > b.y1 - 1 for a, b in zip(rows, rows[1:]))          # notes[0] on top
+        # (compared text to text: the legends' invisible frames carry padding
+        # whose size depends on the font, and may touch by a pixel or two)
+        lowest_note = min(r.y0 for r in rows)
         for other in fig.legends[:-1]:
-            assert _box(fig, other).y1 <= _box(fig, block).y0 + 2
+            for t in other.get_texts():
+                assert _box(fig, t).y1 <= lowest_note + 1
         assert len(fig.legends) == 2                 # (all four have an encoding key)
 
 
