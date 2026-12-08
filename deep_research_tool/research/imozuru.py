@@ -26,10 +26,12 @@ URL the fetch reports is checked again.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
 import time
+import unicodedata
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -38,7 +40,7 @@ from urllib.parse import urlsplit
 
 from ..utils.cancellation import RunCancelled
 from ..utils.helpers import extract_json_from_response
-from ..utils.url_guard import check_public_http_url
+from ..utils.url_guard import UNRESOLVED, check_http_url_syntax, check_public_http_url, is_public_http_url
 from . import imozuru_quote
 from .cache import canonical_url
 from .url_sources import MIN_CHARS, _SKIP_LINK_SUFFIXES, _host, _same_site
@@ -59,6 +61,7 @@ SATURATION_MIN_CANDIDATES = 5
 MAX_POINTS = 6
 MIN_POINTS = 3
 MAX_LEADS = 400
+MAX_STATE_BYTES = 20_000_000
 MAX_QUOTE_CHARS = 300
 MIN_QUOTE_CHARS = 4
 
@@ -90,6 +93,7 @@ STOP_SATURATED = "saturated"
 STOP_MAX_ROUNDS = "max_rounds"
 STOP_BUDGET = "budget"
 STOP_LEADS = "leads_exhausted"
+STOP_DNS = "dns_unavailable"
 STOP_CANCELLED = "cancelled"
 STOP_ERROR = "error"
 
@@ -97,6 +101,8 @@ _SOURCE_NAME = re.compile(r"^\d{3}-[a-z0-9-]{1,40}\.md$")
 _URL_IN_TEXT = re.compile(r"https?://[^\s<>\"'`|（）「」『』【】\[\]()]+")
 _DOI_IN_TEXT = re.compile(r"\b10\.\d{4,9}/[^\s\"'<>（）「」()\[\]]+")
 _TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9+.#-]{2,}|[゠-ヿー]{3,}|[一-鿿]{2,}")
+_SEARCH_OPERATOR = re.compile(r"(?i)(?:^|(?<=\s))[-+]?[a-z]{2,12}:\S*")
+_QUOTE_CHARS = "\"'`“”„‟«»「」『』"
 _SKIP_LINK_PARTS = ("/share", "intent/", "/login", "/signin", "/signup", "/logout", "/cart")
 
 
@@ -251,6 +257,92 @@ def _field(obj: Any, name: str) -> Any:
     if isinstance(obj, dict):
         return obj.get(name)
     return getattr(obj, name, None)
+
+
+def _list(value: Any) -> List[Any]:
+    """``value`` when it is a list, else an empty list (LLM replies are untyped)."""
+    return value if isinstance(value, list) else []
+
+
+def _dicts(value: Any) -> List[Dict[str, Any]]:
+    return [item for item in _list(value) if isinstance(item, dict)]
+
+
+def _text(value: Any, limit: int = 160) -> str:
+    """One line from a string (numbers allowed); anything else is ""."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return ""
+    return _one_line(value, limit)
+
+
+def query_text(value: Any, limit: int = 120) -> str:
+    """Text that may go into a search query: search operators (site:,
+    -site:, inurl:, …) and quotation marks are removed."""
+    text = _SEARCH_OPERATOR.sub(" ", _text(value, 400))
+    text = text.translate({ord(ch): " " for ch in _QUOTE_CHARS})
+    text = " ".join(part for part in text.split() if part.strip("-+"))
+    return text[:limit].strip()
+
+
+def normalise_newlines(text: str) -> str:
+    """CRLF and lone CR become LF, so that a line number means the same
+    thing in the prompt, in the quote check and for a reader."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _script(ch: str) -> str:
+    if not ch:
+        return ""
+    if ch.isascii():
+        return "ascii" if ch.isalnum() else ""
+    code = ord(ch)
+    if 0x4E00 <= code <= 0x9FFF or 0x3400 <= code <= 0x4DBF or ch == "々":
+        return "kanji"
+    if 0x30A0 <= code <= 0x30FF:
+        return "katakana"
+    if 0x3040 <= code <= 0x309F:
+        return "hiragana"
+    return "other" if ch.isalnum() else ""
+
+
+def name_in_text(name: str, text_lower: str) -> bool:
+    """Does a saved original really contain this name? Careful on purpose:
+    an ASCII name needs 3+ characters and word boundaries ("AI" is not
+    confirmed by "said"); a short CJK name must not be glued to more
+    characters of the same script (田中 is not confirmed by 田中角栄記念館,
+    リサ not by リサイクル). When in doubt the entry stays unconfirmed."""
+    name = (name or "").strip().lower()
+    if len(name) < (3 if name.isascii() else 2):
+        return False
+    short = len(name) <= 3
+    start = 0
+    while True:
+        at = text_lower.find(name, start)
+        if at < 0:
+            return False
+        before = text_lower[at - 1] if at > 0 else ""
+        after = text_lower[at + len(name):at + len(name) + 1]
+        ok = True
+        for edge, neighbour in ((name[0], before), (name[-1], after)):
+            kind = _script(edge)
+            if kind == "ascii":
+                ok = ok and _script(neighbour) != "ascii"
+            elif short and kind in ("kanji", "katakana"):
+                ok = ok and _script(neighbour) != kind
+        if ok:
+            return True
+        start = at + 1
+
+
+def _accepts(func: Any, name: str, loose: bool = False) -> bool:
+    """Does ``func`` take the keyword ``name``? With ``loose`` a ``**kwargs``
+    catch-all counts too."""
+    try:
+        params = inspect.signature(func).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == name and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
+               or (loose and p.kind is p.VAR_KEYWORD) for p in params)
 
 
 def _tokens(text: str) -> List[str]:

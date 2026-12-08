@@ -1106,7 +1106,7 @@ class DeepResearchTool:
         # the folder needs the session id, so the tracer is built by the
         # researcher right before it runs (module-level factory: a seam)
         r.imozuru_factory = lambda out_dir: build_imozuru_tracer(
-            r.planning_llm, r.search, out_dir,
+            r.planning_llm, r._imozuru_search(), out_dir,
             max_rounds=rc.imozuru_max_rounds, max_sources=rc.imozuru_max_sources,
             max_seconds=rc.imozuru_max_seconds,
             chunks_per_section=rc.imozuru_chunks_per_section,
@@ -2666,6 +2666,11 @@ class DeepResearchTool:
         if not session_path and not report_path:
             raise ValueError("verify_report needs session_path or report_path")
         ResearchWarnings.reset_if_idle()
+        if getattr(self.config.research, "imozuru", False):
+            # 芋づる式 belongs to the research stage: say that it did not run
+            ResearchWarnings.get_instance().add(
+                ResearchWarnings.LOW, "Imozuru",
+                "検証のみの実行では芋づる式は実行しません")
         self.config.enable_verification = True     # this mode IS verification
 
         # --- run plumbing (as in run(): cancel, one bar, limits, stats) ---

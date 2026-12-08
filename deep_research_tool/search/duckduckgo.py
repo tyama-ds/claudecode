@@ -55,6 +55,18 @@ except ImportError:
     PPTX_SUPPORT = False
 
 
+# Redirect hops followed by hand when a caller passes ``url_check``.
+MAX_CHECKED_REDIRECTS = 5
+
+
+class UrlCheckRefused(Exception):
+    """A caller's ``url_check`` said no to a URL (the first one or a redirect target)."""
+
+    def __init__(self, url: str):
+        super().__init__(f"url_check refused: {url}")
+        self.url = url
+
+
 class DuckDuckGoSearch(BaseSearchClient):
     """DuckDuckGo search client using ddgs or duckduckgo-search library."""
 
@@ -208,8 +220,53 @@ class DuckDuckGoSearch(BaseSearchClient):
                 return any(m in body for m in self._WAF_MARKERS)
         return False
 
-    def _fetch(self, url: str, headers: dict, timeout=None):
-        """Bound socket waits and all retry/backoff attempts by one time budget."""
+    def _get_checked(self, session, url: str, headers: dict, remaining, url_check, trail=None):
+        """One GET with every redirect hop approved by ``url_check``.
+
+        Used only when a caller passes ``url_check``. Redirects are followed
+        by hand (``allow_redirects=False``, at most MAX_CHECKED_REDIRECTS
+        hops, a relative Location resolved against the current URL) and
+        ``url_check(next_url)`` is asked before EVERY request, the first one
+        included. A False answer raises UrlCheckRefused before the request
+        is made. ``trail`` receives the URLs requested; its last item is the
+        URL of the returned response."""
+        from urllib.parse import urljoin
+        from urllib3.util import Timeout
+        current = url
+        visited = set()
+        if trail is not None:
+            del trail[:]
+        for _hop in range(MAX_CHECKED_REDIRECTS + 1):
+            if not url_check(current):
+                raise UrlCheckRefused(current)
+            if current in visited:
+                raise requests.TooManyRedirects(f"redirect loop at {current}")
+            visited.add(current)
+            if trail is not None:
+                trail.append(current)
+            socket_timeout = Timeout(total=remaining(), connect=min(10.0, remaining()), read=remaining())
+            if session is None:
+                response = requests.get(current, headers=headers, timeout=socket_timeout,
+                    allow_redirects=False, proxies=self.proxies, verify=self.verify_ssl, stream=True)
+            else:
+                response = session.get(current, headers=headers, timeout=socket_timeout,
+                                       allow_redirects=False, stream=True)
+            location = (getattr(response, "headers", None) or {}).get("Location")
+            if getattr(response, "status_code", 200) in (301, 302, 303, 307, 308) and location:
+                try:
+                    response.close()
+                except Exception:
+                    pass
+                current = urljoin(current, str(location).strip())
+                continue
+            return response
+        raise requests.TooManyRedirects(f"more than {MAX_CHECKED_REDIRECTS} redirects from {url}")
+
+    def _fetch(self, url: str, headers: dict, timeout=None, url_check=None, trail=None):
+        """Bound socket waits and all retry/backoff attempts by one time budget.
+
+        ``url_check`` (default None: exactly the historical behaviour) makes
+        the request through ``_get_checked``."""
         budget = float(self.timeout if timeout is None else timeout)
         if budget <= 0:
             raise ValueError("fetch timeout must be positive")
@@ -237,7 +294,9 @@ class DuckDuckGoSearch(BaseSearchClient):
                 with self._leaf_permit(timeout=remaining()):
                     from urllib3.util import Timeout
                     socket_timeout = Timeout(total=remaining(), connect=min(10.0, remaining()), read=remaining())
-                    if session is None:
+                    if url_check is not None:
+                        response = self._get_checked(session, url, headers, remaining, url_check, trail)
+                    elif session is None:
                         response = requests.get(url, headers=headers, timeout=socket_timeout,
                             allow_redirects=True, proxies=self.proxies, verify=self.verify_ssl, stream=True)
                     else:
@@ -627,6 +686,7 @@ class DuckDuckGoSearch(BaseSearchClient):
         self,
         url: str,
         extract_images: Optional[bool] = None,
+        url_check=None,
         **kwargs
     ) -> PageContent:
         """
@@ -636,11 +696,29 @@ class DuckDuckGoSearch(BaseSearchClient):
         Args:
             url: The URL to fetch
             extract_images: Override default image extraction setting
+            url_check: Optional ``callable(url) -> bool``. None (the default)
+                changes nothing. When given, redirects are followed by hand
+                and the callable is asked before every request (the first
+                URL and each redirect target, at most 5 redirects). A False
+                answer stops the fetch: the result has empty text and
+                ``metadata["url_check"] == "refused"`` (plus "error" and
+                "refused_url"). Otherwise ``PageContent.url`` is the FINAL
+                URL, ``metadata["url_check"] == "applied"`` and
+                ``metadata["requested_url"]`` is the URL asked for.
             **kwargs: Additional parameters
 
         Returns:
             Extracted page content
         """
+        if url_check is not None and "_url_trail" not in kwargs:
+            trail: list = []
+            page = self.get_page_content(url, extract_images, url_check=url_check, _url_trail=trail, **kwargs)
+            if isinstance(getattr(page, "metadata", None), dict):
+                page.metadata.setdefault("url_check", "applied")
+                page.metadata.setdefault("requested_url", url)
+            return page
+        trail = kwargs.get("_url_trail")
+
         extract_images = extract_images if extract_images is not None else self.extract_images
 
         # Per-request headers. The Session already carries browser-like
@@ -651,7 +729,13 @@ class DuckDuckGoSearch(BaseSearchClient):
         }
 
         try:
-            response = self._fetch(url, headers, timeout=kwargs.get("timeout"))
+            if url_check is None:
+                response = self._fetch(url, headers, timeout=kwargs.get("timeout"))
+            else:
+                response = self._fetch(url, headers, timeout=kwargs.get("timeout"),
+                                       url_check=url_check, trail=trail)
+                if trail:
+                    url = trail[-1]          # the final URL: base for links, file type, PageContent.url
 
             # A soft WAF/anti-bot block that survived the re-fetch: surface it
             # clearly instead of feeding a challenge page into the pipeline.
@@ -741,6 +825,14 @@ class DuckDuckGoSearch(BaseSearchClient):
                 metadata=metadata,
             )
 
+        except UrlCheckRefused as e:
+            return PageContent(
+                url=url,
+                title="Error",
+                text_content="",
+                metadata={"error": f"url_check refused: {e.url}", "url_check": "refused",
+                          "refused_url": e.url},
+            )
         except Exception as e:
             return PageContent(
                 url=url,

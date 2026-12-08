@@ -184,6 +184,33 @@ class ResearchSession:
             not self.completed_sections
 
 
+class _ImozuruSearch:
+    """The search client as the 芋づる式 tracer sees it: this run's
+    cached client (same cache, same calls)."""
+
+    def __init__(self, client):
+        self._client = client
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    def search(self, *args, **kwargs):
+        return self._client.search(*args, **kwargs)
+
+    def get_page_content(self, url):
+        return self._client.get_page_content(url)
+
+
+class _ImozuruGuardedSearch(_ImozuruSearch):
+    """The same, for a client whose ``get_page_content`` takes
+    ``url_check`` (every redirect hop is checked by the client)."""
+
+    def get_page_content(self, url, url_check=None):
+        if url_check is None:
+            return self._client.get_page_content(url)
+        return self._client.get_page_content(url, url_check=url_check)
+
+
 class Researcher:
     """
     Main research orchestrator.
@@ -545,7 +572,13 @@ class Researcher:
         self.imozuru_chunks_per_section = 2
         # what the pre-pass reported (tracer summary, or {"skipped": ...})
         self.imozuru_summary: Optional[Dict[str, Any]] = None
-        self._imozuru_doc_count = 0
+        # the saved originals live in a store of their own, so the user's
+        # documents (files / named URLs / references) are retrieved exactly
+        # as without the pre-pass; created when the first original arrives
+        self.imozuru_store: Optional[LocalDocumentStore] = None
+        # sections that already received their originals (once per
+        # section: gap-fill rounds never add more)
+        self._imozuru_served: set = set()
 
     # ------------------------------------------------------------------
     # 芋づる式 (imozuru) pre-pass
@@ -553,6 +586,18 @@ class Researcher:
 
     def _imozuru_enabled(self) -> bool:
         return self.imozuru is not None or self.imozuru_factory is not None
+
+    def _imozuru_search(self):
+        """The search client handed to the tracer: this run's cached
+        client, exposing ``get_page_content(url, url_check=None)`` only
+        when the wrapped client itself takes that keyword."""
+        inner = getattr(self.search, "_client", self.search)
+        try:
+            import inspect
+            guarded = "url_check" in inspect.signature(inner.get_page_content).parameters
+        except (TypeError, ValueError, AttributeError):
+            guarded = False
+        return (_ImozuruGuardedSearch if guarded else _ImozuruSearch)(self.search)
 
     def _imozuru_dir(self) -> Path:
         """Folder of this session's pre-pass (created by the tracer)."""
@@ -593,6 +638,8 @@ class Researcher:
         warning; only a cancel propagates — the research never aborts
         because of the pre-pass."""
         out_dir = self._imozuru_dir()
+        self.imozuru_store = None
+        self._imozuru_served = set()
         try:
             self._check_cancel()
             tracer = self._load_imozuru(out_dir) if resume else None
@@ -630,35 +677,50 @@ class Researcher:
             return
 
         added = 0
+        store = LocalDocumentStore()
         for doc in documents:
             text = str(doc.get("text") or "")
             if not text.strip():
                 continue
             url = str(doc.get("url") or "")
-            before = self.local_store.document_count
-            self.local_store.add_document(
+            before = store.document_count
+            store.add_document(
                 title=str(doc.get("title") or url or doc.get("file") or ""),
                 content=text,
                 path=str(doc.get("file") or ""),
                 metadata={"source": "imozuru", "source_url": url,
                           "imozuru_file": str(doc.get("file") or "")},
             )
-            added += max(0, self.local_store.document_count - before)
-        self._imozuru_doc_count += added
+            added += max(0, store.document_count - before)
+        self.imozuru_store = store if added else None
+        self._imozuru_served = set()
         self.imozuru_summary = summary
         if summary.get("skipped"):
             ResearchWarnings.get_instance().add(
                 ResearchWarnings.LOW, "Imozuru", str(summary["skipped"]))
-        print(f"[Imozuru] {added} saved original(s) registered in the local store "
+        print(f"[Imozuru] {added} saved original(s) registered for the sections "
               f"(stop: {summary.get('stop_reason', '')})")
         self._report_progress(
             f"芋づる式: 原文 {added} 件を章の資料に加えました", 10)
 
-    def _imozuru_only_store(self) -> bool:
-        """True when every document of the local store came from the
-        芋づる式 pre-pass (no user files / named URLs / references)."""
-        return (self._imozuru_doc_count > 0
-                and self.local_store.document_count == self._imozuru_doc_count)
+    def _imozuru_has_documents(self) -> bool:
+        store = self.imozuru_store
+        return store is not None and not store.is_empty()
+
+    def _imozuru_chunks(self, section: TableOfContentsItem, query_text: str,
+                        keywords: List[str]) -> list:
+        """At most ``imozuru_chunks_per_section`` chunks of the saved
+        originals, ONCE per section (the first retrieval): a gap-fill
+        round gets none, so the extra extraction calls per section never
+        exceed that number."""
+        if not self._imozuru_has_documents() or section.section in self._imozuru_served:
+            return []
+        self._imozuru_served.add(section.section)
+        return self.imozuru_store.search(
+            query=query_text,
+            top_k=max(1, int(self.imozuru_chunks_per_section or 1)),
+            keywords=keywords,
+        )
 
     def _extra_source_documents(self) -> List[Dict[str, Any]]:
         """Documents beyond the user's files: the 指定 URL pages (fetched
@@ -1070,7 +1132,8 @@ class Researcher:
         # Local document retrieval (local / hybrid / 指定 URL source modes,
         # and reference research registered for a revision)
         local_parts: List[ExtractedContent] = []
-        if self.source_mode.uses_local_store or not self.local_store.is_empty():
+        if self.source_mode.uses_local_store or not self.local_store.is_empty() \
+                or self._imozuru_has_documents():
             local_parts = self._collect_local_parts(section, section_queries)
 
         if not self.source_mode.uses_web_search:
@@ -1771,7 +1834,7 @@ class Researcher:
         Chunks are keyword-retrieved, then LLM-extracted like web pages so
         they flow through the same relevance/importance pipeline.
         """
-        if self.local_store.is_empty():
+        if self.local_store.is_empty() and not self._imozuru_has_documents():
             return []
 
         queries = queries_override or available_queries[:self.max_queries_per_iteration]
@@ -1782,21 +1845,26 @@ class Researcher:
             f"{section.title} {section.description}"
         )
 
-        top_k = max(self.max_pages_per_query * 2, 4)
-        if self._imozuru_only_store():
-            # the pre-pass's originals complement the section's own Web
-            # research: a few chunks each, not a local-document run
-            top_k = max(1, int(self.imozuru_chunks_per_section or 1))
-        chunks = self.local_store.search(
-            query=query_text,
-            top_k=top_k,
-            keywords=keywords,
-        )
-        if not chunks:
-            print(f"[LocalStore] No relevant chunks for section {section.section}")
+        chunks = []
+        if not self.local_store.is_empty():
+            chunks = self.local_store.search(
+                query=query_text,
+                top_k=max(self.max_pages_per_query * 2, 4),
+                keywords=keywords,
+            )
+            if not chunks:
+                print(f"[LocalStore] No relevant chunks for section {section.section}")
+        # 芋づる式: the saved originals come AFTER the user's documents and
+        # from their own store — they never take a user chunk's place
+        imozuru_chunks = self._imozuru_chunks(section, query_text, keywords)
+        if imozuru_chunks:
+            print(f"[Imozuru] Section {section.section}: "
+                  f"{len(imozuru_chunks)} chunk(s) of saved originals")
+        if not chunks and not imozuru_chunks:
             return []
-
-        print(f"[LocalStore] Section {section.section}: {len(chunks)} candidate chunks")
+        if chunks:
+            print(f"[LocalStore] Section {section.section}: {len(chunks)} candidate chunks")
+        chunks = list(chunks) + list(imozuru_chunks)
 
         parts: List[ExtractedContent] = []
 

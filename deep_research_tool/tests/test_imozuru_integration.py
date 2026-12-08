@@ -359,7 +359,7 @@ class TestOffChangesNothing:
         r.conduct_research(query=QUERY, requirements=REQUIREMENTS,
                            additional_documents=LOCAL_DOCS)
         assert seen and set(seen) == {4}
-        assert not r._imozuru_only_store()
+        assert r.imozuru_store is None and not r._imozuru_has_documents()
 
 
 # ---------------------------------------------------------------------------
@@ -385,7 +385,8 @@ class TestOn:
         assert (call["max_rounds"], call["max_sources"], call["max_seconds"],
                 call["chunks_per_section"]) == (2, 5, 90, 1)
         assert call["llm"] is tool.researcher.planning_llm
-        assert call["search"] is tool.researcher.search
+        # the run's cached client, behind the tracer's view of it
+        assert call["search"]._client is tool.researcher.search
         assert callable(call["cancel_check"]) and callable(call["progress"])
         # run once, with the query / requirements / reviewed plan
         stub = built[0]
@@ -442,7 +443,8 @@ class TestOn:
         tool = make_tool(tmp_path, log, imozuru=True, imozuru_chunks_per_section=1)
         run(tool)
         r = tool.researcher
-        assert r._imozuru_only_store() and r.imozuru_chunks_per_section == 1
+        assert r.local_store.is_empty() and r.imozuru_chunks_per_section == 1
+        assert r.imozuru_store.document_count == len(IMOZURU_DOCS)
         urls = {d["url"] for d in IMOZURU_DOCS}
         for num in ("1", "2"):                       # one chunk = one original per section
             cited = {source_url(s) for s in r.session.section_contents[num]["sources"]}
@@ -475,7 +477,9 @@ class TestOn:
         tool = make_tool(tmp_path / "out", log, imozuru=True, source_mode="hybrid")
         result = run(tool, additional_documents=[str(doc)])
         assert len(built) == 1 and "skipped" not in result["imozuru"]
-        assert not tool.researcher._imozuru_only_store()       # user files share the store
+        # the user's file and the originals are kept apart
+        assert tool.researcher.local_store.document_count == 1
+        assert tool.researcher.imozuru_store.document_count == len(IMOZURU_DOCS)
         methods = {e.access_method for e in tool.researcher.evidence_locker.get_all_evidence()}
         assert "local" in methods
 
@@ -489,6 +493,309 @@ class TestOn:
         warns = warnings_of(result)
         assert len(warns) == 1 and warns[0]["severity"] == "LOW"
         assert tool.researcher.local_store.is_empty()
+        assert tool.researcher.imozuru_store is None
+
+
+# ---------------------------------------------------------------------------
+# review fixes: hybrid retrieval, gap-fill bound, url_check forwarding
+# ---------------------------------------------------------------------------
+
+USER_MEMOS = [
+    (f"memo{i}.txt", f"社内メモ{i}。炭素繊維の話題に少し触れる。" + f"別件{i}の連絡事項である。" * 40)
+    for i in range(4)
+]
+MANY_ORIGINALS = [
+    {"title": f"原典{i} 炭素繊維 市場規模の推移 主要メーカーの動向",
+     "url": f"https://imo.example.org/o{i}",
+     "text": f"原典{i}。炭素繊維の国内市場規模の推移と主要メーカーの動向、主要企業の戦略を述べる。" * 30,
+     "file": f"sources/{i:03d}-imo-example-org.md"}
+    for i in range(1, 13)
+]
+
+
+_REAL_COLLECT_LOCAL_PARTS = Researcher._collect_local_parts
+
+
+def spy_local_parts(monkeypatch, log):
+    """Record every _collect_local_parts call: section, whether it is a
+    gap-fill call, the user chunks retrieved, the extraction calls made
+    and the parts returned (by origin)."""
+    calls = []
+    real = _REAL_COLLECT_LOCAL_PARTS
+
+    def spy(self, section, available_queries, queries_override=None):
+        user_chunks = []
+        real_search = self.local_store.search
+
+        def search(**kw):
+            found = real_search(**kw)
+            user_chunks.append((kw["query"], kw["top_k"], tuple(kw["keywords"]),
+                                [(c.doc_path, c.chunk_index) for c in found]))
+            return found
+
+        self.local_store.search = search
+        mark = sum(1 for e in log if e[0] == "llm")
+        try:
+            parts = real(self, section, available_queries, queries_override)
+        finally:
+            del self.local_store.search
+        calls.append({
+            "section": section.section, "gap_fill": bool(queries_override),
+            "user_search": user_chunks,
+            "llm_calls": sum(1 for e in log if e[0] == "llm") - mark,
+            "user_parts": [p.source_url for p in parts if p.source_url.startswith("local://")],
+            "imozuru_parts": [p.source_url for p in parts
+                              if p.source_url.startswith("https://imo.example.org/")],
+        })
+        return parts
+
+    monkeypatch.setattr(Researcher, "_collect_local_parts", spy)
+    return calls
+
+
+class TestHybridKeepsTheUserDocuments:
+
+    def _run(self, tmp_path, monkeypatch, on, **config_kwargs):
+        log = []
+        if on:
+            install_stub(monkeypatch, log, docs=MANY_ORIGINALS)
+        docs = []
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        for name, text in USER_MEMOS:
+            (tmp_path / name).write_text(text, encoding="utf-8")
+            docs.append(str(tmp_path / name))
+        calls = spy_local_parts(monkeypatch, log)
+        tool = make_tool(tmp_path / "out", log, source_mode="hybrid",
+                         **({"imozuru": True} if on else {}), **config_kwargs)
+        result = run(tool, additional_documents=docs)
+        assert result["run_status"] == "completed"
+        return tool, calls, log
+
+    @staticmethod
+    def _user_view(tool, calls, root):
+        """Everything about the user's documents, with the run's own
+        temporary folder taken out of the paths."""
+        norm = lambda text: str(text).replace(str(root), "ROOT")     # noqa: E731
+        evidence = sorted(
+            (norm(e.url), e.section_reference, e.access_method, e.search_query,
+             e.evidence_type.value, e.extracted_text)
+            for e in tool.researcher.evidence_locker.get_all_evidence()
+            if e.access_method == "local")
+        searches = [(c["section"], c["gap_fill"],
+                     [(q, k, kw, [(norm(p), i) for p, i in found])
+                      for q, k, kw, found in c["user_search"]],
+                     [norm(u) for u in c["user_parts"]]) for c in calls]
+        return searches, evidence
+
+    def test_user_chunks_are_identical_with_the_option_on_and_off(self, tmp_path, monkeypatch):
+        tool_off, calls_off, log_off = self._run(tmp_path / "off", monkeypatch, on=False)
+        tool_on, calls_on, log_on = self._run(tmp_path / "on", monkeypatch, on=True)
+        view_off = self._user_view(tool_off, calls_off, tmp_path / "off")
+        view_on = self._user_view(tool_on, calls_on, tmp_path / "on")
+        # same store queries (text, top_k, keywords), same chunks in the
+        # same order, same user parts, same user evidence
+        assert view_off == view_on
+        for call in calls_off:
+            assert len(call["user_search"]) == 1 and call["user_search"][0][1] == 4
+            assert len(call["user_parts"]) == 4            # the four memos, as before
+        # the originals come on top, never instead: at most 2 per section
+        for off, on in zip(calls_off, calls_on):
+            assert on["user_parts"] and len(on["user_parts"]) == len(off["user_parts"])
+            assert 1 <= len(on["imozuru_parts"]) <= 2
+            assert on["llm_calls"] == off["llm_calls"] + len(on["imozuru_parts"])
+            assert off["imozuru_parts"] == []
+        # the user-chunk extraction prompts are the same prompts
+        def user_prompts(log, root):
+            return [e[1].replace(str(root), "ROOT") for e in log
+                    if e[0] == "llm" and "processed_content" in e[1] and "社内メモ" in e[1]]
+        assert user_prompts(log_off, tmp_path / "off") == user_prompts(log_on, tmp_path / "on")
+        assert user_prompts(log_off, tmp_path / "off")
+
+    def test_user_chunks_come_first_and_the_bound_holds(self, tmp_path, monkeypatch):
+        tool, calls, _ = self._run(tmp_path, monkeypatch, on=True,
+                                   imozuru_chunks_per_section=1)
+        for call in calls:
+            assert len(call["user_parts"]) == 4 and len(call["imozuru_parts"]) == 1
+        r = tool.researcher
+        assert r.local_store.document_count == len(USER_MEMOS)
+        assert r.imozuru_store.document_count == len(MANY_ORIGINALS)
+        # no saved original leaked into the user's store
+        assert not [c for c in r.local_store._chunks
+                    if (c.metadata or {}).get("source") == "imozuru"]
+
+
+class TestGapFillAddsNoImozuruChunks:
+
+    def _run(self, tmp_path, monkeypatch, on, chunks=2, source_mode="web", documents=None):
+        log = []
+        if on:
+            install_stub(monkeypatch, log, docs=MANY_ORIGINALS)
+        calls = spy_local_parts(monkeypatch, log)
+        # every section looks under-sourced: all gap-fill rounds run
+        monkeypatch.setattr(Researcher, "_needs_gap_fill", lambda self, *a, **k: True)
+        tool = make_tool(tmp_path, log, max_gap_fill_rounds=3, source_mode=source_mode,
+                         **({"imozuru": True, "imozuru_chunks_per_section": chunks} if on else {}))
+        result = run(tool, additional_documents=documents)
+        assert result["run_status"] == "completed"
+        return tool, calls, log
+
+    @staticmethod
+    def _imozuru_extractions(log):
+        return [e for e in log if e[0] == "llm" and "processed_content" in e[1]
+                and "原典" in e[1]]
+
+    @pytest.mark.parametrize("chunks", [1, 2, 4])
+    def test_extra_extraction_calls_are_bounded_per_chapter(self, tmp_path, monkeypatch, chunks):
+        tool, calls, log = self._run(tmp_path, monkeypatch, on=True, chunks=chunks)
+        assert tool.researcher.max_gap_fill_rounds == 3
+        gap_queries = [e for e in log if e[0] == "search"]
+        assert len(gap_queries) > 4                       # gap-fill really searched again
+        sections = ("1", "2")
+        for section in sections:
+            mine = [c for c in calls if c["section"] == section]
+            assert sum(len(c["imozuru_parts"]) for c in mine) <= chunks
+            assert sum(c["llm_calls"] for c in mine) <= chunks
+            assert not any(c["imozuru_parts"] for c in mine if c["gap_fill"])
+        assert len(self._imozuru_extractions(log)) <= chunks * len(sections)
+        assert tool.researcher._imozuru_served == set(sections)
+
+    def test_hybrid_gap_fill_still_requeries_the_user_documents_only(self, tmp_path, monkeypatch):
+        docs = []
+        for name, text in USER_MEMOS:
+            (tmp_path / name).write_text(text, encoding="utf-8")
+            docs.append(str(tmp_path / name))
+        tool, calls, log = self._run(tmp_path / "out", monkeypatch, on=True,
+                                     source_mode="hybrid", documents=docs)
+        gap_calls = [c for c in calls if c["gap_fill"]]
+        assert gap_calls                                   # hybrid gap-fill asks the store again
+        assert all(c["user_search"] and not c["imozuru_parts"] for c in gap_calls)
+        for section in ("1", "2"):
+            mine = [c for c in calls if c["section"] == section]
+            assert sum(len(c["imozuru_parts"]) for c in mine) <= 2
+        assert len(self._imozuru_extractions(log)) <= 4
+
+    def test_a_direct_second_retrieval_gets_no_originals(self, tmp_path):
+        log = []
+        r = Researcher(llm_client=RecordingLLM(log), search_client=RecordingSearch(log),
+                       output_dir=tmp_path, source_mode=ResearchSourceMode.WEB,
+                       crawl_mode=CrawlMode.STANDARD, use_enhanced_synthesis=False,
+                       filter_mode="none", max_gap_fill_rounds=0,
+                       max_queries_per_iteration=2, max_pages_per_query=2,
+                       parallel_max_workers=1)
+        r.imozuru = StubTracer(log, docs=MANY_ORIGINALS)
+        r.conduct_research(query=QUERY, requirements=REQUIREMENTS)
+        section = r.session.research_plan.table_of_contents.get_flat_sections()[0]
+        before = len(log)
+        for queries in (["炭素繊維 市場規模"], ["主要メーカー 動向"], ["企業 戦略"]):
+            assert r._collect_local_parts(section, [], queries_override=queries) == []
+        assert len(log) == before                          # not one extra call
+
+
+class TestUrlCheckForwarding:
+
+    class PlainClient(RecordingSearch):
+        """A search client that does not know the keyword."""
+
+    class GuardedClient(RecordingSearch):
+        def get_page_content(self, url, url_check=None):
+            self.log.append(("fetch", url, url_check))
+            return SimpleNamespace(
+                url=url + ("#checked" if url_check else ""), title="t",
+                text_content="本文" * 50, html_content="", images=[], links=[],
+                metadata={})
+
+    def _researcher(self, tmp_path, client):
+        return Researcher(llm_client=FakeLLM(), search_client=client, output_dir=tmp_path)
+
+    def test_keyword_is_exposed_and_forwarded_when_the_client_takes_it(self, tmp_path):
+        import inspect
+        log = []
+        r = self._researcher(tmp_path, self.GuardedClient(log))
+        view = r._imozuru_search()
+        params = inspect.signature(view.get_page_content).parameters
+        assert "url_check" in params and params["url_check"].default is None
+        check = lambda url: True                               # noqa: E731
+        page = view.get_page_content("https://a.example.com/x", url_check=check)
+        assert page.url.endswith("#checked")
+        assert log == [("fetch", "https://a.example.com/x", check)]
+        # the run cache still serves a repeated request (same URL, same check)
+        again = view.get_page_content("https://a.example.com/x", url_check=check)
+        assert again.url == page.url and len(log) == 1
+        # without the keyword: the very call the sections make, and their cache entry
+        plain = view.get_page_content("https://a.example.com/x")
+        assert log[-1] == ("fetch", "https://a.example.com/x", None) and len(log) == 2
+        assert r.search.get_page_content("https://a.example.com/x").url == plain.url
+        assert view.get_page_content("https://a.example.com/x", url_check=None).url == plain.url
+        assert len(log) == 2
+        # a checked page is never handed to an unchecked request or the reverse
+        assert plain.url == "https://a.example.com/x" and page.url != plain.url
+
+    def test_keyword_is_not_exposed_when_the_client_does_not_take_it(self, tmp_path):
+        import inspect
+        log = []
+        r = self._researcher(tmp_path, self.PlainClient(log))
+        view = r._imozuru_search()
+        assert "url_check" not in inspect.signature(view.get_page_content).parameters
+        assert not any(p.kind is inspect.Parameter.VAR_KEYWORD
+                       for p in inspect.signature(view.get_page_content).parameters.values())
+        with pytest.raises(TypeError):
+            view.get_page_content("https://a.example.com/x", url_check=lambda u: True)
+        assert log == []
+        page = view.get_page_content("https://a.example.com/x")
+        assert log == [("fetch", "https://a.example.com/x")]
+        assert r.search.get_page_content("https://a.example.com/x").url == page.url
+        assert len(log) == 1                                # shared run cache
+
+    def test_search_and_settings_pass_through(self, tmp_path):
+        log = []
+        client = self.GuardedClient(log)
+        client.timeout = 7
+        view = self._researcher(tmp_path, client)._imozuru_search()
+        assert len(view.search("炭素繊維", max_results=2)) == 2
+        assert log == [("search", "炭素繊維", 2)]
+        assert view.timeout == 7
+
+    def test_the_tool_hands_the_tracer_the_matching_view(self, tmp_path, monkeypatch):
+        import inspect
+        for client_class, expected in ((self.PlainClient, False), (self.GuardedClient, True)):
+            log = []
+            _, calls = install_stub(monkeypatch, log)
+            out = tmp_path / client_class.__name__
+            tool = build_tool(out, RecordingLLM(log), client_class(log),
+                              enable_verification=False, auto_figures=False,
+                              use_enhanced_synthesis=False, max_gap_fill_rounds=0,
+                              max_queries_per_iteration=2, max_pages_per_query=2,
+                              content_filter_mode="none", parallel_max_workers=1,
+                              cache_reuse=False, imozuru=True)
+            run(tool)
+            seen = inspect.signature(calls[0]["search"].get_page_content).parameters
+            assert ("url_check" in seen) is expected
+
+
+class TestVerifyOnly:
+
+    def _verify(self, tmp_path, **config_kwargs):
+        from deep_research_tool.tests.test_finalization_integration import (
+            FakeSearch, make_llm)
+        from deep_research_tool.tests.test_verify_only import _saved_research
+        session_path = _saved_research(tmp_path)
+        tool = build_tool(tmp_path, make_llm(), FakeSearch(), **config_kwargs)
+        return tool.verify_report(session_path=str(session_path))
+
+    def test_verify_only_with_the_option_on_leaves_a_low_note(self, tmp_path, monkeypatch):
+        def forbidden(*a, **k):
+            raise AssertionError("verify-only never builds the tracer")
+        monkeypatch.setattr(main_module, "build_imozuru_tracer", forbidden)
+        result = self._verify(tmp_path, imozuru=True)
+        warns = warnings_of(result)
+        assert len(warns) == 1 and warns[0]["severity"] == "LOW"
+        assert warns[0]["message"] == "検証のみの実行では芋づる式は実行しません"
+        assert imozuru_paths(tmp_path) == []
+
+    def test_verify_only_with_the_option_off_says_nothing(self, tmp_path):
+        result = self._verify(tmp_path)
+        assert warnings_of(result) == []
+        assert imozuru_paths(tmp_path) == []
 
 
 # ---------------------------------------------------------------------------
@@ -574,6 +881,7 @@ class TestFailureAndCancel:
         assert len(warns) == 1 and warns[0]["severity"] == "LOW"
         assert "芋づる式" in warns[0]["message"]
         assert tool.researcher.local_store.is_empty()
+        assert tool.researcher.imozuru_store is None
         # the sections were researched as usual
         assert [e for e in log if e[0] == "search"]
         for num in ("1", "2"):
@@ -600,7 +908,8 @@ class TestFailureAndCancel:
         tool = make_tool(tmp_path, log, imozuru=True)
         result = run(tool)
         assert result["run_status"] == "completed"
-        assert tool.researcher.local_store.document_count == 1      # the empty one is dropped
+        assert tool.researcher.imozuru_store.document_count == 1    # the empty one is dropped
+        assert tool.researcher.local_store.is_empty()
 
     @pytest.mark.parametrize("how", ["event", "raise"])
     def test_cancel_during_the_tracer_cancels_cleanly(self, tmp_path, monkeypatch, how):
@@ -679,7 +988,7 @@ class TestResume:
         assert warnings_of(result) == []
         # the reloaded originals are sources of the section still to research
         r = tool.researcher
-        assert r.local_store.document_count == len(IMOZURU_DOCS)
+        assert r.imozuru_store.document_count == len(IMOZURU_DOCS)
         cited = {source_url(s) for s in r.session.section_contents["2"]["sources"]}
         assert cited & {d["url"] for d in IMOZURU_DOCS}
         assert any(e.access_method == "imozuru"
@@ -720,6 +1029,7 @@ class TestResume:
         result = run(tool, resume_from=session_path)
         assert "imozuru" not in result
         assert tool.researcher.local_store.is_empty()
+        assert tool.researcher.imozuru_store is None
 
     def test_a_feedback_revision_session_never_runs_the_tracer(self, tmp_path, monkeypatch):
         session_path, _ = self._cancelled_run(tmp_path, monkeypatch)
@@ -838,7 +1148,7 @@ class TestRealTracer:
         saved = sorted(p.name for p in (out_dir / "sources").iterdir())
         assert len(saved) == summary["sources"]
         r = tool.researcher
-        assert r.local_store.document_count == summary["sources"]
+        assert r.imozuru_store.document_count == summary["sources"]
         evidence = [e for e in r.evidence_locker.get_all_evidence()
                     if e.access_method == "imozuru"]
         assert evidence and summary["evidence_count"] == len(evidence)
@@ -892,7 +1202,7 @@ class TestRealTracer:
         summary = result["imozuru"]
         for key in ("stop_reason", "rounds", "searches", "fetches", "llm_calls", "sources"):
             assert summary[key] == first[key]
-        assert tool2.researcher.local_store.document_count == first["sources"]
+        assert tool2.researcher.imozuru_store.document_count == first["sources"]
         after = {p.name: p.read_bytes() for p in out_dir.rglob("*") if p.is_file()}
         assert after == before                           # the folder is only read
 

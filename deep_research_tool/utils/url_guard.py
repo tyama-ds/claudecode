@@ -75,9 +75,13 @@ def address_block_reason(address: str) -> str:
     return ""
 
 
-def check_public_http_url(url: str) -> Tuple[bool, str]:
-    """(True, "") when ``url`` is http(s), has no credentials and every
-    address its host resolves to is public; otherwise (False, reason)."""
+UNRESOLVED = "host does not resolve"
+
+
+def check_http_url_syntax(url: str) -> Tuple[bool, str]:
+    """The part of the check that needs no DNS: http(s) only, no
+    credentials, a host, no whitespace — and, when the host is written as
+    an IP address, that address must be public."""
     if not isinstance(url, str) or not url.strip():
         return False, "empty URL"
     url = url.strip()
@@ -86,7 +90,7 @@ def check_public_http_url(url: str) -> Tuple[bool, str]:
     try:
         parts = urlsplit(url)
         host = parts.hostname
-        port = parts.port
+        parts.port  # noqa: B018 - a bad port raises ValueError here
     except ValueError:
         return False, "malformed URL"
     if parts.scheme.lower() not in ("http", "https"):
@@ -96,13 +100,31 @@ def check_public_http_url(url: str) -> Tuple[bool, str]:
     if not host:
         return False, "empty host"
     try:
+        ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return True, ""
+    reason = address_block_reason(host)
+    return (False, reason) if reason else (True, "")
+
+
+def check_public_http_url(url: str) -> Tuple[bool, str]:
+    """(True, "") when ``url`` is http(s), has no credentials and every
+    address its host resolves to is public; otherwise (False, reason).
+    The reason is ``UNRESOLVED`` when the name could not be resolved here
+    (no answer, or no local DNS at all) — that is still a refusal."""
+    ok, reason = check_http_url_syntax(url)
+    if not ok:
+        return False, reason
+    parts = urlsplit(url.strip())
+    host, port = parts.hostname, parts.port
+    try:
         infos = socket.getaddrinfo(host, port or (443 if parts.scheme.lower() == "https" else 80),
                                    type=socket.SOCK_STREAM)
     except (OSError, UnicodeError, ValueError):
-        return False, "host does not resolve"
+        return False, UNRESOLVED
     addresses = [info[4][0] for info in infos if info and len(info) >= 5 and info[4]]
     if not addresses:
-        return False, "host does not resolve"
+        return False, UNRESOLVED
     for address in addresses:
         reason = address_block_reason(str(address))
         if reason:
