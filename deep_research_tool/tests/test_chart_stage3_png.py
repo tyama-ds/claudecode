@@ -711,7 +711,7 @@ def _other_panels():
 class TestOtherFormsUntouched:
     def test_the_form_lists(self):
         assert RP._STAGE3_FORMS == ("flow",)
-        assert RP._NEW_FORMS == RP._STAGE1_FORMS + RP._STAGE2_FORMS + RP._STAGE3_FORMS
+        assert RP._NEW_FORMS[:7] == RP._STAGE1_FORMS + RP._STAGE2_FORMS + RP._STAGE3_FORMS   # (stage 4 adds its own)
         assert RP._DRAWN_FORMS == ("bar", "hbar", "stacked_bar", "stacked_hbar", "line_xy")
 
     def test_they_never_take_the_stage_3_code(self, tmp_path, monkeypatch):
