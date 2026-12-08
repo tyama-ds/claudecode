@@ -449,6 +449,10 @@ def _ridge_rows(rows, strict: bool = False) -> Optional[str]:
 
 
 _AVERAGE_ROW = re.compile(r"平均|中央値|業界全体|average|mean|median")
+# totals under other spellings: 業界計, 国内メーカー計, 5社合計, 主要5社, 全社, 市場全体
+# (not 日建設計 / セイコー時計, 全日本空輸, 合同会社…, 三社電機)
+_TOTAL_ROW = re.compile(r"合計|総計|小計|(?<![時設会統家])計$|[0-9]+\s*社|^(?:主要|上位|大手)(?:各社|[0-9一二三四五六七八九十]*社)"
+                        r"|^全社|全体$|^業界|^市場(?:計|全体)|\btotal$|^total\b")
 
 
 def is_aggregate_label(label: Any) -> bool:
@@ -457,7 +461,8 @@ def is_aggregate_label(label: Any) -> bool:
     その他). Among companies it would be a point no company is, and its
     size would squeeze the companies into a corner."""
     name = unicodedata.normalize("NFKC", str(label or "")).strip().lower()
-    return bool(_AGGREGATE_ROW.search(name) or _OTHER_ROW.search(name) or _AVERAGE_ROW.search(name))
+    return bool(_AGGREGATE_ROW.search(name) or _OTHER_ROW.search(name) or _AVERAGE_ROW.search(name)
+                or _TOTAL_ROW.search(name))
 
 
 def _scatter_common(rows) -> List[Any]:
@@ -577,14 +582,24 @@ _FLOW_CONTAINS = {"国内": ("日本",), "北米": ("米国",), "欧米": ("欧�
                   # 北米 / 欧州 breakdown; a reported total still bounds the sum)
                   "アジア": ("中国", "インド", "韓国", "台湾", "東南アジア"),
                   "欧州": ("英国", "ドイツ"), "中南米": ("南米",)}
-# a segment name that is a total, an average or a basis of the same
-# number (GAAP ベース / 調整後 / 計画) — not a part of it
-_FLOW_NOT_PART = re.compile(r"合計|総計|総額|全体|全社|全事業|全地域|ベース$|基準$|調整|実績|計画|目標|予想|見通し|修正"
-                            r"|前年|前期|当期|通期|上期|下期|半期|四半期|累計|累積|税込|税抜|税引"
-                            r"|total|gaap|ifrs|adjusted")
+# a segment name that is a total, an average or another basis of the
+# same number (GAAP ベース / 調整後 / 計画 / グロス・ネット / 期首・期末) — not a part
+_FLOW_NOT_PART = re.compile(r"合計|総計|総額|小計|計$|^全|全体|ベース$|基準$|調整|実績|計画|目標|予想|見通し|修正"
+                            r"|前年|前期|当期|通期|上期|下期|半期|四半期|累計|累積|税込|税抜|税引|税前|税後"
+                            r"|グループ|連結|単体|単独|^グロス$|^ネット$|上限|下限|^中央|^最大|^最小|^標準$"
+                            r"|期首|期末|期中|既存|新規|新店|^うち"
+                            r"|total|gaap|ifrs|adjusted|consolidated|worldwide|global|^gross$|^net$")
 _FLOW_NOT_REPORTED = ("導出", "推定")                # 換算 and 二次 are drawn (hatched)
-# not the parts of one whole: stacked, they would count an amount twice
-_FLOW_NO_STACK = ("not_breakdown", "overlapping_parts", "mixed_dimensions")
+# a unit or a metric that is a rate, a price, a per-unit value or an
+# index: the parts do not add up to anything (PER by region, 単価, 1人当たり)
+_FLOW_RATE_UNIT = re.compile(r"倍|pt|ポイント|bps|[/／]|当たり|あたり|(?<![a-z])per(?![a-z])|位$")
+_FLOW_RATE_METRIC = re.compile(r"率|比(?!較)|単価|価格|株価|当たり|あたり|平均|指数|利回り|シェア|金利|密度|順位"
+                               r"|(?<![a-z])(?:per|pbr|psr|roe|roa|roic|eps|bps|dps|cagr|ratio|rate|price"
+                               r"|average|avg|mean|index|yield|margin|share)(?![a-z])")
+# never redrawn as a stacked bar: the stack would count an amount twice,
+# exceed what the sources report or add up what cannot be added
+_FLOW_NO_STACK = ("not_breakdown", "overlapping_parts", "mixed_dimensions", "not_additive", "no_total",
+                  "aggregate_row", "exceeds_total")
 
 
 def split_metric_key(key: Any) -> Tuple[str, str]:
@@ -631,34 +646,60 @@ def _whole_segment(name: str) -> bool:
     return bool(not n or _AGGREGATE_ROW.search(n) or _AVERAGE_ROW.search(n) or _FLOW_NOT_PART.search(n))
 
 
-def _flow_split(rows) -> Tuple[Optional[str], str, List[str]]:
-    """(code, the metric key of the whole, the part names) of series
-    meant as the parts of one breakdown. The qualifiers must differ in
-    ONE dimension: the regions of one metric (or of one segment of it),
-    or the segments of one metric (within one region) — regions and
-    segments together would count the same amount twice."""
+def _flow_split(rows) -> Tuple[Optional[str], str, List[str], bool]:
+    """(code, the metric key of the whole, the part names, by segment)
+    of series meant as the parts of one breakdown. The qualifiers must
+    differ in ONE dimension: the regions of one metric (or of one
+    segment of it), or the segments of one metric (within one region) —
+    regions and segments together would count the same amount twice."""
     split = [split_metric_key(d.get("metric_key")) for _k, d, _l in rows]
     base = split[0][0]
     quals = [q for _b, q in split]
     if not base or any(b != base for b, _q in split) or not all(quals) or len(set(quals)) != len(quals):
-        return "not_breakdown", "", []
+        return "not_breakdown", "", [], False
     parts = [_qualifier(q) for q in quals]
     kepts, scopes = {k for k, _s in parts}, {s for _k, s in parts}
     if len(kepts) == 1:                             # by region
         tags = [s for _k, s in parts]
         if not all(tags) or any(_whole_scope(s) for s in tags):
-            return "overlapping_parts", "", []       # the whole among its parts
+            return "overlapping_parts", "", [], False    # the whole among its parts
         if any(_regions_overlap(a, b) for i, s in enumerate(tags) for o in tags[i + 1:] for a in s for b in o):
-            return "overlapping_parts", "", []
+            return "overlapping_parts", "", [], False
         kept = parts[0][0]
-        return None, base + (f"［{kept}］" if kept else ""), ["・".join(s) for s in tags]
+        return None, base + (f"［{kept}］" if kept else ""), ["・".join(s) for s in tags], False
     if len(scopes) == 1:                            # by segment
         names = [k for k, _s in parts]
         if any(_whole_segment(name) for name in names):
-            return "overlapping_parts", "", []
+            return "overlapping_parts", "", [], True
         scope = parts[0][1]
-        return None, base + (f"｜{'・'.join(scope)}" if scope else ""), names
-    return "mixed_dimensions", "", []
+        return None, base + (f"｜{'・'.join(scope)}" if scope else ""), names, True
+    return "mixed_dimensions", "", [], False
+
+
+def _bare_name(d: Dict[str, Any]) -> str:
+    """A series' name without its parentheses (the qualifier, the unit)."""
+    return re.sub(r"[(（\[【][^()（）\[\]【】]*[)）\]】]", " ", _norm(d.get("name")))
+
+
+def _not_additive(rows) -> bool:
+    """The values are rates, prices, per-unit values or an index. (A %
+    unit has its own code: shares can still be stacked.)"""
+    units = [_norm(d.get("unit")) for _k, d, _l in rows]
+    if all(u in ("%", "％") for u in units):
+        return False
+    return (any(_FLOW_RATE_UNIT.search(u) for u in units)
+            or any(_FLOW_RATE_METRIC.search(_norm(split_metric_key(d.get("metric_key"))[0]))
+                   or _FLOW_RATE_METRIC.search(_bare_name(d)) for _k, d, _l in rows))
+
+
+def _flow_no_stack(rows) -> Optional[str]:
+    """Why these series must not be stacked either, whatever else is
+    wrong with them: the total among its parts, overlapping parts,
+    regions mixed with segments, or values that do not add up."""
+    try:
+        return _flow_split(rows)[0] or ("not_additive" if _not_additive(rows) else None)
+    except Exception:
+        return "unresolved"
 
 
 def _same_point(rows) -> bool:
@@ -674,47 +715,99 @@ def _flow_entities(rows) -> List[Any]:
     return [lab for lab in rows[0][2] if all(lab in h for h in have) and not is_aggregate_label(lab)]
 
 
+def _spelled(text: str, names: List[str]) -> str:
+    """``text`` (a lower-cased part of a metric key) as the first of the
+    names spells it ('emea' → 'EMEA'); the text itself when none does
+    (a scope the data layer translated: 'North America' → 北米)."""
+    pattern = r"\s*".join(re.escape(c) for c in text if not c.isspace())
+    if not pattern:
+        return text
+    for lead in (r"[(（\[【・,、/]\s*", ""):           # the qualifier's own place first
+        for name in names:
+            m = re.search(lead + "(" + pattern + ")", unicodedata.normalize("NFKC", str(name or "")), re.I)
+            if m:
+                return m.group(1).strip()
+    return text
+
+
 def flow_part_names(data: Any, keys: Any) -> Tuple[str, List[str]]:
-    """(the metric the parts are parts of, each series' part name) —
-    ('売上高', ['国内', '北米']); ('', []) when the series are not one
-    breakdown."""
+    """(the metric the parts are parts of, each series' part name) in
+    the sources' spelling — ('売上高', ['国内', 'EMEA']); ('', []) when
+    the series are not one breakdown."""
     try:
-        code, whole, names = _flow_split(_rows(data, keys))
+        rows = _rows(data, keys)
+        code, whole, parts, _seg = _flow_split(rows)
+        if code:
+            return "", []
+        names = [str(d.get("name") or "") for _k, d, _l in rows]
+        shown = ["・".join(_spelled(t, [name]) for t in part.split("・")) for part, name in zip(parts, names)]
+        base, qualifier = split_metric_key(whole)
+        fixed = "・".join(_spelled(t, names) for t in qualifier_name(qualifier).split("・") if t)
+        # the metric as the sources write it: what the names have in
+        # common once the qualifier and the period are taken off
+        bare = set()
+        for (_k, d, _l), name in zip(rows, names):
+            text = re.sub(r"[(（\[【［][^()（）\[\]【】［］]*[)）\]】］]", " ", name)
+            text = " ".join(text.split())
+            for when in (str(d.get("period") or ""), str(d.get("year") or "")):
+                if when and text.endswith(when):
+                    text = text[:-len(when)].strip()
+                    break
+            bare.add(text)
+        shown_base = bare.pop() if len(bare) == 1 else _spelled(base, sorted(bare))
+        return (shown_base or base) + (f"（{fixed}）" if fixed else ""), shown
     except Exception:
         return "", []
+
+
+def _unit_factor(unit: Any) -> float:
+    """What one of a display unit is in its base unit (億円 → 1e8)."""
+    from .data_layer import parse_unit               # (the data layer imports this module)
+    return float(parse_unit(str(unit or ""))[1] or 1.0)
+
+
+def _reported(data: Any, rows) -> Dict[Any, Tuple[float, float]]:
+    """{entity label: (the total the sources report, in the parts' unit;
+    half a unit of its last written digit when it was written in a
+    coarser unit — 1.2 兆円 is anything from 11,500 to 12,500 億円)}."""
+    code, whole, _names, _seg = _flow_split(rows)
     if code:
-        return "", []
-    base, qualifier = split_metric_key(whole)
-    return base + (f"（{qualifier_name(qualifier)}）" if qualifier else ""), names
+        return {}
+    first = rows[0][1]
+    keys = {k for k, _d, _l in rows}
+    for key in _series_keys(data):
+        d = data[key]
+        if (key in keys or d.get("kind") != "comparison" or d.get("metric_key") != whole
+                or str(d.get("base_unit") or "") != str(first.get("base_unit") or "")
+                or not _same_point(rows + [(key, d, [])])):
+            continue
+        ratio = 1.0
+        if d.get("unit") != first.get("unit"):
+            ratio = _unit_factor(d.get("unit")) / _unit_factor(first.get("unit"))
+        return {lab: (float(v) * ratio, 0.0 if ratio == 1.0 else 0.5 * 10 ** -donut_decimals([v]) * ratio)
+                for lab, v in zip(_rows(data, [key])[0][2], d["values"]) if _num(v)}
+    return {}
 
 
 def flow_reported_totals(data: Any, keys: Any) -> Dict[Any, float]:
-    """{entity label: the total the sources report} — the series of the
-    same metric, year and unit without the parts' qualifier, if the data
-    has one ({} otherwise). Never drawn: a check only."""
+    """{entity label: the total the sources report, in the parts' unit}
+    — the series of the same metric, year and base unit without the
+    parts' qualifier, if the data has one ({} otherwise). Never drawn: a
+    check only."""
     try:
-        rows = _rows(data, keys)
-        code, whole, _names = _flow_split(rows)
-        if code:
-            return {}
-        first = rows[0][1]
-        for key in _series_keys(data):
-            d = data[key]
-            if (key not in keys and d.get("kind") == "comparison" and d.get("metric_key") == whole
-                    and (d.get("unit"), d.get("base_unit")) == (first.get("unit"), first.get("base_unit"))
-                    and _same_point(rows + [(key, d, [])])):
-                return {lab: float(v) for lab, v in zip(_rows(data, [key])[0][2], d["values"]) if _num(v)}
+        return {lab: total for lab, (total, _slack) in _reported(data, _rows(data, keys)).items()}
     except Exception:
-        pass
-    return {}
+        return {}
 
 
 @_total
 def gate_flow(data: Any, keys: Any) -> Optional[str]:
     """2-6 comparisons that are the parts of ONE published breakdown
-    (same metric, year and unit; regions or segments that do not
-    overlap), with 2-8 entities that have every part from one source
-    each: None, else the first failing condition."""
+    (same metric, year and unit; an amount that adds up; regions or
+    segments that do not overlap), with 2-8 entities that have every
+    part from one source each: None, else the first failing condition.
+    A breakdown by segment (any name that is not one of the data layer's
+    region words) also needs the reported total of every entity."""
     rows = _rows(data, keys)
     if rows is None:
         return "unresolved"
@@ -726,7 +819,7 @@ def gate_flow(data: Any, keys: Any) -> Optional[str]:
         return "undated"
     if not _same_point(rows):
         return "year_mismatch"
-    code, _whole, _names = _flow_split(rows)
+    code, _whole, _names, by_segment = _flow_split(rows)
     if code:
         return code
     if len({(str(d.get("unit") or ""), str(d.get("base_unit") or "")) for _k, d, _l in rows}) != 1:
@@ -734,6 +827,8 @@ def gate_flow(data: Any, keys: Any) -> Optional[str]:
     first = rows[0][1]
     if str(first.get("unit") or "").strip() in ("%", "％") or first.get("base_unit") == "%":
         return "unit_percent"                       # shares of different wholes do not add up
+    if _not_additive(rows):
+        return "not_additive"
     if any(len(set(labels)) != len(labels) for _k, _d, labels in rows):
         return "duplicate_entity"
     entities = _flow_entities(rows)
@@ -765,9 +860,18 @@ def gate_flow(data: Any, keys: Any) -> Optional[str]:
             return "no_source"
         if len(ids) != 1:
             return "multi_source_row"               # a row pieced together from several breakdowns
-    reported = flow_reported_totals(data, list(keys))
+    if len(entities) >= 4:
+        # a row that is the sum of the others in every part is their
+        # total under a name the label test does not know
+        for j in range(len(entities)):
+            if all(abs(2 * column[j] - sum(column)) <= 0.01 * (sum(column) - column[j]) for column in table):
+                return "aggregate_row"
+    reported = _reported(data, rows)
+    if by_segment and any(lab not in reported for lab in entities):
+        return "no_total"                           # nothing shows these names are parts of one whole
     for lab, parts_sum in zip(entities, rows_sum):
-        if lab in reported and parts_sum > reported[lab] * (1 + FLOW_TOTAL_TOL) + 1e-9:
+        total, slack = reported.get(lab, (None, 0.0))
+        if total is not None and parts_sum > total * (1 + FLOW_TOTAL_TOL) + slack + 1e-9:
             return "exceeds_total"
     return None
 
@@ -859,7 +963,7 @@ def flow_groups(data: Any, keys: Any = None) -> List[List[str]]:
     out: List[List[str]] = []
     used: set = set()
     for groups in (by_region, by_segment):
-        for _g, members in sorted(groups.items()):
+        for _g, members in sorted(groups.items(), key=lambda kv: tuple(map(str, kv[0]))):
             members = [k for k in members if k not in used]
             if gate_flow(data, members) is None:
                 out.append(members)
@@ -998,7 +1102,11 @@ def _choose(requested: Any, keys: Any, data: Any, has_highlight: bool,
         if requested == "donut":
             return "hbar", f"donut_unfit:{code}", None
         if requested == "flow":
-            if code not in _FLOW_NO_STACK and _stackable(data, keys):
+            if _stackable(data, keys):
+                # whatever failed first: a total stacked on its own parts is no fallback
+                stop = code if code in _FLOW_NO_STACK else _flow_no_stack(_rows(data, keys))
+                if stop:
+                    return requested, None, stop
                 return "stacked_hbar", f"flow_unfit:{code}", None
             return requested, None, code
         line = None

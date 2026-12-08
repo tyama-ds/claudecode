@@ -84,6 +84,11 @@ def _two(a, b, va=(4, 3, 1), vb=(3, 2, 1)):
     return _gate(_part(a, va), _part(b, vb))
 
 
+def _segments(a, b, whole="", total=(7, 5, 2)):
+    """Two segments and the total the sources report for their whole."""
+    return _gate(_part(a, [4, 3, 1]), _part(b, [3, 2, 1]), all=_part(whole, total))
+
+
 # ----------------------------------------------------------------------
 # the metric key
 # ----------------------------------------------------------------------
@@ -136,11 +141,12 @@ class TestMetricKey:
 class TestGate:
     def test_a_breakdown_by_region_or_by_segment(self):
         assert forms.gate_flow(_regions(), KEYS) is None
-        assert _two("［自動車］", "［金融］") is None
         assert _two("［自動車］｜北米", "［自動車］｜欧州") is None      # the regions of one segment
-        assert _two("［自動車］｜北米", "［金融］｜北米") is None        # the segments within one region
-        assert _two("［自動車］｜連結", "［金融］｜連結") is None        # a basis both parts share
-        assert _two("［自動車］", "［その他］") is None                  # the source's own remainder
+        # by segment: with the total the sources report for every entity
+        assert _segments("［自動車］", "［金融］") is None
+        assert _segments("［自動車］｜北米", "［金融］｜北米", whole="｜北米") is None   # within one region
+        assert _segments("［自動車］｜連結", "［金融］｜連結", whole="｜連結") is None   # a basis both parts share
+        assert _segments("［自動車］", "［その他］") is None             # the source's own remainder
 
     def test_unresolved_and_series_count(self):
         d = _regions()
@@ -149,7 +155,7 @@ class TestGate:
         assert forms.gate_flow(d, ["jp"]) == "series_count"
         names = ["自動車", "金融", "住宅", "化学", "電子", "食品", "物流"]
         parts = [_part(f"［{n}］", [3, 2, 1]) for n in names]
-        assert _gate(*parts[:6]) is None and _gate(*parts) == "series_count"
+        assert _gate(*parts[:6], all=_part("", [18, 12, 6])) is None and _gate(*parts) == "series_count"
         assert forms.FLOW_PARTS == (2, 6)
 
     def test_not_comparison(self):
@@ -557,7 +563,8 @@ class TestResolve:
         d = _data(a=_part("［自動車］｜北米", [4, 3, 1]), b=_part("［自動車］｜欧州", [3, 2, 1]))
         p = _one(_panel("flow", "a", "b"), d)
         assert p["part_of"] == "売上高（自動車） 2024" and [s["name"] for s in p["series"]] == ["北米", "欧州"]
-        d = _data(a=_part("［自動車］", [4, 3, 1], period="2024Q1"), b=_part("［その他］", [3, 2, 1], period="2024Q1"))
+        d = _data(a=_part("［自動車］", [4, 3, 1], period="2024Q1"), b=_part("［その他］", [3, 2, 1], period="2024Q1"),
+                  all=_part("", [7, 5, 2], period="2024Q1"))
         p = _one(_panel("flow", "a", "b"), d)
         assert p["part_of"] == "売上高 2024Q1" and [s["name"] for s in p["series"]] == ["自動車", "その他"]
         # the LLM's series names are never used (it saw no values)
@@ -582,7 +589,8 @@ class TestResolve:
         labels = [f"E{i}" for i in range(8)]
         parts = {f"s{j}": _part(f"［事業{j}］", [1250000 if (i, j) == (0, 0) else (0 if (i + j) % 5 == 0 else i + j)
                                                 for i in range(8)], labels=labels) for j in range(6)}
-        p = _one(_panel("flow", *parts), _data(**parts))
+        whole = _part("", [sum(parts[k]["values"][i] for k in parts) for i in range(8)], labels=labels)
+        p = _one(_panel("flow", *parts), _data(**parts, all=whole))
         assert len(p["labels"]) == 8 and len(p["series"]) == 6 and p["labels"][0] == "E0"
         assert p["series"][0]["name"] == "事業0" and p["series"][0]["values"][0] == 1250000.0
         cells = [v for s in p["series"] for v in s["values"]]
@@ -610,7 +618,7 @@ class TestResolve:
     def test_long_names_stay_whole(self):
         long = ["株式会社とても長い名前のホールディングス", "Another Very Long Company Name Inc.", "C社"]
         d = _data(a=_part("［モビリティ・サービス事業］", [4, 3, 1], labels=long),
-                  b=_part("［金融・保険その他の事業］", [3, 2, 1], labels=long))
+                  b=_part("［金融・保険その他の事業］", [3, 2, 1], labels=long), all=_part("", [7, 5, 2], labels=long))
         p = _one(_panel("flow", "a", "b"), d)
         assert p["labels"] == long and [s["name"] for s in p["series"]] == ["モビリティ・サービス事業",
                                                                            "金融・保険その他の事業"]
@@ -1000,3 +1008,279 @@ class TestPipeline:
         reasons = {x["id"]: x["reason"] for x in r.ch["rejected"]}
         assert set(reasons) == {"s1_seg", "s1_mix", "s1_tot"}
         assert all("form が不正です（'flow'）" in why and "→" not in why for why in reasons.values())
+
+
+# ---- found by the review of the first version -------------------------------
+
+def _url(entity):
+    return f"https://c{sum(map(ord, entity))}.example.com/ir"
+
+
+def _table(table, parts, fmt="売上高（{}）", unit="億円", year=2024, total=None, total_unit=None):
+    """Each company's own report: one value per part (``fmt`` makes the
+    metric name) and, with ``total``, the company total."""
+    pts = []
+    for e, cells in table.items():
+        pts += [_dp(e, fmt.format(m), year, v, unit, url=_url(e)) for m, v in zip(parts, cells)]
+        if total and e in total:
+            pts.append(_dp(e, fmt.split("（")[0], year, total[e], total_unit or unit, url=_url(e)))
+    return pts
+
+
+def _ask(points, form="flow", pick=None):
+    """(data, the part series, the gate's code, drawn panels, rejection
+    reasons) of a panel over every series with a qualifier."""
+    data = _build(points, new_forms=True).to_data(extended=True)
+    keys = [k for k, d in data.items() if isinstance(d, dict) and "values" in d
+            and (pick(d) if pick else forms.split_metric_key(d.get("metric_key"))[1])]
+    panel = {"id": "p1", "form": form, "title": "内訳", "labels_ref": data[keys[0]]["labels_ref"],
+             "series": [{"name": k, "values_ref": k, "role": "part"} for k in keys], "caption": "c", "judgment": "j"}
+    valid, rejected = validate_panels([panel], data, style="enhanced", new_forms=True)
+    return SimpleNamespace(data=data, keys=keys, code=forms.gate_flow(data, keys), valid=valid,
+                           why=[w for _p, w in rejected])
+
+
+REGIONS = ("国内", "北米", "欧州")
+RATES = {"A社": (1.2, 3.4, 2.2), "B社": (2.0, 1.0, 3.0), "C社": (1.5, 1.5, 1.5)}
+SUMS = {e: sum(v) for e, v in TABLE.items()}
+
+
+class TestReviewAdditive:
+    @pytest.mark.parametrize("fmt, unit, table", [
+        ("PER（{}）", "倍", RATES), ("成長率（{}）", "ポイント", RATES), ("販売価格（{}）", "円", TABLE),
+        ("従業員1人当たり売上高（{}）", "万円", TABLE), ("ROE（{}）", "億円", TABLE), ("平均単価（{}）", "円", TABLE),
+    ])
+    def test_rates_and_prices_are_never_summed(self, fmt, unit, table):
+        r = _ask(_table(table, REGIONS, fmt=fmt, unit=unit))
+        assert r.code == "not_additive" and not r.valid
+        assert r.why == ["p1: flow の条件を満たしません（not_additive）"]        # and no stacked bar either
+        assert forms.flow_groups(r.data) == [] and forms.candidate_counts(r.data)["flow"] == 0
+        assert not any("flow" in h["forms"] for h in forms.drawable_forms(r.data).values())
+
+    @pytest.mark.parametrize("change", [
+        {"unit": "倍"}, {"unit": "pt"}, {"unit": "ポイント"}, {"unit": "bps"}, {"unit": "円/kg"}, {"unit": "万円／人"},
+        {"unit": "1人当たり万円"}, {"unit": "USD per unit"}, {"unit": "位"},
+        {"metric": "営業利益率"}, {"metric": "前年比"}, {"metric": "販売単価"}, {"metric": "価格"}, {"metric": "指数"},
+        {"metric": "利回り"}, {"metric": "シェア"}, {"metric": "roe"}, {"metric": "eps"}, {"metric": "pbr"},
+        {"metric": "売上高", "name_as": "Average price"}, {"metric": "売上高", "name_as": "Revenue per employee"},
+    ])
+    def test_rate_like_units_and_metrics(self, change):
+        def part(q, values):
+            kw = {k: v for k, v in change.items() if k != "name_as"}
+            d = _part(q, values, **kw)
+            if "name_as" in change:
+                d["name"] = f"{change['name_as']}（{q[1:]}） 2024"
+            return d
+        assert _gate(part("｜国内", [4, 3, 1]), part("｜北米", [3, 2, 1])) == "not_additive"
+
+    @pytest.mark.parametrize("metric, unit", [("売上高", "億円"), ("営業利益", "百万ドル"), ("生産量", "万台"),
+                                              ("従業員数", "人"), ("出荷量", "万トン"), ("店舗数", "店")])
+    def test_amounts_and_counts_add_up(self, metric, unit):
+        assert _gate(_part("｜国内", [4, 3, 1], metric=metric, unit=unit),
+                     _part("｜北米", [3, 2, 1], metric=metric, unit=unit)) is None
+        assert _ask(_table(TABLE, REGIONS, fmt=metric + "（{}）", unit=unit)).code is None
+
+    def test_shares_keep_their_own_code_and_may_still_be_stacked(self):
+        shares = {"A社": (40, 30, 30), "B社": (50, 30, 20), "C社": (30, 30, 40)}
+        r = _ask(_table(shares, REGIONS, fmt="売上構成比（{}）", unit="%"))
+        assert r.code == "unit_percent" and r.why == ["p1: flow の条件を満たしません（unit_percent）"]
+        d = _data(a=_part("｜国内", [40, 50, 30], unit="%", base="%", metric="売上構成比"),
+                  b=_part("｜北米", [60, 50, 70], unit="%", base="%", metric="売上構成比"))
+        assert forms.choose_form("flow", ["a", "b"], d) == ("stacked_hbar", "flow_unfit:unit_percent", None)
+
+
+class TestReviewSegments:
+    @pytest.mark.parametrize("names", [
+        ("自動車", "金融", "小計"), ("自動車", "金融", "セグメント計"), ("全セグメント", "自動車", "金融"),
+        ("全店", "既存店", "新店"), ("グループ", "単独"), ("グロス", "ネット"), ("税前", "税後"),
+        ("上限", "下限", "中央"), ("期首", "期末", "期中"), ("最大", "最小", "標準"), ("Total", "自動車", "金融"),
+        ("既存事業", "新規事業"), ("Gross", "Net"),
+    ])
+    def test_bases_and_totals_are_not_segments(self, names):
+        table = {e: v[:len(names)] for e, v in TABLE.items()}
+        r = _ask(_table(table, names, total={e: 5000 for e in TABLE}))       # even under a large reported total
+        assert r.code == "overlapping_parts" and not r.valid and "overlapping_parts" in r.why[0]
+        # a group, if any, is made of the real segments only
+        assert all(set(g) < set(r.keys) for g in forms.flow_groups(r.data))
+        bad = [k for k in r.keys if forms._whole_segment(forms.split_metric_key(r.data[k]["metric_key"])[1][1:-1])]
+        assert bad and not any(k in g for g in forms.flow_groups(r.data) for k in bad)
+
+    @pytest.mark.parametrize("names", [("自動車", "金融"), ("自動車", "新車", "金融"), ("東京", "関東", "首都圏"),
+                                       ("EMEA", "Americas", "APAC")])
+    def test_segments_need_the_reported_total(self, names):
+        table = {e: v[:len(names)] for e, v in TABLE.items()}
+        r = _ask(_table(table, names))
+        assert r.code == "no_total" and r.why == ["p1: flow の条件を満たしません（no_total）"]
+        assert forms.flow_groups(r.data) == []
+        # the total of one company only is not enough
+        r = _ask(_table(table, names, total={"A社": 5000}))
+        assert r.code == "no_total" and not r.valid
+        # with every total, and the parts within it: drawn
+        r = _ask(_table(table, names, total={e: sum(v) for e, v in table.items()}))
+        assert r.code is None and [p["form"] for p in r.valid] == ["flow"]
+        assert forms.flow_groups(r.data) == [r.keys]
+        # overlapping names add up to more than the whole
+        r = _ask(_table(table, names, total={e: 0.9 * sum(v) for e, v in table.items()}))
+        assert r.code == "exceeds_total" and not r.valid
+
+    def test_regions_keep_their_rules(self):
+        assert _ask(_table(TABLE, REGIONS)).code is None                # no total needed: a closed set of words
+        assert _two("［自動車］｜北米", "［自動車］｜欧州") is None      # the regions of a segment, likewise
+        assert _two("［自動車］", "［金融］") == "no_total"
+        assert _two("［自動車］｜北米", "［金融］｜北米") == "no_total"
+        # the total of the company is not the total of its 北米
+        assert _segments("［自動車］｜北米", "［金融］｜北米", whole="") == "no_total"
+
+    def test_a_region_the_data_layer_does_not_know_is_a_segment(self):
+        r = _ask(_table(TABLE, ("EMEA", "北米", "欧州")))
+        assert r.code == "mixed_dimensions" and not r.valid
+        assert forms.flow_groups(r.data) == [[k for k in r.keys if "［" not in r.data[k]["metric_key"]]]
+
+
+class TestReviewTotals:
+    BIG = {"A社": (6000, 5000, 4000), "B社": (5000, 4000, 3000), "C社": (3000, 2000, 2000)}
+
+    def _run(self, total):
+        r = _ask(_table(self.BIG, REGIONS, total=total, total_unit="兆円"))
+        whole = next(d for d in r.data.values() if isinstance(d, dict) and d.get("metric_key") == "売上高")
+        assert whole["unit"] == "兆円" and r.data[r.keys[0]]["unit"] == "億円"
+        return r
+
+    def test_a_total_in_another_scale_is_still_the_total(self):
+        r = self._run({"A社": 1.2, "B社": 1.0, "C社": 0.5})              # 15,000 億円 of parts under 1.2 兆円
+        assert r.code == "exceeds_total" and r.why == ["p1: flow の条件を満たしません（exceeds_total）"]
+        assert forms.flow_reported_totals(r.data, r.keys) == pytest.approx({"A社": 12000, "B社": 10000, "C社": 5000})
+        r = self._run({"A社": 1.5, "B社": 1.2, "C社": 0.7})
+        assert r.code is None and r.valid[0]["notes"] == [SUM, BASIS]
+        r = self._run({"A社": 2.0, "B社": 1.2, "C社": 0.7})              # 15,000 of 20,000: the note is back
+        assert r.code is None and PARTIAL in r.valid[0]["notes"]
+        assert r.valid[0]["left_totals"] == [15000.0, 12000.0, 7000.0]  # the total itself is never drawn
+
+    def test_a_coarser_total_is_read_with_its_rounding(self):
+        def gate(parts_a, total_a):
+            d = _data(jp=_part("｜国内", [parts_a - 500, 300, 100]), na=_part("｜北米", [500, 200, 100]),
+                      all=_part("", [total_a, 0.1, 0.1], unit="兆円"))
+            return forms.gate_flow(d, ["jp", "na"])
+        assert gate(12400, 1.2) is None             # 1.2 兆円 is up to 12,500 億円 (+ 2 %)
+        assert gate(12740, 1.2) is None
+        assert gate(12750, 1.2) == "exceeds_total"
+        assert gate(12250, 1.20) is None and gate(12400, 1.22) is None
+        assert gate(12900, 1.25) == "exceeds_total"                     # two decimals: 12,550 + 2 %
+
+    def test_another_base_unit_is_not_the_total(self):
+        d = _regions(all=_part("", [1, 1, 1], unit="億ドル", base="ドル"))
+        assert forms.gate_flow(d, KEYS) is None and forms.flow_reported_totals(d, KEYS) == {}
+
+    def test_a_flow_over_the_total_is_not_stacked_instead(self):
+        r = _ask(_table(TABLE, REGIONS, total={"A社": 700, "B社": 600, "C社": 300}))
+        assert r.code == "exceeds_total" and not r.valid and "exceeds_total" in r.why[0]
+        for code in ("exceeds_total", "not_additive", "no_total", "aggregate_row", "not_breakdown",
+                     "overlapping_parts", "mixed_dimensions"):
+            assert code in forms._FLOW_NO_STACK
+
+
+class TestReviewAggregates:
+    @pytest.mark.parametrize("label, want", [
+        ("業界計", True), ("主要5社", True), ("5社合計", True), ("国内メーカー計", True), ("全社", True),
+        ("市場全体", True), ("合計", True), ("総計", True), ("小計", True), ("上位10社", True), ("大手３社", True),
+        ("5社", True), ("主要各社", True), ("主要五社", True), ("業界全体", True), ("業界平均", True),
+        ("全体", True), ("全社合計", True), ("Total", True), ("Industry total", True), ("その他", True),
+        ("A社", False), ("平和不動産", False), ("トータルエナジーズ", False), ("TotalEnergies", False),
+        ("合同会社ABC", False), ("全日本空輸", False), ("計測技研", False), ("日建設計", False),
+        ("セイコー時計", False), ("弥生会計", False), ("三社電機製作所", False), ("トヨタグループ", False),
+        ("全国農業協同組合連合会", False), ("市場開発", False), ("大手町建物", False),
+    ])
+    def test_labels(self, label, want):
+        assert forms.is_aggregate_label(label) is want
+
+    @pytest.mark.parametrize("label", ["業界計", "主要5社", "5社合計", "国内メーカー計", "全社", "市場全体"])
+    def test_a_total_row_is_not_an_entity(self, label):
+        r = _ask(_table(dict(TABLE, **{label: (800, 600, 400)}), REGIONS))
+        assert r.code is None and r.valid[0]["labels"] == ["A社", "B社", "C社"]
+        assert r.valid[0]["right_totals"] == [800.0, 600.0, 400.0]      # not doubled
+
+    def test_a_row_that_is_the_sum_of_the_others_refuses_the_panel(self):
+        r = _ask(_table(dict(TABLE, トヨタグループ=(800, 600, 400)), REGIONS))
+        assert r.code == "aggregate_row" and r.why == ["p1: flow の条件を満たしません（aggregate_row）"]
+        assert forms.flow_groups(r.data) == []
+        # within 1 %; a company that is merely large is an entity
+        assert _ask(_table(dict(TABLE, 大手=(805, 597, 402)), REGIONS)).code == "aggregate_row"
+        assert _ask(_table(dict(TABLE, 大手=(800, 600, 300)), REGIONS)).code is None
+        # with fewer than three others nothing can be told (B = A + C happens)
+        d = _data(a=_part("｜国内", [4, 3, 1]), b=_part("｜北米", [2, 1, 1]))
+        assert forms.gate_flow(d, ["a", "b"]) is None
+
+    def test_scatter_and_heatmap_share_the_test(self):
+        from deep_research_tool.tests.test_chart_stage2_forms import _cmp
+        names = ["A社", "B社", "C社", "D社", "業界計", "主要5社"]
+        d = _data(x=_cmp(names, [1200, 800, 450, 300, 2750, 2750]),
+                  y=_cmp(names, [12.5, 8.0, 15.0, 5.5, 9.0, 9.0], unit="%", metric="営業利益率"))
+        p = _one(dict(_panel("scatter", "x", "y"), title="売上高と利益率"), d)
+        assert p["labels"] == names[:4] and p["notes"] == [forms.SCATTER_AGGREGATE_NOTE.format(n=2)]
+
+
+class TestReviewNoStack:
+    def test_the_total_of_a_time_series_is_not_stacked_on_its_parts(self):
+        pts = []
+        for y, (t, a, b) in zip((2021, 2022, 2023, 2024), ((900, 500, 400), (950, 520, 430), (1000, 540, 460),
+                                                           (1100, 600, 500))):
+            pts += [_dp("A社", "売上高", y, t, url=_url("A社")), _dp("A社", "売上高（国内）", y, a, url=_url("A社")),
+                    _dp("A社", "売上高（海外）", y, b, url=_url("A社"))]
+        r = _ask(pts, pick=lambda d: d.get("kind") == "time")
+        assert len(r.keys) == 3 and r.code == "not_comparison"
+        assert not r.valid and r.why == ["p1: flow の条件を満たしません（not_breakdown）"]
+        # the two parts alone are parts: the stacked bar they can be
+        r = _ask(pts, pick=lambda d: d.get("kind") == "time" and "｜" in d["metric_key"])
+        assert [(p["form"], p["form_reason"]) for p in r.valid] == [("stacked_hbar", "flow_unfit:not_comparison")]
+
+    def test_a_total_of_another_year_is_still_the_total(self):
+        pts = _table(TABLE, REGIONS[:1]) + [_dp(e, "売上高", 2023, v, url=_url(e)) for e, v in SUMS.items()]
+        r = _ask(pts, pick=lambda d: d.get("kind") == "comparison")
+        assert len(r.keys) == 2 and r.code == "year_mismatch"
+        assert not r.valid and r.why == ["p1: flow の条件を満たしません（not_breakdown）"]
+
+    def test_the_first_code_does_not_hide_the_others(self):
+        d = _regions(ov23=_part("｜海外", [5, 3, 2], year=2023, period="2023"),
+                     car23=_part("［自動車］", [5, 3, 2], year=2023, period="2023"),
+                     rate=_part("｜北米", [5, 3, 2], metric="単価", year=2023, period="2023"),
+                     rate2=_part("｜国内", [5, 3, 2], metric="単価"),
+                     na23=_part("｜北米", [5, 3, 2], year=2023, period="2023"))
+        assert forms.choose_form("flow", ["na", "ov23"], d) == ("flow", None, "overlapping_parts")
+        assert forms.choose_form("flow", ["jp", "car23"], d) == ("flow", None, "mixed_dimensions")
+        assert forms.choose_form("flow", ["rate", "rate2"], d) == ("flow", None, "not_additive")
+        assert forms.gate_flow(d, ["rate", "rate2"]) == "year_mismatch"
+        # parts of one whole that fail for another reason are still stacked
+        assert forms.choose_form("flow", ["jp", "na23"], d) == ("stacked_hbar", "flow_unfit:year_mismatch", None)
+        # a stacked bar somebody asks for by name is the validator's business, as before
+        assert forms.choose_form("stacked_hbar", ["na", "ov23"], d) == ("stacked_hbar", None, None)
+
+
+class TestReviewNames:
+    def test_names_are_the_sources_spelling(self):
+        names = ("EMEA", "Americas", "APAC")
+        r = _ask(_table(TABLE, names, fmt="EBITDA（{}）", total=SUMS))
+        p = r.valid[0]
+        assert [s["name"] for s in p["series"]] == ["EMEA", "Americas", "APAC"] and p["part_of"] == "EBITDA 2024"
+        assert {r.data[k]["metric_key"] for k in r.keys} == {"ebitda［emea］", "ebitda［americas］", "ebitda［apac］"}
+
+    def test_a_translated_scope_keeps_the_data_layers_word(self):
+        r = _ask(_table(TABLE, ("Japan", "North America", "Europe"), fmt="Revenue ({})"))
+        p = r.valid[0]
+        assert [s["name"] for s in p["series"]] == ["日本", "北米", "欧州"] and p["part_of"] == "Revenue 2024"
+        # different spellings of the metric: the word they share
+        p = _one(_panel("flow", *KEYS), _regions())
+        assert p["part_of"] == "売上高 2024"
+        cat = _build(_points(segments=False), new_forms=True)
+        data, key = cat.to_data(extended=True), _by_metric(cat)
+        regions = [key[f"売上高｜{r}"] for r in ("国内", "北米", "欧州")]
+        assert forms.flow_part_names(data, regions) == ("売上高", ["国内", "北米", "欧州"])
+
+    def test_a_segment_of_mixed_case(self):
+        d = _data(a=_part("［ev］", [4, 3, 1], name="Revenue (EV) 2024"),
+                  b=_part("［cloud services］", [3, 2, 1], name="Revenue (Cloud Services) 2024"),
+                  all=_part("", [7, 5, 2], name="Revenue 2024"))
+        assert forms.flow_part_names(d, ["a", "b"]) == ("Revenue", ["EV", "Cloud Services"])
+
+    def test_malformed_groups_never_raise(self):
+        d = _regions(x=_part("｜中国", [1, 1, 1], year="2024"), y=_part("｜中東", [1, 1, 1], year=True, period=5))
+        assert forms.flow_groups(d) == [KEYS] and forms.candidate_counts(d)["flow"] == 1
