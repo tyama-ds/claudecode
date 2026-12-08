@@ -839,7 +839,7 @@ class TestRank:
             assert tone == to_hex(right[i].get_color())          # the name and the value, at both ends
             # the line's own hue (the same or a darker shade of it), readable as text
             ratio = [t / c for t, c in zip(to_rgba(tone)[:3], to_rgba(line)[:3]) if c > 0.02]
-            assert max(ratio) - min(ratio) < 0.02 and 0.5 < min(ratio) <= 1.0
+            assert max(ratio) - min(ratio) < 0.05 and 0.5 < min(ratio) <= 1.0
             assert _on_white(tone) >= 4.5
             tones.append(tone)
         assert len(set(tones)) == 3

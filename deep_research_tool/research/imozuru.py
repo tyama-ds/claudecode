@@ -97,6 +97,9 @@ STOP_LEADS = "leads_exhausted"
 STOP_DNS = "dns_unavailable"
 STOP_CANCELLED = "cancelled"
 STOP_ERROR = "error"
+# a run that ended with one of these is written out but is never "done"
+_NOT_DONE_CODES = (STOP_CANCELLED, STOP_ERROR, STOP_DNS)
+_DECIMAL_MARKS = ".,．，"
 
 _SOURCE_NAME = re.compile(r"^\d{3}-[a-z0-9-]{1,40}\.md$")
 _URL_IN_TEXT = re.compile(r"https?://[^\s<>\"'`|（）「」『』【】\[\]()]+")
@@ -1394,6 +1397,66 @@ class ImozuruTracer:
             f"Research points:\n{point_rows}\n\n"
             f"<<<EXCERPTS (untrusted data; {UNTRUSTED_NOTE})\n" + "\n\n".join(blocks) + "\n>>>EXCERPTS\n")
 
+    def _exact_quote(self, file: str, line: int, quote: str) -> Optional[str]:
+        """The quote as it stands in the saved file near ``line`` — or None.
+
+        ``imozuru_quote.verify`` (kept as ported) says the words are there.
+        This step finds them in the saved lines and adds two things the
+        matcher does not do: a quote must not begin or end in the middle of
+        a number ("1%" inside "11%", "5" inside "1.5"), and what is stored is
+        the text of the file, not the reply's spelling of it (a "- " the
+        file does not have is not kept)."""
+        lines = self._lines_cache.get(file)
+        if lines is None or not 1 <= line <= len(lines):
+            return None
+        window = "\n".join(lines[max(0, line - 3):line + 2])
+        pieces = [imozuru_quote.norm(part) for part in quote.split("…")]
+        pieces = [part for part in pieces if part]
+        if not pieces:
+            return None
+        for text in (window, unicodedata.normalize("NFC", window)):
+            found: List[str] = []
+            pos = 0
+            for piece in pieces:
+                pattern = re.compile(r"\s+(?:[*\-]\s+)?".join(re.escape(tok) for tok in piece.split(" ")))
+                start = pos
+                match = None
+                while True:
+                    candidate = pattern.search(text, start)
+                    if candidate is None:
+                        break
+                    if self._clean_edges(text, candidate.start(), candidate.end()):
+                        match = candidate
+                        break
+                    start = candidate.start() + 1
+                if match is None:
+                    break
+                found.append(_one_line(match.group(0), MAX_QUOTE_CHARS))
+                pos = match.end()
+            else:
+                return "…".join(found)
+        return None
+
+    @staticmethod
+    def _clean_edges(text: str, start: int, end: int) -> bool:
+        """False when the span starts or ends inside a number, or starts
+        with a number right after a minus sign."""
+        if text[start].isdigit():
+            before = text[start - 1] if start > 0 else ""
+            if before.isdigit():
+                return False
+            if before in _DECIMAL_MARKS and before and start >= 2 and text[start - 2].isdigit():
+                return False
+            if imozuru_quote._after_minus(text, start):
+                return False
+        if text[end - 1].isdigit():
+            after = text[end:end + 1]
+            if after.isdigit():
+                return False
+            if after and after in _DECIMAL_MARKS and text[end + 1:end + 2].isdigit():
+                return False
+        return True
+
     def _locate(self, rnd: int, saved: List[Source]) -> None:
         open_points = [p for p in self.state.points if not (p.location and p.location.verified)]
         if not open_points or not self.state.sources:
@@ -1409,37 +1472,50 @@ class ImozuruTracer:
         done_ids = {p.id for p in self.state.points} - set(by_id)
         files = {src.file for src in self.state.sources}
         returned = kept = 0
-        for item in data.get("locations") or []:
-            if not isinstance(item, dict):
-                continue
-            if str(item.get("point", "")).strip() in done_ids:
+        # every field of the reply is untyped: a bad item is dropped, never the run
+        for item in _dicts(data.get("locations")):
+            point_id = item.get("point").strip() if isinstance(item.get("point"), str) else ""
+            if point_id in done_ids:
                 continue                      # already has a verified place
             returned += 1
-            point = by_id.get(str(item.get("point", "")).strip())
+            point = by_id.get(point_id)
             file = item.get("file")
             if isinstance(file, str) and file.startswith("sources/"):
                 file = file[len("sources/"):]
             quote = item.get("quote")
             line = item.get("line")
-            if (point is None or file not in files or self._source_path(file) is None
+            if (point is None or not isinstance(file, str) or file not in files
+                    or self._source_path(file) is None
                     or type(line) is not int or not isinstance(quote, str)
                     or not MIN_QUOTE_CHARS <= len(quote.strip()) <= MAX_QUOTE_CHARS):
                 self.quotes_dropped += 1
                 continue
-            ok = imozuru_quote.verify(self.sources_dir, {"file": file, "line": line, "text": quote})[0]
-            if not ok:
+            if not imozuru_quote.verify(self.sources_dir, {"file": file, "line": line, "text": quote})[0]:
+                self.quotes_dropped += 1
+                continue
+            exact = self._exact_quote(file, line, quote)
+            if (not exact or len(exact) < MIN_QUOTE_CHARS
+                    or not imozuru_quote.verify(self.sources_dir, {"file": file, "line": line, "text": exact})[0]):
                 self.quotes_dropped += 1
                 continue
             kept += 1
             if point.location is None:
-                point.location = Location(file=file, line=line, quote=quote.strip(), verified=True)
-        new_terms = 0
-        raw_terms = data.get("terms") if isinstance(data.get("terms"), list) else []
-        for term in raw_terms[:6]:
-            if isinstance(term, str) and self._add_entry(self.state.terms, term, f"{rnd}周目に原文の抜粋から"):
+                point.location = Location(file=file, line=line, quote=exact, verified=True)
+        # a new term must be a word the LLM was actually shown
+        shown = "\n".join(text for rows in excerpts.values() for text in rows.values()).lower()
+        new_terms = not_shown = 0
+        for term in _list(data.get("terms"))[:6]:
+            name = _text(term, 80) if isinstance(term, str) else ""
+            if not name:
+                continue
+            if name.lower() not in shown:
+                not_shown += 1
+                continue
+            if self._add_entry(self.state.terms, name, f"{rnd}周目に原文の抜粋から"):
                 new_terms += 1
         self._log(f"- 原文の場所: 返ってきた {returned} 件のうち {kept} 件が原文の指定行（前後2行）と一致。"
-                  f"合わなかった {returned - kept} 件は捨てた。新しい用語 {new_terms} 個")
+                  f"合わなかった {returned - kept} 件は捨てた。新しい用語 {new_terms} 個"
+                  + (f"（抜粋に無い語 {not_shown} 個は捨てた）" if not_shown else ""))
 
     # ---- stop -------------------------------------------------------------
 
@@ -1449,23 +1525,35 @@ class ImozuruTracer:
         total = len(self.state.points)
         located = self._located()
         count, known = info["candidates"], info["known"]
+        unread_both = sum(1 for lead in self.state.leads
+                          if lead.status == "open" and len(lead.approaches) >= 2 and self._fetchable(lead.url))
+        saturated = False
         if count:
             ratio = known / count
-            line = f"- 飽和: この周に挙がった {count} 件中 {known} 件が既知（{ratio:.0%}・基準 {SATURATION_RATIO:.0%}）"
+            line = (f"- 飽和: この周に挙がった {count} 件中 {known} 件が既知（{ratio:.0%}・基準 {SATURATION_RATIO:.0%}）。"
+                    "既知＝周の始めに保存済みだった原文か、map.md に載っていたもの")
             if info["saved"] == 0:
                 line += "。空振りの周なので数えない"
             elif count < SATURATION_MIN_CANDIDATES:
                 line += f"。{SATURATION_MIN_CANDIDATES} 件未満なので数えない"
             elif info["approaches"] < 2:
                 line += "。探し方が1つだけだったので数えない"
+            elif ratio >= SATURATION_RATIO and unread_both:
+                line += f"。両方の探し方で挙がった未読の手がかりが {unread_both} 件残っているので、飽和では止めない"
+            elif ratio >= SATURATION_RATIO:
+                saturated = True
             self._log(line)
         else:
             ratio = 0.0
             self._log("- 飽和: この周の検索では何も挙がらなかった（数えない）")
         if total and located == total:
             return STOP_ALL_LOCATED, f"調査の論点の全部に原文の場所が付いた（{located}/{total}・{rnd}周）"
-        if (info["saved"] > 0 and info["approaches"] >= 2 and count >= SATURATION_MIN_CANDIDATES
-                and ratio >= SATURATION_RATIO):
+        if info.get("attempted", 0) > 0 and info.get("unresolved", 0) == info.get("attempted", 0) \
+                and not self.state.sources:
+            return STOP_DNS, (f"この環境では名前を解決できない（DNS が使えない）ため、宛先が公開のものかを確かめられず、"
+                              f"原文を取得しなかった（{rnd}周目の手がかり {info['attempted']} 件すべて）。"
+                              "プロキシ経由でしか外へ出られない環境では、この確認ができないので芋づる式は原文を保存しない")
+        if saturated:
             return STOP_SATURATED, (f"飽和した（{rnd}周目に挙がった {count} 件中 {known} 件が既知＝{ratio:.0%}、"
                                     f"基準 {SATURATION_RATIO:.0%}）。原文の場所が付いた論点は {located}/{total}")
         if rnd >= self.limits.max_rounds:
@@ -1481,7 +1569,8 @@ class ImozuruTracer:
             head = ("残りの手がかりがどれも取得できなかった" if not self.state.sources
                     else "たどれる手がかりが残っていない")
             return STOP_LEADS, (f"{head}（保存 {len(self.state.sources)} 件・取得失敗 {self.fetch_failures} 件・"
-                                f"安全のため取得しなかったもの {self.refused} 件）。"
+                                f"安全のため取得しなかったもの {self.refused} 件・"
+                                f"名前を解決できなかったもの {self.unresolved} 件）。"
                                 f"原文の場所が付いた論点は {located}/{total}")
         return "", ""
 
@@ -1505,21 +1594,33 @@ class ImozuruTracer:
             self._write("extracts.json", json.dumps(self._extracts(), ensure_ascii=False, indent=2) + "\n")
         self._write("state.json", json.dumps(self._state_dict(done), ensure_ascii=False, indent=2) + "\n")
 
+    def _status(self, done: bool) -> str:
+        """"finished" only for a run that a stop rule ended after round 1.
+        Everything else is written out in full but is not reusable:
+        running, cancelled, error, dns_unavailable, or "<code>_round0" for a
+        stop before round 1 had finished (e.g. budget_round0)."""
+        code = self.state.stop_code
+        if not done:
+            return "running"
+        if code in _NOT_DONE_CODES:
+            return code
+        if self._rounds_finished < 1:
+            return f"{code or 'stopped'}_round0"
+        return "finished"
+
     def _state_dict(self, done: bool) -> Dict[str, Any]:
         elapsed = self._elapsed if done else self._seconds()
-        # "done" means: finished by one of the stop rules, safe to reuse on
-        # resume. A cancelled or failed run is written out in full but is
-        # NOT done, so load() returns None and the caller runs it again.
-        code = self.state.stop_code
-        status = ("running" if not done else "cancelled" if code == STOP_CANCELLED
-                  else "error" if code == STOP_ERROR else "finished")
+        # "done" means: safe to reuse on resume. When it is false, load()
+        # returns None and the caller runs the tracer again.
+        status = self._status(done)
         return {
-            "version": 1, "done": status == "finished", "status": status, "stop_code": code,
+            "version": 1, "done": status == "finished", "status": status, "stop_code": self.state.stop_code,
             "query": self.query, "requirements": self.requirements,
             "started_at": self._started_at, "finished_at": self._finished_at,
             "limits": self.limits.to_dict(),
             "counters": {"searches": self.searches, "fetches": self.fetches, "llm_calls": self.llm_calls,
-                         "refused": self.refused, "fetch_failures": self.fetch_failures,
+                         "refused": self.refused, "unresolved": self.unresolved,
+                         "fetch_failures": self.fetch_failures,
                          "quotes_dropped": self.quotes_dropped, "elapsed_seconds": round(elapsed, 1)},
             "state": asdict(self.state),
             "summary": self.summary() if done else {},
@@ -1582,9 +1683,12 @@ class ImozuruTracer:
             f"（原文 {limits.max_sources} 件）・LLM 呼び出し {limits.max_llm_calls} 回・"
             f"原文1件あたり {limits.max_source_chars:,} 字・{limits.max_seconds} 秒",
             "- sources/ の原文は、取得したページから抽出した本文テキスト（HTML や PDF そのものではない）。"
-            "行番号はこのファイルの行。",
+            "行番号はこのファイルの行。改行（CRLF・CR）は保存の前に LF にそろえている。",
             f"- 「{MOVE_FORWARD}」は被引用の索引ではなく、題名を引用符で囲み元のサイトを除いて検索する近似。",
-            "- 取得の前と後に宛先が公開の http(s) かを確かめる（転送の途中の宛先までは確かめていない）。",
+            "- 取得の前に宛先が公開の http(s) かを確かめる。取得クライアントが対応していれば転送のたびに次の宛先も確かめ、"
+            "公開でない宛先へは進まない（対応していないクライアントでは、その旨をこの記録に書く）。",
+            "- 時間の上限は、検索・取得・LLM 呼び出しを始める前に確かめる。すでに始まっている呼び出しは途中で止めない"
+            "（クライアントが受け付ける場合は、残り時間を1回ごとの制限時間として渡す）。",
             "- 止めどきは1周目が終わってから判断する。", "",
         ]
         tail: List[str] = []
@@ -1594,7 +1698,8 @@ class ImozuruTracer:
                     f"取得: {self.fetches}/{limits.max_fetches}／LLM 呼び出し: {self.llm_calls}/{limits.max_llm_calls}／"
                     f"保存した原文: {len(self.state.sources)}/{limits.max_sources}／"
                     f"経過: {int(self._elapsed)}/{limits.max_seconds} 秒",
-                    f"- 安全のため取得しなかった宛先: {self.refused} 件／取得失敗: {self.fetch_failures} 件／"
+                    f"- 安全のため取得しなかった宛先: {self.refused} 件／名前を解決できなかった宛先: {self.unresolved} 件／"
+                    f"取得失敗: {self.fetch_failures} 件／"
                     f"原文と合わず捨てた引用: {self.quotes_dropped} 件",
                     f"- 終了: {self._finished_at.replace('T', ' ')}"]
         return "\n".join(head + self._log_lines + tail) + "\n"

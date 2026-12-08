@@ -34,7 +34,7 @@ ZERO = dict.fromkeys(("donut", "slope", "line_period", "ridge", "scatter", "heat
 # the keys of a resolved panel the renderers read (the contract)
 BUBBLE_KEYS = {"id", "form", "title", "unit", "caption", "judgment", "labels", "series", "notes",
                "x_title", "y_title", "x_unit", "y_unit", "x_range", "y_range", "emphasis",
-               "size_title", "size_unit", "size_range"}
+               "size_title", "size_unit", "size_range", "size_floor"}
 RANK_KEYS = {"id", "form", "title", "unit", "caption", "judgment", "labels", "series", "notes",
              "x", "n", "decimals"}
 SERIES_KEYS = {"name", "role", "values", "basis", "sources"}
@@ -363,7 +363,9 @@ class TestRanks:
         ([7, 7, 7], [1, 1, 1]),
         ([1, 2, 2, 3, 3, 3], [6, 4, 4, 1, 1, 1]),
         ([-1.5, -0.5, 0.0], [3, 2, 1]),                               # by size, not by magnitude
-        ([0.1 + 0.2, 0.3], [1, 2]),                                   # the data's numbers, as they are
+        ([0.1 + 0.2, 0.3], [1, 1]),                                   # float noise is no difference
+        ([1.2345, 1.2344, 1.2346], [2, 3, 1]),                        # compared at 4 decimals…
+        ([1.234561, 1.234562, 1.0], [1, 1, 3]),                       # …beyond them: one rank
         ([2.0], [1]), ([], []),
     ])
     def test_rank_by_size(self, values, ranks):
@@ -554,6 +556,7 @@ class TestResolveBubble:
         # the design's example, to the digit
         assert (p["x_title"], p["y_title"], p["x_unit"], p["y_unit"]) == ("売上高 2024", "営業利益率 2024", "億円", "%")
         assert (p["size_title"], p["size_unit"], p["size_range"]) == ("従業員数 2024", "人", [900.0, 12000.0])
+        assert p["size_floor"] == pytest.approx(12000 * 9 / 676) and type(p["size_floor"]) is float
         assert p["x_range"] == [174.0, 1326.0] and p["y_range"] == [4.17, 16.33]
         assert p["emphasis"] == "A社" and p["notes"] == [SIZE_NOTE] and p["unit"] == "%"
         assert p["title"] == "売上高と営業利益率（2024年）"
@@ -646,12 +649,14 @@ class TestResolveBubble:
     def test_sizes_over_four_orders_of_magnitude(self):
         p = _one(_panel("bubble", *XYZ), _size([1250000, 125, 0.5, 31000]))
         assert p["size_range"] == [0.5, 1250000.0] and p["series"][2]["values"] == [1250000.0, 125.0, 0.5, 31000.0]
+        assert p["notes"] == [SIZE_NOTE, forms.BUBBLE_FLOOR_NOTE]
 
-    def test_a_size_without_a_unit(self):
+    def test_a_size_without_a_unit_is_no_area(self):
         p = _one(_panel("bubble", *XYZ), _size([12000, 7000, 2500, 900], unit="", metric="店舗"))
-        assert p["size_unit"] == "" and p["notes"] == ["円の面積＝店舗 2024"]
+        assert (p["form"], p["form_reason"]) == ("scatter", "bubble_unfit:not_additive")
         assert forms.bubble_size_note("従業員数 2024", "人") == SIZE_NOTE == forms.BUBBLE_SIZE_NOTE.format(
             title="従業員数 2024", unit="人")
+        assert forms.bubble_size_note("店舗 2024", "") == "円の面積＝店舗 2024"
 
     def test_limits(self):
         def many(n):
@@ -885,7 +890,8 @@ class TestResolveRank:
         assert "順位の注記がありません" in broken(lambda p: p["notes"].__setitem__(0, RANK_NOTE.format(n=5)))
         assert "n が系列数と一致しません" in broken(lambda p: p.__setitem__("n", 5))
         assert "n が系列数と一致しません" in broken(lambda p: p.pop("n"))
-        assert "decimals がありません" in broken(lambda p: p.__setitem__("decimals", 3))
+        assert "decimals がありません" in broken(lambda p: p.__setitem__("decimals", 5))
+        assert "decimals がありません" in broken(lambda p: p.__setitem__("decimals", -1))
         assert "時間軸が必要です" in broken(lambda p: p.pop("x"))
         assert "時間軸が必要です" in broken(lambda p: p["x"].pop())
         assert "空白は描けません" in broken(lambda p: p["series"][2]["values"].__setitem__(1, None))
@@ -1361,3 +1367,198 @@ class TestEarlierLessons:
         p = _one(_rank_panel(*"abcde"), d)
         assert (p["form"], p["form_reason"]) == ("line_xy", "rank_unfit:aggregate_row")
         assert "notes" not in p and all("ranks" not in s for s in p["series"])
+
+
+# ----------------------------------------------------------------------
+# found by the independent review of the first version
+# ----------------------------------------------------------------------
+
+class TestReviewSizeIsAnAmount:
+    @pytest.mark.parametrize("unit, metric", [
+        ("歳", "従業員の年齢"), ("万円", "年間給与"), ("点", "顧客満足度"), ("万円", "年収"), ("万円", "給与"),
+        ("円", "時給"), ("円", "賃金"), ("円", "ARPU"), ("円", "定価"), ("円", "料金"), ("円", "運賃"), ("万円", "家賃"),
+        ("万円", "地価"), ("℃", "気温"), ("年", "勤続年数"), ("ppm", "濃度"), ("", "偏差値"), ("点", "スコア"),
+        ("万円", "生産性"), ("", "CPI"), ("円", "月給"), ("万円", "役員報酬"), ("時間", "労働時間"), ("日", "有給取得日数"),
+        ("USD", "Average salary"), ("USD", "Monthly rent"), ("years", "Tenure"), ("pts", "NPS score"),
+        ("人", "年齢"), ("件", "満足度スコア"), ("m2", "売場面積"), ("回", "来店回数")])
+    def test_a_level_or_a_price_is_no_area(self, unit, metric):
+        d = _size([41, 38, 45, 36], unit=unit, metric=metric)
+        assert forms.gate_bubble(d, XYZ) == "not_additive"
+        assert all("z" not in fit for fit in forms.bubble_sizes(d).values())
+        assert all("z" not in h.get("bubble_size", []) for h in forms.drawable_forms(d).values())
+        p = _one(_panel("bubble", *XYZ), d)
+        assert (p["form"], p["form_reason"], len(p["series"])) == ("scatter", "bubble_unfit:not_additive", 2)
+        # as an axis it is as good as any measure
+        assert forms.gate_scatter(d, ["x", "z"]) is None
+
+    @pytest.mark.parametrize("unit, metric", [
+        ("人", "従業員数"), ("名", "社員数"), ("万人", "会員数"), ("社", "取引先数"), ("件", "受注件数"), ("万台", "販売台数"),
+        ("店", "店舗数"), ("店舗", "店舗数"), ("個", "出荷個数"), ("本", "販売本数"), ("基", "設置基数"), ("戸", "供給戸数"),
+        ("世帯", "契約世帯数"), ("棟", "着工棟数"), ("拠点", "拠点数"), ("万トン", "生産量"), ("t", "出荷量"), ("kg", "出荷量"),
+        ("GWh", "発電量"), ("万kW", "設備容量"), ("MW", "発電容量"), ("億円", "研究開発費"), ("百万ドル", "設備投資額"),
+        ("億ユーロ", "受注高"), ("億元", "総資産"), ("million USD", "Capital expenditure"), ("people", "Headcount"),
+        ("units", "Shipments"), ("tons", "Output")])
+    def test_counts_and_amounts_are(self, unit, metric):
+        d = _size([41, 38, 45, 36], unit=unit, metric=metric)
+        assert forms.gate_bubble(d, XYZ) is None
+
+    def test_the_flow_gate_is_as_it_was(self):
+        # the new words narrow the bubble's area only
+        from deep_research_tool.tests.test_chart_stage3_forms import _part
+        d = _data(a=_part("｜国内", [400, 300, 100], metric="給与総額"), b=_part("｜北米", [300, 200, 100], metric="給与総額"))
+        assert forms.gate_flow(d, ["a", "b"]) is None
+
+
+class TestReviewPrintedTies:
+    TABLE = {"A社": [1.234, 1.3, 1.25, 1.2312], "B社": [1.231, 1.28, 1.31, 1.2349], "C社": [0.9, 1.1, 1.32, 1.1]}
+
+    def test_values_with_different_ranks_never_print_the_same(self):
+        p = _one(_rank_panel("a", "b", "c"), _makers(self.TABLE))
+        assert p["decimals"] == 3                                     # 1.234 / 1.231 and 1.231 / 1.235 tell apart
+        d = p["decimals"]
+        for j in range(4):
+            shown = {}
+            for s in p["series"]:
+                shown.setdefault(f"{s['values'][j]:.{d}f}", set()).add(s["ranks"][j])
+            assert all(len(ranks) == 1 for ranks in shown.values()), (j, shown)
+        assert TIE_NOTE not in p["notes"]
+        validate([p], style="enhanced", new_forms=True)
+
+    def test_decimals_stay_as_written_when_that_is_enough(self):
+        assert _one(_rank_panel(), _makers())["decimals"] == 0
+        table = {"A社": [1.25, 2.5, 3.0], "B社": [2.0, 2.0, 2.0], "C社": [3.5, 1.0, 0.5]}
+        assert _one(_rank_panel("a", "b", "c"), _makers(table, labels=YEARS[:3]))["decimals"] == 2
+        table = {"A社": [1.2341, 2.5, 3.0], "B社": [1.2344, 2.0, 2.0], "C社": [3.5, 1.0, 0.5]}
+        assert _one(_rank_panel("a", "b", "c"), _makers(table, labels=YEARS[:3]))["decimals"] == 4
+
+    def test_beyond_four_decimals_the_values_tie_and_the_chart_says_so(self):
+        table = {"A社": [1.234561, 2.5, 3.0], "B社": [1.234562, 2.0, 2.0], "C社": [3.5, 1.0, 0.5]}
+        d = _makers(table, labels=YEARS[:3])
+        assert forms.gate_rank(d, ["a", "b", "c"]) is None
+        p = _one(_rank_panel("a", "b", "c"), d)
+        by = {s["values_ref"]: s["ranks"] for s in p["series"]}
+        assert by["a"][0] == by["b"][0] == 2 and p["decimals"] <= 4 and TIE_NOTE in p["notes"]
+        # a change the chart could not print is no change of rank
+        only = {"A社": [1.000001, 1.000002, 1.000001], "B社": [1.000002, 1.000001, 1.000002], "C社": [0.5, 0.6, 0.7]}
+        assert forms.gate_rank(_makers(only, labels=YEARS[:3]), ["a", "b", "c"]) == "no_rank_change"
+        assert forms.rank_decimals([[1.0, 2.0], [1.5, 1.25]]) == 2 and forms.RANK_DECIMALS_MAX == 4
+
+
+class TestReviewWholes:
+    WHOLES = ["全国", "世界", "世界全体", "全産業", "全業種", "国内市場", "全メーカー", "全店", "連結", "全世界", "全国（参考）",
+              "Worldwide", "Global"]
+    NAMES = ["全国農業協同組合連合会", "世界銀行", "全日本空輸", "連結会計システム株式会社", "全国保証", "世界堂", "全日空",
+             "東京都", "グローバル・ブレイン", "World Bank", "National Grid", "国内市場調査研究所"]
+
+    @pytest.mark.parametrize("label", WHOLES)
+    def test_the_whole_is_not_an_entity(self, label):
+        assert forms.is_aggregate_label(label)
+        d = _makers(dict(SHIPPED, **{label: [330, 350, 379, 408]}))
+        assert forms.gate_rank(d, list("abcde")) == "aggregate_row" and forms.rank_groups(d) == [ABCD]
+        five = FIRMS + [label]
+        d = _data(x=_cmp(five, [1200, 800, 450, 300, 2750]),
+                  y=_cmp(five, [12.5, 8.0, 15.0, 5.5, 10.9], unit="%", metric="営業利益率"),
+                  z=_cmp(five, [12000, 7000, 2500, 900, 22400], unit="人", metric="従業員数"))
+        p = _one(_panel("bubble", *XYZ), d)
+        assert p["labels"] == FIRMS and p["notes"] == [SIZE_NOTE, forms.SCATTER_AGGREGATE_NOTE.format(n=1)]
+
+    @pytest.mark.parametrize("label", NAMES)
+    def test_real_names_stay_entities(self, label):
+        assert not forms.is_aggregate_label(label)
+
+    def test_prefectures_and_the_country_from_real_points(self):
+        table = {"東京都": [100, 110, 105, 120], "大阪府": [90, 115, 100, 110], "愛知県": [95, 100, 108, 100],
+                 "全国": [900, 950, 980, 1000]}
+        pts = [_dp(e, "出荷額", y, v, "億円") for e, values in table.items() for y, v in zip(SHIP_YEARS, values)]
+        cat = _build(pts, new_forms=True)
+        data, key = cat.to_data(extended=True), _named(cat)
+        keys = [key[f"{e} 出荷額"] for e in table]
+        assert forms.gate_rank(data, keys) == "aggregate_row" and forms.gate_rank(data, keys[:3]) is None
+        assert [sorted(g) for g in forms.rank_groups(data)] == [sorted(keys[:3])]
+
+
+class TestReviewFloor:
+    def test_floored_circles_are_disclosed(self):
+        five = FIRMS + ["E社"]
+        d = _data(x=_cmp(five, [1200, 800, 450, 300, 90]),
+                  y=_cmp(five, [12.5, 8.0, 15.0, 5.5, 7.0], unit="%", metric="営業利益率"),
+                  z=_cmp(five, [10000, 2500, 100, 4, 1], unit="人", metric="従業員数"))
+        p = _one(_panel("bubble", *XYZ), d)
+        assert p["size_floor"] == pytest.approx(10000 * (3 / 26) ** 2) == pytest.approx(133.136, abs=1e-3)
+        assert p["notes"] == [SIZE_NOTE, forms.BUBBLE_FLOOR_NOTE]
+        assert forms.BUBBLE_FLOOR_NOTE == "値が最大の約 1.3% に満たない円は、見える最小の大きさで描いています（面積は値に比例していません）"
+        assert [v < p["size_floor"] for v in p["series"][2]["values"]] == [False, False, True, True, True]
+
+    def test_the_note_comes_right_after_the_size_note(self):
+        d = _data(x=_cmp(["E社", "A社", "B社", "C社", "D社"], [90, 1200, 800, 450, 300]), y=MARGIN,
+                  z=_cmp(FIRMS, [12000, 7000, 2500, 9], unit="人", metric="従業員数"))
+        p = _one(_panel("bubble", *XYZ), d)
+        assert p["notes"] == [SIZE_NOTE, forms.BUBBLE_FLOOR_NOTE, forms.BUBBLE_DROPPED_NOTE.format(n=1)]
+
+    def test_no_note_when_every_circle_shows_its_value(self):
+        p = _one(_panel("bubble", *XYZ), _size([12000, 7000, 2500, 160]))     # 160 ≥ 159.76
+        assert p["notes"] == [SIZE_NOTE] and p["size_floor"] < 160
+        assert forms.BUBBLE_FLOOR_NOTE in _one(_panel("bubble", *XYZ), _size([12000, 7000, 2500, 159]))["notes"]
+
+    def test_validate_checks_the_floor(self):
+        base = _one(_panel("bubble", *XYZ), _size([12000, 7000, 2500, 9]))
+
+        def broken(change):
+            p = json.loads(json.dumps(base))
+            change(p)
+            with pytest.raises(SpecError) as e:
+                validate([p], style="enhanced", new_forms=True)
+            return str(e.value)
+        validate([json.loads(json.dumps(base))], style="enhanced", new_forms=True)
+        assert "size_floor" in broken(lambda p: p.pop("size_floor"))
+        assert "size_floor" in broken(lambda p: p.__setitem__("size_floor", 1.0))
+        assert "size_floor" in broken(lambda p: p.__setitem__("size_floor", None))
+        assert "注記が値と一致しません" in broken(lambda p: p["notes"].pop(1))
+        ok = _one(_panel("bubble", *XYZ), _three())
+        ok["notes"].insert(1, forms.BUBBLE_FLOOR_NOTE)
+        with pytest.raises(SpecError, match="注記が値と一致しません"):
+            validate([ok], style="enhanced", new_forms=True)
+
+
+class TestReviewSameMeasure:
+    FIVE = FIRMS + ["E社"]
+
+    def _d(self, size, **kw):
+        return _data(x=_cmp(self.FIVE, [1200, 800, 450, 300, 90]),
+                     y=_cmp(self.FIVE, [12.5, 8.0, 15.0, 5.5, 7.0], unit="%", metric="営業利益率"),
+                     z=_cmp(self.FIVE, size, **kw))
+
+    def test_one_measure_in_a_coarser_unit(self):
+        d = self._d([0.12, 0.08, 0.05, 0.03, 0.01], unit="十兆円", metric="売上収益")
+        assert forms.gate_bubble(d, XYZ) == "same_metric" and forms.bubble_sizes(d) == {}
+
+    def test_one_measure_under_another_name(self):
+        d = self._d([1210, 790, 455, 300, 90], unit="億円", metric="連結売上高")
+        assert forms.gate_bubble(d, XYZ) == "same_metric"
+        p = _one(_panel("bubble", *XYZ), d)
+        assert (p["form"], p["form_reason"]) == ("scatter", "bubble_unfit:same_metric")
+
+    def test_a_measure_of_its_own_still_passes(self):
+        assert forms.gate_bubble(self._d([12000, 7000, 2500, 900, 300], unit="人", metric="従業員数"), XYZ) is None
+        assert forms.gate_bubble(self._d([150, 64, 60, 20, 3], unit="億円", metric="営業利益"), XYZ) is None
+        assert forms.gate_bubble(self._d([35, 12, 9, 4, 2], unit="店", metric="店舗数"), XYZ) is None
+        tiny = _data(x=_cmp(FIRMS, [1e-8, 2e-8, 3e-8, 9e-8]), y=MARGIN, z=HEADS)
+        assert forms.gate_bubble(tiny, XYZ) is None
+
+
+class TestReviewLowerIsBetter:
+    @pytest.mark.parametrize("metric, unit", [
+        ("不良率", "%"), ("離職率", "%"), ("納期", "日"), ("製造コスト", "億円"), ("待ち時間", "分"), ("故障件数", "件"),
+        ("事故件数", "件"), ("失業率", "%"), ("営業損失", "億円"), ("有利子負債", "億円"), ("販売費用", "億円"),
+        ("売上原価", "億円"), ("リードタイム", "日"), ("遅延件数", "件"), ("CO2排出量", "万t"), ("予測誤差", "%"),
+        ("エラー件数", "件"), ("欠陥数", "件"), ("Defect rate", "%"), ("Operating costs", "USD"), ("Net loss", "USD"),
+        ("Lead time", "days"), ("CO2 emissions", "t")])
+    def test_refused_and_drawn_as_lines(self, metric, unit):
+        d = _makers(metric=metric, unit=unit, base=unit)
+        assert forms.gate_rank(d, ABCD) == "lower_is_better"
+        assert forms.rank_groups(d) == [] and forms.candidate_counts(d)["rank"] == 0
+        assert forms.choose_form("rank", ABCD, d) == ("line_xy", "rank_unfit:lower_is_better", None)
+
+    @pytest.mark.parametrize("metric", ["出荷台数", "売上高", "営業利益", "店舗数", "Glossy paper output", "Costco sales"])
+    def test_other_metrics_are_ranked(self, metric):
+        assert forms.gate_rank(_makers(metric=metric), ABCD) is None

@@ -814,6 +814,30 @@ class TestRankConfig:
         tips = [t for row in _node(tmp_path, [p])["panels"]["rnd"]["tips"] for t in row]
         assert "C社, 2024: 1,000.00（2位）" in tips and "A社, 2022: 0.125（1位）" in tips and "C社, 2022: -0.004（2位）" in tips
 
+    def test_up_to_four_decimals(self, tmp_path):
+        # values of one period that have different ranks print differently
+        rows = {"A社": [0.0125, 0.0131, 0.01234], "B社": [0.0124, 0.0139, 0.01236], "C社": [0.5, 0.25, 0.125]}
+        for dec, want in ((3, ["0.012", "0.012"]), (4, ["0.0123", "0.0124"])):
+            p = rank("d4", ["2022", "2023", "2024"], [2022, 2023, 2024], rows, decimals=dec, unit="兆円")
+            out = _node(tmp_path, [p])
+            assert out["errors"] == []
+            d = out["panels"]["d4"]
+            shown = {s["label"]: s["shown"] for s in d["sets"]}
+            assert [shown["A社"][1], shown["B社"][1]] == want and shown["C社"][1] == ("0.125" if dec == 3 else "0.1250")
+            assert "A社, 2024: 0.01234 兆円（3位）" in d["tips"][2] + d["tips"][1]
+        _, _, cells, _ = _cells(d["table"])
+        assert cells["A社"] == ["0.0125（2位）", "0.0131（3位）", "0.0123（3位）"]
+
+    def test_the_notes_stay_first_when_the_names_are_listed(self, tmp_path):
+        r, b = rank_uncertain(), bubble_span()
+        out = _node(tmp_path, [r, b])["panels"]
+        strip = lambda items: [_unesc(re.sub(r"<[^>]+>", "", x)) for x in items]
+        assert strip(out["rkfc"]["names"])[1:] == ["A社 95", "C社 80", "B社 68", "D社 60"]
+        # (the page puts the list of names between these two parts, never before the first)
+        assert _spans(out["rkfc"]["legend"]) == [RANK_NOTE.format(n=4), "単位：万台", NOTE_HOLLOW, NOTE_FORECAST]
+        assert strip(out["bbspan"]["head"])[:2] == ["円の面積＝従業員数 2024（人）", BUBBLE_FLOOR_NOTE]
+        assert out["bbspan"]["tail"] == [] and len(out["bbspan"]["head"]) == 3
+
     def test_a_broken_contract_is_refused_per_panel(self, tmp_path):
         def broken(pid, fn=None, **kw):
             p = rank_example()
@@ -933,6 +957,7 @@ def _check_bubbles(p, f):
     want = {str(n): (x, y, z) for n, x, y, z in zip(p["labels"], xs, ys, zs)}
     assert sorted(q["name"] for q in f["points"]) == sorted(want)
     big, top = rmax(f["w"]), max(zs)
+    floor = p.get("size_floor", top * LEAST ** 2)                              # (a hand-built panel may leave it out)
     for q in f["points"]:
         x, y, z = want[q["name"]]
         assert q["vx"] == pytest.approx(x, abs=(p["x_range"][1] - p["x_range"][0]) / 200)
@@ -940,7 +965,7 @@ def _check_bubbles(p, f):
         # the area is the value: r² / value is the same for every bubble (above the 3 px floor)
         # ... above the spec's floor; below it, the smallest circle (3/26 of the largest radius at every width)
         assert q["r"] == pytest.approx(radius(big, z, top), abs=0.01), q
-        if z >= p["size_floor"]:
+        if z >= floor:
             assert q["r"] ** 2 / z == pytest.approx(big ** 2 / top, rel=1e-3)
         else:
             assert q["r"] == pytest.approx(big * LEAST, abs=0.01)
@@ -953,7 +978,7 @@ def _check_bubbles(p, f):
     # the key: the largest and the smallest bubble at the radius they are drawn with, the real values
     lo, hi = min(zs), max(zs)
     assert [k["r"] for k in f["key"]] == pytest.approx([big, radius(big, lo, hi)][:len(f["key"])], abs=0.006)
-    assert all(k["text"].endswith(SMALLEST) == (i == 1 and lo < p["size_floor"]) for i, k in enumerate(f["key"]))
+    assert all(k["text"].endswith(SMALLEST) == (i == 1 and lo < floor) for i, k in enumerate(f["key"]))
     for k in f["key"]:
         assert k["w"] == pytest.approx(2 * k["r"], abs=0.1) and k["h"] == pytest.approx(2 * k["r"], abs=0.1)   # true size on the page
         assert f["lg"]["l"] - 0.5 <= k["l"] and k["r"] > 0 and k["l"] + k["w"] <= f["lg"]["r"] + 0.5

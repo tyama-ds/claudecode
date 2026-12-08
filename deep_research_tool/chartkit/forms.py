@@ -939,10 +939,10 @@ def _size_unfit(row) -> bool:
 
 
 def _written_decimals(values: List[float]) -> int:
-    """The most decimals any value is written with (at most 6)."""
+    """The most decimals any value is written with (at most 12)."""
     d = 0
     for v in values:
-        text = f"{float(v):.6f}".rstrip("0")
+        text = f"{float(v):.12f}".rstrip("0")
         d = max(d, len(text) - text.index(".") - 1)
     return d
 
