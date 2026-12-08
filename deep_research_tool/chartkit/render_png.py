@@ -2593,6 +2593,7 @@ _AREA_LINESPACING = 1.1
 
 def _draw_area(fig, panel, L, forecast):
     from matplotlib.colors import to_rgba
+    from matplotlib.patheffects import withStroke
     from matplotlib.patches import Polygon
     ax = fig.add_subplot(111)
     series = panel["series"]
@@ -2681,6 +2682,12 @@ def _draw_area(fig, panel, L, forecast):
     tops = [ax.annotate(number(totals[j]), (x[j], totals[j]), textcoords="offset points", xytext=(0, 5),
                         ha=ha, va="bottom", fontsize=L["value"], color="#0b0b0b", annotation_clip=False,
                         zorder=6, gid=f"{_AREA_TOTAL_GID}:{j}") for j, ha in ((0, "left"), (n - 1, "right"))]
+    for t in tops:
+        # bold; a font without a bold face gets a thin outline instead
+        if _has_bold():
+            t.set_fontweight("bold")
+        else:
+            t.set_path_effects([withStroke(linewidth=0.3, foreground="#0b0b0b")])
     # what the stack is and its unit, once, above the plot
     head = str(panel.get("part_of") or "")
     head = head + (f"（{unit}）" if unit else "")
@@ -2869,7 +2876,7 @@ def _draw_spread(fig, panel, L, forecast):
         if len(have) > 1:
             # from the row's lowest to its highest dot: only that (no mean, no median)
             spans[j] = ax.plot([min(v for _k, v in have), max(v for _k, v in have)], [centres[j]] * 2,
-                               color="#898781",
+                               color=ROLE["context"],
                                linewidth=1.0, solid_capstyle="butt", zorder=2, gid=f"{_SPREAD_RANGE_GID}:{j}")[0]
         for k, v in have:
             color = CAT[k % len(CAT)]
@@ -2921,6 +2928,14 @@ def _draw_spread(fig, panel, L, forecast):
         _thin_value_ticks(fig, ax, True)
         _fit_axis_edges(fig, ax)
         _thin_value_ticks(fig, ax, True)
+        # (neighbouring tick labels keep the clear space the period labels keep)
+        need = _TICK_GAP_FIT * L["tick"] * px
+        for _ in range(6):
+            shown = [t.get_window_extent(renderer=renderer) for t in _shown_ticks(ax.xaxis, ax.get_xlim())]
+            if len(shown) <= 2 or not any(_overlaps(a, b, pad=need) for a, b in zip(shown, shown[1:])):
+                break
+            ax.xaxis.set_major_locator(mticker.MaxNLocator(nbins=max(2, len(shown) - 2)))
+            fig.canvas.draw()
         box = ax.get_window_extent(renderer=renderer)
         # the unit sits under the tick labels, whatever their height
         ticks = [t.get_window_extent(renderer=renderer).y0 for t in _shown_ticks(ax.xaxis, ax.get_xlim())]

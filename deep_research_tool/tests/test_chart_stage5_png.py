@@ -504,7 +504,7 @@ def _check_spread(fig, qa, panel):
         else:
             assert len(spans) == 1 and list(spans[0].get_xdata()) == [min(values), max(values)]
             assert list(spans[0].get_ydata()) == [centres[j]] * 2
-            assert spans[0].get_marker() in ("None", None, "") and to_hex(spans[0].get_color()) == "#898781"
+            assert spans[0].get_marker() in ("None", None, "") and to_hex(spans[0].get_color()) == "#888780"
     assert qa["spread_rings"] == sum(1 for k in panel["chosen"] if k is not None)
     assert qa["spread_rows"] == n and qa["spread_sources"] == m
     # the numbers: inside the plot, apart, off every dot, beside their own dot
@@ -596,6 +596,10 @@ class TestArea:
         assert _gid(ax, "area-total:0", "texts").get_text() == "700"
         assert _gid(ax, "area-total:3", "texts").get_text() == "900"
         assert qa["area_label_leaders"] == 0 and qa["value_lim"] == (0.0, panel["y_max"])
+        # the totals stand out: bold, or outlined where the font has no bold face
+        for j in (0, 3):
+            total = _gid(ax, f"area-total:{j}", "texts")
+            assert total.get_fontweight() == "bold" or total.get_path_effects()
         assert qa["x_lim"] == (2021.0, 2024.0)
 
     def test_the_first_series_is_the_bottom_band(self, draw):
