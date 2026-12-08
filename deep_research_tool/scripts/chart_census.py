@@ -123,7 +123,8 @@ def census_stage1(data: Dict[str, Any]) -> Dict[str, int]:
     """How many series of one chapter's catalog pass the real gates of
     the enhanced style's new forms (donut, slope, line_period; ridge:
     sets of series a panel takes 3-8 of; scatter: pairs of comparisons
-    of one year; heatmap: sets of 4-12 series). Needs a catalog written
+    of one year; heatmap: sets of 4-12 series; flow: published
+    breakdowns of one metric by region or segment). Needs a catalog written
     with the new forms on (it carries the metric keys); the chart step
     writes the same counts to chart_yield.json as ``candidates``. The
     loose 'scatter' / 'heatmap' shapes of ``census_chapter`` are the

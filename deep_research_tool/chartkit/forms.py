@@ -1,7 +1,8 @@
 """
 The new chart forms (enhanced style only): which data may be drawn as a
 donut, a slope chart, ridge bands or a line over sub-year periods
-(stage 1), as a scatter of two measures or a heatmap (stage 2).
+(stage 1), as a scatter of two measures or a heatmap (stage 2), as a
+two-column flow chart of a published breakdown (stage 3).
 
 The program decides, never the LLM: every gate is a pure function over
 one chapter's data (``SectionCatalog.to_data(extended=True)``) and
@@ -20,7 +21,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 STAGE1_FORMS = ("donut", "slope", "ridge", "line_period")
 STAGE2_FORMS = ("scatter", "heatmap")
-NEW_FORMS = STAGE1_FORMS + STAGE2_FORMS
+STAGE3_FORMS = ("flow",)
+NEW_FORMS = STAGE1_FORMS + STAGE2_FORMS + STAGE3_FORMS
 DONUT_ITEMS = (3, 6)
 DONUT_TOL_MAX = 1.5
 RIDGE_SERIES = (3, 8)
@@ -32,6 +34,10 @@ SCATTER_PARTNERS_MAX = 5      # partners named in a series' hint
 HEATMAP_ROWS = (4, 12)
 HEATMAP_COLS = (3, 24)
 HEATMAP_MIN_FILL = 0.6        # cells with a number / all cells
+FLOW_PARTS = (2, 6)           # the parts of the breakdown (right nodes)
+FLOW_ENTITIES = (2, 8)        # entities with a value for every part (left nodes)
+FLOW_TOTAL_TOL = 0.02         # the parts may exceed the reported total by this much (rounding)
+FLOW_AUTO_MIN = 3             # entities and parts of a stacked bar that becomes a flow
 
 SLOPE_NOTE = "青＝上昇、赤＝下落、灰＝横ばい"
 SLOPE_XSRC_NOTE = "薄灰＝出典の異なる2時点（増減は判定しない）"
@@ -40,6 +46,9 @@ SCATTER_DROPPED_NOTE = "片方の値しかない {n} 件は描いていません
 SCATTER_AGGREGATE_NOTE = "合計・平均・その他の行 {n} 件は描いていません"
 HEATMAP_BASIS_NOTE = "（ ）＝換算・導出・推定・二次"
 HEATMAP_FORECAST_NOTE = "破線の枠＝予測値"
+FLOW_SUM_NOTE = "ノードの数値は、図に描いた値の合計です（出典に内訳のある項目のみ）"
+FLOW_BASIS_NOTE = "斜線＝換算・二次の値"
+FLOW_PARTIAL_NOTE = "内訳の合計は、各社の全体の値より小さい場合があります"
 
 _PERIOD = re.compile(r"^((?:19|20)\d{2})(?:Q([1-4])|H([12])|-(0[1-9]|1[0-2]))?$")
 _PER_YEAR = {"annual": 1, "half": 2, "quarter": 4, "month": 12}
@@ -554,8 +563,217 @@ def gate_heatmap(data: Any, keys: Any, strict: bool = False) -> Optional[str]:
     return None
 
 
+# ----------------------------------------------------------------------
+# flow: a published breakdown (entity x part)
+# ----------------------------------------------------------------------
+
+# scope tags of the data layer that are the whole or a basis, never a part
+_FLOW_WHOLE = frozenset(("世界", "全世界", "グローバル", "全国", "連結", "単体", "実質", "名目", "前年比",
+                         "前年同期比", "前期比", "年平均", "累計", "累積", "税込", "税抜"))
+_FLOW_HOME = ("国内", "日本")
+_FLOW_ABROAD = ("海外", "国外")                      # contains every foreign region
+_FLOW_CONTAINS = {"国内": ("日本",), "北米": ("米国",), "欧米": ("欧州", "米国", "北米", "英国", "ドイツ"),
+                  # (アジア next to 日本 / 国内 is Asia without Japan: the usual 日本 / アジア /
+                  # 北米 / 欧州 breakdown; a reported total still bounds the sum)
+                  "アジア": ("中国", "インド", "韓国", "台湾", "東南アジア"),
+                  "欧州": ("英国", "ドイツ"), "中南米": ("南米",)}
+# a segment name that is a total, an average or a basis of the same
+# number (GAAP ベース / 調整後 / 計画) — not a part of it
+_FLOW_NOT_PART = re.compile(r"合計|総計|総額|全体|全社|全事業|全地域|ベース$|基準$|調整|実績|計画|目標|予想|見通し|修正"
+                            r"|前年|前期|当期|通期|上期|下期|半期|四半期|累計|累積|税込|税抜|税引"
+                            r"|total|gaap|ifrs|adjusted")
+_FLOW_NOT_REPORTED = ("導出", "推定")                # 換算 and 二次 are drawn (hatched)
+# not the parts of one whole: stacked, they would count an amount twice
+_FLOW_NO_STACK = ("not_breakdown", "overlapping_parts", "mixed_dimensions")
+
+
+def split_metric_key(key: Any) -> Tuple[str, str]:
+    """(base, qualifier) of a data-layer metric key: '売上高｜北米' →
+    ('売上高', '｜北米'), '売上高［自動車］｜北米' → ('売上高', '［自動車］｜北米'),
+    '売上高' → ('売上高', '')."""
+    s = str(key or "")
+    cut = min((i for i in (s.find("［"), s.find("｜")) if i > 0), default=len(s))
+    return s[:cut], s[cut:]
+
+
+def _qualifier(qualifier: str) -> Tuple[str, Tuple[str, ...]]:
+    """(the segment in ［］, the scope tags after ｜) of a qualifier."""
+    kept, _sep, scopes = str(qualifier or "").partition("｜")
+    return kept.strip("［］"), tuple(t for t in scopes.split("・") if t)
+
+
+def qualifier_name(qualifier: Any) -> str:
+    """How a qualifier reads: '｜北米' → '北米', '［自動車］' → '自動車',
+    '［自動車］｜北米' → '自動車・北米'."""
+    kept, scopes = _qualifier(str(qualifier or ""))
+    return "・".join(([kept] if kept else []) + list(scopes))
+
+
+def _regions_overlap(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    for x, y in ((a, b), (b, a)):
+        if x in _FLOW_ABROAD and y not in _FLOW_HOME:
+            return True
+        if y in _FLOW_CONTAINS.get(x, ()):
+            return True
+    return False
+
+
+def _whole_scope(scopes: Tuple[str, ...]) -> bool:
+    """A total, a basis or a period range among the scope tags."""
+    return any(t in _FLOW_WHOLE or t[:1].isdigit() for t in scopes)
+
+
+def _whole_segment(name: str) -> bool:
+    """A segment name that is no part (the source's own その他 is one)."""
+    n = _norm(name)
+    return bool(not n or _AGGREGATE_ROW.search(n) or _AVERAGE_ROW.search(n) or _FLOW_NOT_PART.search(n))
+
+
+def _flow_split(rows) -> Tuple[Optional[str], str, List[str]]:
+    """(code, the metric key of the whole, the part names) of series
+    meant as the parts of one breakdown. The qualifiers must differ in
+    ONE dimension: the regions of one metric (or of one segment of it),
+    or the segments of one metric (within one region) — regions and
+    segments together would count the same amount twice."""
+    split = [split_metric_key(d.get("metric_key")) for _k, d, _l in rows]
+    base = split[0][0]
+    quals = [q for _b, q in split]
+    if not base or any(b != base for b, _q in split) or not all(quals) or len(set(quals)) != len(quals):
+        return "not_breakdown", "", []
+    parts = [_qualifier(q) for q in quals]
+    kepts, scopes = {k for k, _s in parts}, {s for _k, s in parts}
+    if len(kepts) == 1:                             # by region
+        tags = [s for _k, s in parts]
+        if not all(tags) or any(_whole_scope(s) for s in tags):
+            return "overlapping_parts", "", []       # the whole among its parts
+        if any(_regions_overlap(a, b) for i, s in enumerate(tags) for o in tags[i + 1:] for a in s for b in o):
+            return "overlapping_parts", "", []
+        kept = parts[0][0]
+        return None, base + (f"［{kept}］" if kept else ""), ["・".join(s) for s in tags]
+    if len(scopes) == 1:                            # by segment
+        names = [k for k, _s in parts]
+        if any(_whole_segment(name) for name in names):
+            return "overlapping_parts", "", []
+        scope = parts[0][1]
+        return None, base + (f"｜{'・'.join(scope)}" if scope else ""), names
+    return "mixed_dimensions", "", []
+
+
+def _same_point(rows) -> bool:
+    """One year and, where the data says it, one period."""
+    return (len({d.get("year") for _k, d, _l in rows}) == 1
+            and len({d.get("period") for _k, d, _l in rows if d.get("period")}) <= 1)
+
+
+def _flow_entities(rows) -> List[Any]:
+    """The labels with a number in EVERY part, in the order of the first
+    series; totals, averages and remainders are not entities."""
+    have = [{lab for lab, v in zip(labels, d["values"]) if _num(v)} for _k, d, labels in rows]
+    return [lab for lab in rows[0][2] if all(lab in h for h in have) and not is_aggregate_label(lab)]
+
+
+def flow_part_names(data: Any, keys: Any) -> Tuple[str, List[str]]:
+    """(the metric the parts are parts of, each series' part name) —
+    ('売上高', ['国内', '北米']); ('', []) when the series are not one
+    breakdown."""
+    try:
+        code, whole, names = _flow_split(_rows(data, keys))
+    except Exception:
+        return "", []
+    if code:
+        return "", []
+    base, qualifier = split_metric_key(whole)
+    return base + (f"（{qualifier_name(qualifier)}）" if qualifier else ""), names
+
+
+def flow_reported_totals(data: Any, keys: Any) -> Dict[Any, float]:
+    """{entity label: the total the sources report} — the series of the
+    same metric, year and unit without the parts' qualifier, if the data
+    has one ({} otherwise). Never drawn: a check only."""
+    try:
+        rows = _rows(data, keys)
+        code, whole, _names = _flow_split(rows)
+        if code:
+            return {}
+        first = rows[0][1]
+        for key in _series_keys(data):
+            d = data[key]
+            if (key not in keys and d.get("kind") == "comparison" and d.get("metric_key") == whole
+                    and (d.get("unit"), d.get("base_unit")) == (first.get("unit"), first.get("base_unit"))
+                    and _same_point(rows + [(key, d, [])])):
+                return {lab: float(v) for lab, v in zip(_rows(data, [key])[0][2], d["values"]) if _num(v)}
+    except Exception:
+        pass
+    return {}
+
+
+@_total
+def gate_flow(data: Any, keys: Any) -> Optional[str]:
+    """2-6 comparisons that are the parts of ONE published breakdown
+    (same metric, year and unit; regions or segments that do not
+    overlap), with 2-8 entities that have every part from one source
+    each: None, else the first failing condition."""
+    rows = _rows(data, keys)
+    if rows is None:
+        return "unresolved"
+    if not FLOW_PARTS[0] <= len(rows) <= FLOW_PARTS[1]:
+        return "series_count"
+    if any(d.get("kind") != "comparison" for _k, d, _l in rows):
+        return "not_comparison"
+    if any(d.get("year") is None for _k, d, _l in rows):
+        return "undated"
+    if not _same_point(rows):
+        return "year_mismatch"
+    code, _whole, _names = _flow_split(rows)
+    if code:
+        return code
+    if len({(str(d.get("unit") or ""), str(d.get("base_unit") or "")) for _k, d, _l in rows}) != 1:
+        return "unit_mixed"
+    first = rows[0][1]
+    if str(first.get("unit") or "").strip() in ("%", "％") or first.get("base_unit") == "%":
+        return "unit_percent"                       # shares of different wholes do not add up
+    if any(len(set(labels)) != len(labels) for _k, _d, labels in rows):
+        return "duplicate_entity"
+    entities = _flow_entities(rows)
+    if len(entities) < FLOW_ENTITIES[0]:
+        return "too_few_common"
+    if len(entities) > FLOW_ENTITIES[1]:
+        return "too_many"
+    table, sources = [], []                         # [part][entity]
+    for _key, d, labels in rows:
+        at = {lab: i for i, lab in enumerate(labels)}
+        n = len(labels)
+        basis = (d.get("basis") if isinstance(d.get("basis"), list) else []) + [None] * n
+        srcs = (d.get("sources") if isinstance(d.get("sources"), list) else []) + [None] * n
+        idx = [at[lab] for lab in entities]
+        table.append([float(d["values"][i]) for i in idx])
+        sources.append([srcs[i] for i in idx])
+        if any(basis[i] in _FLOW_NOT_REPORTED for i in idx):
+            return "derived_values"                 # no source states these cells
+    if any(v < 0 for column in table for v in column):
+        return "negative"
+    rows_sum = [sum(column[j] for column in table) for j in range(len(entities))]
+    if any(sum(column) <= 0 for column in table) or any(t <= 0 for t in rows_sum):
+        return "empty_node"
+    if any(isinstance(s, dict) and s.get("forecast") for column in sources for s in column):
+        return "forecast"
+    for j in range(len(entities)):
+        ids = {_source_id(column[j]) for column in sources}
+        if "" in ids:
+            return "no_source"
+        if len(ids) != 1:
+            return "multi_source_row"               # a row pieced together from several breakdowns
+    reported = flow_reported_totals(data, list(keys))
+    for lab, parts_sum in zip(entities, rows_sum):
+        if lab in reported and parts_sum > reported[lab] * (1 + FLOW_TOTAL_TOL) + 1e-9:
+            return "exceeds_total"
+    return None
+
+
 _GATES = {"donut": gate_donut, "slope": gate_slope, "line_period": gate_line_period,
-          "ridge": gate_ridge, "scatter": gate_scatter, "heatmap": gate_heatmap}
+          "ridge": gate_ridge, "scatter": gate_scatter, "heatmap": gate_heatmap, "flow": gate_flow}
 
 
 # ----------------------------------------------------------------------
@@ -616,16 +834,52 @@ def heatmap_groups(data: Any, keys: Any = None) -> List[List[str]]:
     return out
 
 
+def flow_groups(data: Any, keys: Any = None) -> List[List[str]]:
+    """The sets of comparison series a flow panel may be made of (f1,
+    f2, … in this order): the parts of one breakdown — one metric, year
+    and unit, by region or by segment — that pass the gate together. A
+    series that is the whole or a basis (世界, 連結, 合計) is left out
+    first; no other subset is tried. A series is in one set at most."""
+    by_region: Dict[Tuple, List[str]] = {}
+    by_segment: Dict[Tuple, List[str]] = {}
+    for key in _series_keys(data, keys):
+        d = data[key]
+        if d.get("kind") != "comparison" or d.get("year") is None:
+            continue
+        base, qualifier = split_metric_key(d.get("metric_key"))
+        if not base or not qualifier:
+            continue                                # the reported total
+        kept, scopes = _qualifier(qualifier)
+        point = (base, d["year"], str(d.get("period") or ""), str(d.get("unit") or ""),
+                 str(d.get("base_unit") or ""))
+        if scopes and not _whole_scope(scopes):
+            by_region.setdefault(point + (kept,), []).append(key)
+        if kept and not _whole_segment(kept):
+            by_segment.setdefault(point + (scopes,), []).append(key)
+    out: List[List[str]] = []
+    used: set = set()
+    for groups in (by_region, by_segment):
+        for _g, members in sorted(groups.items()):
+            members = [k for k in members if k not in used]
+            if gate_flow(data, members) is None:
+                out.append(members)
+                used.update(members)
+    return out
+
+
 def drawable_forms(data: Any, keys: Any = None) -> Dict[str, Dict[str, Any]]:
     """{series key: {"forms": [...], "ridge_group": "r1", "scatter_with":
-    [keys]}} — a hint for the prompt (which forms a series fits);
-    validation never reads it. ``keys`` limits the hints (the ridge
-    groups, the scatter partners) to those series. A ``ridge_group``
-    whose series list 'heatmap' is also the set a heatmap is made of."""
+    [keys], "flow_group": "f1"}} — a hint for the prompt (which forms a
+    series fits); validation never reads it. ``keys`` limits the hints
+    (the ridge groups, the scatter partners, the flow groups) to those
+    series. A ``ridge_group`` whose series list 'heatmap' is also the
+    set a heatmap is made of; the series of one ``flow_group`` are the
+    parts of one breakdown."""
     listed = _series_keys(data, keys)
     groups = ridge_groups(data, listed)
     group_of = {key: f"r{n}" for n, members in enumerate(groups, 1) for key in members}
     in_heatmap = {key for members in heatmap_groups(data, listed) for key in members}
+    flow_of = {key: f"f{n}" for n, members in enumerate(flow_groups(data, listed), 1) for key in members}
     partners: Dict[str, List[str]] = {}
     for a, b in scatter_pairs(data, listed):
         partners.setdefault(a, []).append(b)
@@ -657,6 +911,8 @@ def drawable_forms(data: Any, keys: Any = None) -> Dict[str, Dict[str, Any]]:
                 forms.append("donut")
             if key in partners:
                 forms.append("scatter")
+            if key in flow_of:
+                forms.append("flow")
         if points >= 2:
             forms += ["stacked_bar", "stacked_hbar"]
         out[key] = {"forms": forms}
@@ -664,14 +920,16 @@ def drawable_forms(data: Any, keys: Any = None) -> Dict[str, Dict[str, Any]]:
             out[key]["ridge_group"] = group_of[key]
         if key in partners:
             out[key]["scatter_with"] = partners[key][:SCATTER_PARTNERS_MAX]
+        if key in flow_of:
+            out[key]["flow_group"] = flow_of[key]
     return out
 
 
 def candidate_counts(data: Any) -> Dict[str, int]:
     """How many series (ridge, heatmap: sets of series, see
-    ridge_groups; scatter: pairs of series) of a chapter fit each new
-    form."""
-    counts = dict.fromkeys(("donut", "slope", "line_period", "ridge", "scatter", "heatmap"), 0)
+    ridge_groups; scatter: pairs of series; flow: breakdowns, see
+    flow_groups) of a chapter fit each new form."""
+    counts = dict.fromkeys(("donut", "slope", "line_period", "ridge", "scatter", "heatmap", "flow"), 0)
     for key in _series_keys(data):
         kind = data[key].get("kind")
         if kind == "comparison":
@@ -682,6 +940,7 @@ def candidate_counts(data: Any) -> Dict[str, int]:
     counts["ridge"] = len(ridge_groups(data))
     counts["scatter"] = len(scatter_pairs(data))
     counts["heatmap"] = len(heatmap_groups(data))
+    counts["flow"] = len(flow_groups(data))
     return counts
 
 
@@ -716,6 +975,17 @@ def _emphasis_changes_rank(data: Any, keys: Any, emphasis: Any) -> bool:
     return False
 
 
+def _stackable(data: Any, keys: Any) -> bool:
+    """The series can be a stacked bar as they are: 2-4 of them over one
+    label array, in one unit, without a negative value."""
+    rows = _rows(data, keys)
+    return (rows is not None and 2 <= len(rows) <= 4
+            and all(labels == rows[0][2] for _k, _d, labels in rows)
+            and len({str(d.get("unit") or "") for _k, d, _l in rows}) == 1
+            and all(any(_num(v) for v in d["values"]) for _k, d, _l in rows)
+            and not any(_num(v) and v < 0 for _k, d, _l in rows for v in d["values"]))
+
+
 def _choose(requested: Any, keys: Any, data: Any, has_highlight: bool,
             text: str, emphasis: Any = None) -> Tuple[Any, Optional[str], Optional[str]]:
     keep = (requested, None, None)
@@ -727,6 +997,10 @@ def _choose(requested: Any, keys: Any, data: Any, has_highlight: bool,
             return keep
         if requested == "donut":
             return "hbar", f"donut_unfit:{code}", None
+        if requested == "flow":
+            if code not in _FLOW_NO_STACK and _stackable(data, keys):
+                return "stacked_hbar", f"flow_unfit:{code}", None
+            return requested, None, code
         line = None
         if requested == "slope":
             line = _line_fallback(data, keys, min_periods=3)
@@ -757,6 +1031,10 @@ def _choose(requested: Any, keys: Any, data: Any, has_highlight: bool,
         if gate_line_period(data, keys) is None:
             return "line_period", "subyear_labels", None
     elif requested in ("bar", "hbar", "stacked_bar", "stacked_hbar"):
+        # a breakdown table stacked into bars: entity x part as bands
+        if (requested.startswith("stacked") and len(keys) >= FLOW_AUTO_MIN and gate_flow(data, keys) is None
+                and len(_flow_entities(_rows(data, keys))) >= FLOW_AUTO_MIN):
+            return "flow", "breakdown_table", None
         # two measures in two units have no common bar axis (rejected
         # before): where each entity stands on both
         if (len(keys) == 2 and len({str(data[k].get("unit") or "") for k in keys}) == 2
@@ -775,10 +1053,13 @@ def choose_form(requested: Any, keys: Any, data: Any, has_highlight: bool = Fals
 
     A new form whose gate fails falls back to the form that still shows
     the data (donut → hbar, slope / ridge / heatmap → a line, a heatmap
-    of 3 series → ridge) or, when there is none (always so for a
+    of 3 series → ridge, a flow → stacked_hbar where the series can be
+    stacked as they are and are the parts of one whole) or, when there is none (always so for a
     scatter), fails with the gate's code. An old form is replaced only
     where the data has the new form's exact shape; bars of two measures
-    in two units become a scatter, and 9-12 lines or bands a heatmap. Unresolved keys and unknown
+    in two units become a scatter, 9-12 lines or bands a heatmap, and a
+    stacked bar over a breakdown of at least 3 entities x 3 parts a
+    flow. Unresolved keys and unknown
     forms come back unchanged (resolve / validate report those).
 
     ``text`` (title, caption and judgment) and ``emphasis`` (the key of

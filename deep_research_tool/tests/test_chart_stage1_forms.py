@@ -466,7 +466,7 @@ class TestHints:
 
     def test_candidate_counts(self):
         assert forms.candidate_counts(self._d()) == {"donut": 1, "slope": 1, "line_period": 1, "ridge": 1,
-                                                     "scatter": 0, "heatmap": 1}
+                                                     "scatter": 0, "heatmap": 1, "flow": 0}
         assert chart_census.census_stage1(self._d()) == forms.candidate_counts(self._d())
         # the stage-0 census is as it was
         assert set(chart_census.census_chapter(self._d())) == set(chart_census.SHAPES)
@@ -868,8 +868,8 @@ class TestPrompt:
     def test_forms_per_style(self):
         assert STAGE1_FORMS == ("donut", "slope", "ridge", "line_period") == forms.STAGE1_FORMS
         assert spec.FORMS == FIVE == spec.FORMS_BY_STYLE["classic"]
-        assert spec.FORMS_BY_STYLE["enhanced"] == FIVE + STAGE1_FORMS + forms.STAGE2_FORMS
-        assert spec.forms_for("enhanced", new_forms=True) == FIVE + STAGE1_FORMS + forms.STAGE2_FORMS
+        assert spec.FORMS_BY_STYLE["enhanced"] == FIVE + STAGE1_FORMS + forms.STAGE2_FORMS + forms.STAGE3_FORMS
+        assert spec.forms_for("enhanced", new_forms=True) == FIVE + STAGE1_FORMS + forms.STAGE2_FORMS + forms.STAGE3_FORMS
         for style, on in (("enhanced", False), ("classic", True), ("classic", False), (None, True), ("x", True)):
             assert spec.forms_for(style, on) == FIVE
         assert spec.forms_for("enhanced") == FIVE
@@ -1242,7 +1242,7 @@ class TestPipeline:
         assert y["style"] == "enhanced" and y["new_forms"] is True
         ch = y["chapters"]["1"]
         assert ch["candidates"] == chart_census.census_stage1(data) == \
-            {"donut": 1, "slope": 2, "line_period": 0, "ridge": 0, "scatter": 0, "heatmap": 0}
+            {"donut": 1, "slope": 2, "line_period": 0, "ridge": 0, "scatter": 0, "heatmap": 0, "flow": 0}
         assert ch["catalog"]["single_source_composition"] == 1
         panels = {p["id"]: p for p in ch["panels"]}
         slope, share = panels["s1_slope"], panels["s1_share"]
