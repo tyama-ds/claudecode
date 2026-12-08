@@ -176,7 +176,7 @@ class TestSelection:
 class TestParity:
     def test_form_names_and_notes_come_from_one_place(self):
         assert forms.STAGE3_FORMS == ("flow",)
-        assert forms.NEW_FORMS == forms.STAGE1_FORMS + forms.STAGE2_FORMS + forms.STAGE3_FORMS
+        assert forms.NEW_FORMS == forms.STAGE1_FORMS + forms.STAGE2_FORMS + forms.STAGE3_FORMS + forms.STAGE4_FORMS
         for module in (RP, RH):
             known = {f for name in dir(module) if name.startswith("_STAGE") and name.endswith("_FORMS")
                      for f in getattr(module, name)}

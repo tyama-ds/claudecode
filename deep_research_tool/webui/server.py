@@ -61,6 +61,8 @@ _CONFIG_PARAM_MAP = {
     "url_crawl_depth": "url_crawl_depth",
     "url_max_pages": "url_max_pages",
     "preferred_domains": "preferred_domains",
+    # 芋づる式 (imozuru): trace links / citations / authors to the originals
+    "imozuru": "imozuru",
     "crawl_mode": "crawl_mode",
     "ai_crawl_max_pages": "ai_crawl_max_total_pages",
     "ai_crawl_site_depth": "ai_crawl_site_depth",
@@ -314,6 +316,7 @@ _PARAM_CONVERTERS = {
     "preferred_domains": _domain_list,
     "url_crawl_depth": _crawl_depth,
     "url_max_pages": _int_range(1, 100),
+    "imozuru": _opt_bool,
     "research_engine": _engine_id,
     "engine_python": _str_mapping,
     "engine_options": _mapping,
@@ -1349,6 +1352,8 @@ class JobManager:
             "engine": result.get("engine"),
             # 指定 URL: what was fetched / failed and the evidence from them
             "url_sources": result.get("url_sources"),
+            # 芋づる式 (imozuru): the tracer's summary (None = not used)
+            "imozuru": result.get("imozuru"),
             # feedback re-research: the plan, per-chapter changes, the parent
             "revision": result.get("revision"),
             "parent_job_id": params.get("parent_job_id"),

@@ -651,6 +651,16 @@ class ResearchConfig:
     # urls_web: search these hosts first (site:host query) before the open web
     preferred_domains: List[str] = field(default_factory=list)
 
+    # --- 芋づる式 (imozuru): optional pre-pass that follows original texts ---
+    # Off by default; when off nothing of it runs. Runs once after the plan
+    # and before the section loop (built-in researcher + Web search only);
+    # the saved originals become documents of the local store.
+    imozuru: bool = False
+    imozuru_max_rounds: int = 3            # chaining rounds (1-4)
+    imozuru_max_sources: int = 12          # saved originals / page fetches (1-30)
+    imozuru_chunks_per_section: int = 2    # chunks handed to each section (1-6)
+    imozuru_max_seconds: int = 600         # wall-clock budget of the pre-pass (30-3600)
+
     # Evidence importance / gap-fill settings
     importance_threshold: float = 0.6      # Min score to count as high-importance
     min_high_importance_sources: int = 2   # Below this, gap-fill re-search triggers
@@ -1250,6 +1260,12 @@ def create_config(
     url_crawl_depth: int = 0,
     url_max_pages: int = 30,
     preferred_domains: Optional[List[str]] = None,
+    # 芋づる式 (imozuru) pre-pass: off by default
+    imozuru: bool = False,
+    imozuru_max_rounds: int = 3,
+    imozuru_max_sources: int = 12,
+    imozuru_chunks_per_section: int = 2,
+    imozuru_max_seconds: int = 600,
     # Evidence importance / gap-fill parameters
     importance_threshold: float = 0.6,
     min_high_importance_sources: int = 2,
@@ -1483,6 +1499,20 @@ def create_config(
         source_mode: Information sources to use: 'web' (web only, default),
             'local' (local documents only; requires additional_documents),
             'hybrid' (local documents + web)
+        imozuru: Run the 芋づる式 (imozuru) pre-pass after the plan: follow
+            original texts from lead to lead, save them under
+            output_dir/imozuru_<session_id>/ and hand them to the sections
+            as evidence (default False = nothing of it runs). Only with the
+            built-in researcher and a source mode that searches the Web
+            ('web', 'hybrid', 'urls_web'); otherwise it is skipped with a
+            warning
+        imozuru_max_rounds: imozuru - chaining rounds (default 3, 1-4)
+        imozuru_max_sources: imozuru - most originals fetched and saved
+            (default 12, 1-30)
+        imozuru_chunks_per_section: imozuru - chunks of the saved originals
+            handed to each section (default 2, 1-6)
+        imozuru_max_seconds: imozuru - wall-clock budget in seconds
+            (default 600, 30-3600)
         importance_threshold: min importance score (0-1) to count a source as
             high-importance for the research purpose
         min_high_importance_sources: sections with fewer high-importance sources
@@ -1630,6 +1660,35 @@ def create_config(
         raise ValueError(f"url_crawl_depth must be 0 or 1 (got {url_crawl_depth})")
     if not 1 <= url_max_pages <= 100:
         raise ValueError(f"url_max_pages must be between 1 and 100 (got {url_max_pages})")
+    # --- 芋づる式 (imozuru): the bounds are validated even when the option
+    # is off, so a saved setting cannot become invalid by switching it on
+    if not isinstance(imozuru, bool):
+        if imozuru is None:
+            imozuru = False
+        elif imozuru in (0, 1):
+            imozuru = bool(imozuru)
+        else:
+            raise ValueError(f"imozuru must be a boolean (got {imozuru!r})")
+    _imozuru_bounds = {
+        "imozuru_max_rounds": (imozuru_max_rounds, 3, 1, 4),
+        "imozuru_max_sources": (imozuru_max_sources, 12, 1, 30),
+        "imozuru_chunks_per_section": (imozuru_chunks_per_section, 2, 1, 6),
+        "imozuru_max_seconds": (imozuru_max_seconds, 600, 30, 3600),
+    }
+    _imozuru_values: Dict[str, int] = {}
+    for _name, (_value, _default, _low, _high) in _imozuru_bounds.items():
+        if _value is None:
+            _value = _default
+        if isinstance(_value, bool) or (isinstance(_value, float) and not _value.is_integer()):
+            raise ValueError(f"{_name} must be an integer (got {_value!r})")
+        try:
+            _value = int(_value)
+        except (TypeError, ValueError):
+            raise ValueError(f"{_name} must be an integer (got {_value!r})")
+        if not _low <= _value <= _high:
+            raise ValueError(
+                f"{_name} must be between {_low} and {_high} (got {_value})")
+        _imozuru_values[_name] = _value
 
     api_config = APIConfig(
         provider=LLMProvider(provider),
@@ -1753,6 +1812,8 @@ def create_config(
         url_crawl_depth=url_crawl_depth,
         url_max_pages=url_max_pages,
         preferred_domains=list(preferred_domains),
+        imozuru=imozuru,
+        **_imozuru_values,
         importance_threshold=importance_threshold,
         min_high_importance_sources=min_high_importance_sources,
         max_gap_fill_rounds=max_gap_fill_rounds,

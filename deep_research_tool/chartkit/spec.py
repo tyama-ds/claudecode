@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import forms as stage1
 from .data_layer import _CURRENCY_WORDS, canon, entity_base_key, parse_unit
-from .forms import NEW_FORMS, STAGE1_FORMS, STAGE2_FORMS, STAGE3_FORMS
+from .forms import NEW_FORMS, STAGE1_FORMS, STAGE2_FORMS, STAGE3_FORMS, STAGE4_FORMS
 
 FORMS = ("bar", "hbar", "stacked_bar", "stacked_hbar", "line_xy")
 # the forms each chart style may draw. classic (the v1.5 look) is frozen at
@@ -80,8 +80,8 @@ Schema: [{"id","form","title","labels_ref","series":[{"name","values_ref","role"
 
 
 # the enhanced style with its new forms (donut / slope / ridge /
-# line_period / scatter / heatmap / flow): the catalog then carries, per
-# series, the forms it fits
+# line_period / scatter / heatmap / flow / bubble / rank): the catalog
+# then carries, per series, the forms it fits
 STYLE_GUIDE_ENHANCED_JA = """あなたは比較判断用チャートの設計者です。与えられたデータカタログから、人が比較・判断しやすい
 チャート構成を JSON 配列で出力します。
 1. 数値は書かない。系列は values_ref でカタログのキー（例: ts3, cmp7）をそのまま参照する。計算・換算・推定は禁止。
@@ -89,7 +89,8 @@ STYLE_GUIDE_ENHANCED_JA = """あなたは比較判断用チャートの設計者
    例外は ridge / slope / line_period / heatmap で、同じ ridge_group の系列、または期の粒度（年・半期・四半期・月）が同じ時系列は
    labels_ref が違っても組み合わせてよい（labels_ref はどれか 1 系列のものを書く。共通の時間軸はプログラムが作る）。
    scatter の 2 系列と flow の系列も labels_ref が違ってよい（すべての系列に値のある項目だけをプログラムが描く）。
-2. form は bar / hbar / stacked_bar / stacked_hbar / line_xy / donut / slope / ridge / line_period / scatter / heatmap / flow から、
+   bubble の 3 系列は scatter と同じ扱い、rank の系列は ridge と同じ扱いにする。
+2. form は bar / hbar / stacked_bar / stacked_hbar / line_xy / donut / slope / ridge / line_period / scatter / heatmap / flow / bubble / rank から、
    カタログの各系列の forms に載っているものを選ぶ。選択基準:
    量の比較=bar、項目が多い比較（6 以上）=hbar、構成比=stacked_hbar、年次の時系列=line_xy、能力と実績=stacked_bar、
    1 つの出典による合計 100% の構成（forms に donut がある比較）=donut（「その他」を足さない）、
@@ -101,10 +102,18 @@ STYLE_GUIDE_ENHANCED_JA = """あなたは比較判断用チャートの設計者
    同じ ridge_group の 4〜12 系列（forms に heatmap がある時系列）の値を「系列×期」の表として色で見せる=heatmap、
    出典が公表している内訳（地域別・事業別など）を「各社×内訳」の帯で見せる=flow（同じ flow_group の比較を 2〜6 本、
    内訳 1 つにつき 1 系列。合計の系列や「その他」を足さない。目立たせたい会社は highlight に 1 つ書く。
-   描かれるのは公表値だけで、お金や物の流れを表す図ではない）。
+   描かれるのは公表値だけで、お金や物の流れを表す図ではない）、
+   scatter に 3 つ目の指標を円の面積として加える=bubble（系列はちょうど 3 本。forms に bubble がある比較、その scatter_with に
+   載っている相手、その bubble_size に載っている系列の順に書く。1 本目が横軸、2 本目が縦軸、3 本目が円の面積。
+   面積にできるのは人数・金額・台数のような正の量だけで、率・単価・指数・% は使えない。
+   目立たせたい項目は highlight に 1 つ書く）、
+   同じ ridge_group の 3〜8 系列（forms に rank がある時系列）の順位の入れ替わりを見せる=rank（順位は値の大きい順に
+   プログラムが計算し、図に載せた系列の中での順位であることが図に書かれる。すべての系列にすべての期の値が要る。
+   順位が一度も入れ替わらない系列や、値が小さいほど良い指標には使わない）。
 3. 1 パネル=1 つの問い。パネルは最大 {max_panels}、系列は最大 8（heatmap だけ最大 12）、二軸は禁止。
-   単位の違う系列を 1 パネルに混ぜない（scatter の 2 系列を除く）。
+   単位の違う系列を 1 パネルに混ぜない（scatter の 2 系列を除く。bubble の 3 系列も単位が違ってよい）。
    折れ線（line_xy / line_period / ridge）と heatmap には 3 時点以上が要る。ちょうど 2 時点の時系列は slope にする。
+   rank にも 3 時点以上が要る。
    情報量のないパネル（値が 1 つだけ、全部同じ値、3 項目未満の単一系列の棒、章の論点と無関係）は作らない。
    何も作れなければ [] を返す。
 4. 強調する系列は 1 つだけ role="emphasis"、残りは "context" または "context2"。構成比は "part"。
@@ -114,19 +123,19 @@ STYLE_GUIDE_ENHANCED_JA = """あなたは比較判断用チャートの設計者
 6. 出力はスキーマに従う JSON 配列のみ。説明文やコードフェンスを付けない。
 
 スキーマ:
-[{"id": "[a-z0-9_]+", "form": "bar|hbar|stacked_bar|stacked_hbar|line_xy|donut|slope|ridge|line_period|scatter|heatmap|flow", "title": "…（単位）",
+[{"id": "[a-z0-9_]+", "form": "bar|hbar|stacked_bar|stacked_hbar|line_xy|donut|slope|ridge|line_period|scatter|heatmap|flow|bubble|rank", "title": "…（単位）",
   "labels_ref": "カタログの labels_ref", "series": [{"name": "表示名", "values_ref": "カタログの values_ref", "role": "emphasis|context|context2|part"}],
   "highlight": ["ラベル"], "unit": "単位", "y_max": 数値, "caption": "出所と確度", "judgment": "見るべき点を 1 文"}]
 """
 
 STYLE_GUIDE_ENHANCED_EN = """You design charts for comparison and judgment. From the data catalog, output a JSON array of panels.
-1. Never write numbers: series reference catalog keys through values_ref (e.g. ts3, cmp7); labels_ref must be the catalog's. Combine series that share one labels_ref in a panel. Exception for ridge / slope / line_period / heatmap: series of one ridge_group, or time series of one period granularity (year, half, quarter, month), may be combined even when their labels_ref differ (write any member's labels_ref; the program builds the common time axis). The two series of a scatter and the series of a flow may also have different labels_ref (the program draws only the items that have a value in every series).
-2. form is one of bar / hbar / stacked_bar / stacked_hbar / line_xy / donut / slope / ridge / line_period / scatter / heatmap / flow, chosen from the "forms" listed for each series in the catalog (quantity comparison=bar, many items=hbar, composition=stacked_hbar, annual time series=line_xy, capacity vs actual=stacked_bar, a 100 % composition from one source (a comparison whose forms include donut)=donut and never add an "other" slice, change between exactly two periods=slope, half-year / quarterly / monthly time series=line_period, 3-8 series of one ridge_group shown as bands=ridge, where each entity stands on two measures of the same year=scatter (exactly 2 series: a comparison whose forms include scatter and a partner listed in its scatter_with; the first is the x axis, the second the y axis; their units may differ; put one item to emphasise in highlight; no trend line or correlation is drawn), the values of 4-12 series of one ridge_group (time series whose forms include heatmap) as a coloured series-by-period grid=heatmap, a breakdown the sources publish (by region, by segment) as bands between each entity and each part=flow (2-6 comparisons of one flow_group, one series per part; never add a total series or an "other" part; put one entity to emphasise in highlight; only published values are drawn, it is not a diagram of money or goods moving)).
-3. One panel = one question. At most {max_panels} panels, at most 8 series (12 for heatmap only), no dual axes, never mix units in one panel (except the two series of a scatter). A line (line_xy / line_period / ridge) and a heatmap need 3 periods; with exactly 2 periods use slope. Skip uninformative panels (single value, flat values, a single-series bar with fewer than 3 categories, unrelated to the chapter). Return [] if nothing is worth plotting.
+1. Never write numbers: series reference catalog keys through values_ref (e.g. ts3, cmp7); labels_ref must be the catalog's. Combine series that share one labels_ref in a panel. Exception for ridge / slope / line_period / heatmap: series of one ridge_group, or time series of one period granularity (year, half, quarter, month), may be combined even when their labels_ref differ (write any member's labels_ref; the program builds the common time axis). The two series of a scatter and the series of a flow may also have different labels_ref (the program draws only the items that have a value in every series). The three series of a bubble are treated as those of a scatter, the series of a rank as those of a ridge.
+2. form is one of bar / hbar / stacked_bar / stacked_hbar / line_xy / donut / slope / ridge / line_period / scatter / heatmap / flow / bubble / rank, chosen from the "forms" listed for each series in the catalog (quantity comparison=bar, many items=hbar, composition=stacked_hbar, annual time series=line_xy, capacity vs actual=stacked_bar, a 100 % composition from one source (a comparison whose forms include donut)=donut and never add an "other" slice, change between exactly two periods=slope, half-year / quarterly / monthly time series=line_period, 3-8 series of one ridge_group shown as bands=ridge, where each entity stands on two measures of the same year=scatter (exactly 2 series: a comparison whose forms include scatter and a partner listed in its scatter_with; the first is the x axis, the second the y axis; their units may differ; put one item to emphasise in highlight; no trend line or correlation is drawn), the values of 4-12 series of one ridge_group (time series whose forms include heatmap) as a coloured series-by-period grid=heatmap, a breakdown the sources publish (by region, by segment) as bands between each entity and each part=flow (2-6 comparisons of one flow_group, one series per part; never add a total series or an "other" part; put one entity to emphasise in highlight; only published values are drawn, it is not a diagram of money or goods moving), a scatter with a third measure as the area of each circle=bubble (exactly 3 series, in this order: a comparison whose forms include bubble, a partner listed in its scatter_with, a series listed in its bubble_size; the first is the x axis, the second the y axis, the third the area; only a positive amount such as headcount, money or units can be the area, never a rate, a price, an index or a %; put one item to emphasise in highlight), how the order of 3-8 series of one ridge_group (time series whose forms include rank) changes over time=rank (the program computes the ranks, largest value first, and the chart says they are ranks among the series drawn; every series needs a value in every period; not for series whose order never changes, nor for a measure where smaller is better)).
+3. One panel = one question. At most {max_panels} panels, at most 8 series (12 for heatmap only), no dual axes, never mix units in one panel (except the two series of a scatter; the three series of a bubble may differ in unit too). A line (line_xy / line_period / ridge) and a heatmap need 3 periods; with exactly 2 periods use slope. A rank needs 3 periods too. Skip uninformative panels (single value, flat values, a single-series bar with fewer than 3 categories, unrelated to the chapter). Return [] if nothing is worth plotting.
 4. Exactly one role="emphasis" series at most; others "context" / "context2"; composition parts are "part". Use highlight for single-series bars.
 5. caption states sources and certainty (公表/換算/導出/推定/二次 from the catalog's basis and sources); judgment says in one sentence what to look at; the title includes the unit in parentheses.
 6. Output the JSON array only, no prose, no code fences.
-Schema: [{"id","form":"bar|hbar|stacked_bar|stacked_hbar|line_xy|donut|slope|ridge|line_period|scatter|heatmap|flow","title","labels_ref","series":[{"name","values_ref","role"}],"highlight":[],"unit","y_max","caption","judgment"}]
+Schema: [{"id","form":"bar|hbar|stacked_bar|stacked_hbar|line_xy|donut|slope|ridge|line_period|scatter|heatmap|flow|bubble|rank","title","labels_ref","series":[{"name","values_ref","role"}],"highlight":[],"unit","y_max","caption","judgment"}]
 """
 
 
@@ -199,10 +208,11 @@ def resolve(panels: List[Dict[str, Any]], data: Dict[str, Any],
     ever come from the data layer). Missing keys raise SpecError; so does
     a series whose own label array is not the panel's (its values would
     be drawn under the wrong labels). ``new_forms``: the new forms are
-    resolved too (slope / line_period / ridge / heatmap onto a common
-    time axis built here, a scatter onto the entities both measures
-    have, a flow onto the entities every part has; everything a renderer
-    would otherwise decide from the values is written into the panel)."""
+    resolved too (slope / line_period / ridge / heatmap / rank onto a
+    common time axis built here, a scatter or a bubble onto the entities
+    every measure has, a flow onto the entities every part has;
+    everything a renderer would otherwise decide from the values — the
+    ranks of a rank chart too — is written into the panel)."""
     out = []
     for p in panels:
         q = dict(p)
@@ -212,7 +222,7 @@ def resolve(panels: List[Dict[str, Any]], data: Dict[str, Any],
             _resolve_time(q, data)
             out.append(q)
             continue
-        if new_forms and q.get("form") == "scatter":
+        if new_forms and q.get("form") in ("scatter", "bubble"):
             _resolve_scatter(q, data)
             out.append(q)
             continue
@@ -257,7 +267,7 @@ def resolve(panels: List[Dict[str, Any]], data: Dict[str, Any],
     return out
 
 
-_TIME_FORMS = ("slope", "line_period", "ridge", "heatmap")
+_TIME_FORMS = ("slope", "line_period", "ridge", "heatmap", "rank")
 
 
 def _is_number(v: Any) -> bool:
@@ -296,20 +306,22 @@ def _read_series(q: Dict[str, Any], data: Dict[str, Any]) -> List[Tuple[Dict[str
 
 
 def _resolve_time(q: Dict[str, Any], data: Dict[str, Any]) -> None:
-    """slope / line_period / ridge / heatmap: each series is read under
-    its OWN label array and re-indexed onto one ascending period axis (a
-    missing period is None in values, basis and sources alike)."""
+    """slope / line_period / ridge / heatmap / rank: each series is read
+    under its OWN label array and re-indexed onto one ascending period
+    axis (a missing period is None in values, basis and sources alike)."""
     pid, form = q.get("id"), q.get("form")
     read = _read_series(q, data)
+    # (a rank is computed from the values: NaN / inf is no value there)
+    is_value = _is_finite if form == "rank" else _is_number
     try:
-        axis = stage1.period_axis([[lab for lab, v in zip(own, values) if _is_number(v)]
+        axis = stage1.period_axis([[lab for lab, v in zip(own, values) if is_value(v)]
                                    for _s, _d, own, values in read], fill=form != "slope")
     except ValueError as e:
         raise SpecError(f"{pid}: {form} の時間軸を作れません（{e}）")
     fiscal = False
     for s, d, own, values in read:
         n = len(values)
-        at = {lab: i for i, lab in enumerate(own) if _is_number(values[i])}
+        at = {lab: i for i, lab in enumerate(own) if is_value(values[i])}
         basis = list(d.get("basis") or []) + [None] * n
         sources = list(d.get("sources") or []) + [None] * n
         flags = (d.get("fiscal") if isinstance(d.get("fiscal"), list) else []) + [False] * n
@@ -341,6 +353,8 @@ def _resolve_time(q: Dict[str, Any], data: Dict[str, Any]) -> None:
         # the emphasised band goes on top
         q["series"].sort(key=lambda s: s.get("role") != "emphasis")
         q["y_range"], q["fill"] = _ridge_range(q["series"])
+    elif form == "rank":
+        _finish_rank(q)
     _check_series_names(q)
     _normalize_panel(q)
 
@@ -366,27 +380,53 @@ def _finish_heatmap(q: Dict[str, Any]) -> None:
         q["notes"].append(stage1.HEATMAP_FORECAST_NOTE)
 
 
-def _scatter_range(values: List[float]) -> List[float]:
+def _finish_rank(q: Dict[str, Any]) -> None:
+    """The rank of every series in every period (the largest value is
+    1; equal values share the better rank), the series ordered by their
+    rank in the last period, and the note that says what the ranks are.
+    Computed here, once, so both renderers print the same."""
+    series = q["series"]
+    n, periods = len(series), len(q["labels"])
+    q["n"] = n
+    q["decimals"] = stage1.donut_decimals([v for s in series for v in s["values"]])
+    notes = [stage1.RANK_NOTE.format(n=n)]
+    if periods and all(v is not None for s in series for v in s["values"]):
+        columns = [stage1.rank_by_size([s["values"][j] for s in series]) for j in range(periods)]
+        for i, s in enumerate(series):
+            s["ranks"] = [column[i] for column in columns]
+        if any(len(set(column)) < n for column in columns):
+            notes.append(stage1.RANK_TIE_NOTE)
+        # best first; a tie in the last period: who was ahead at the start
+        series.sort(key=lambda s: (s["ranks"][-1], s["ranks"][0]))
+    q["notes"][:0] = notes                          # (a gap: validate refuses the panel)
+
+
+def _scatter_range(values: List[float], pad: float = 0.08) -> List[float]:
     """An axis of a scatter: the data range with 8 % of it on both
-    sides; from 0 when the values are near 0 (none negative, the lowest
-    at most a fifth of the highest)."""
+    sides (a bubble chart: 14 %, room for the circles); from 0 when the
+    values are near 0 (none negative, the lowest at most a fifth of the
+    highest)."""
     lo, hi = min(values), max(values)
     if 0 <= lo <= 0.2 * hi:
-        return [0.0, float(f"{hi + 0.08 * hi:.6g}")]
+        return [0.0, float(f"{hi + pad * hi:.6g}")]
     span = (hi - lo) or abs(hi) or 1
     # (significant digits, not decimals: values of 1e-8 keep their range)
-    return [float(f"{lo - 0.08 * span:.6g}"), float(f"{hi + 0.08 * span:.6g}")]
+    return [float(f"{lo - pad * span:.6g}"), float(f"{hi + pad * span:.6g}")]
 
 
 def _resolve_scatter(q: Dict[str, Any], data: Dict[str, Any]) -> None:
     """scatter: the first series is the x measure, the second the y
     measure. Each is read under its OWN label array; the panel keeps the
     entities that have a number in both, in the order of the x series.
-    Titles, units and names are the data's (the LLM saw no values)."""
+    Titles, units and names are the data's (the LLM saw no values).
+    bubble: the same with a third series, the measure shown as the area
+    of each circle; the panel keeps the entities that have all three."""
     read = _read_series(q, data)
     q["notes"] = []
+    bubble = q.get("form") == "bubble"
+    want = 3 if bubble else 2
     at = [{lab: i for i, lab in enumerate(own) if _is_finite(values[i])} for _s, _d, own, values in read]
-    both = [lab for lab in read[0][2] if all(lab in a for a in at)] if len(read) == 2 else []
+    both = [lab for lab in read[0][2] if all(lab in a for a in at)] if len(read) == want else []
     labels = [lab for lab in both if not stage1.is_aggregate_label(lab)]
     for (s, d, own, values), pos in zip(read, at):
         n = len(values)
@@ -406,20 +446,34 @@ def _resolve_scatter(q: Dict[str, Any], data: Dict[str, Any]) -> None:
     hl = q.get("highlight")
     q["emphasis"] = next((h for h in (hl if isinstance(hl, list) else [hl]) if h in labels), None)
     _normalize_panel(q)
-    if len(read) != 2 or not labels:
+    if len(read) != want or not labels:
         return                                      # validate refuses the panel
-    (sx, dx, _ox, _vx), (sy, dy, _oy, _vy) = read
+    (sx, dx, _ox, _vx), (sy, dy, _oy, _vy) = read[:2]
     q["x_title"], q["y_title"] = sx["name"], sy["name"]
     q["x_unit"], q["y_unit"] = str(dx.get("unit") or ""), str(dy.get("unit") or "")
     q["unit"] = q["y_unit"]
+    units = {q["x_unit"], q["y_unit"]}
+    pad = 0.08
+    if bubble:
+        ss, dsize = read[2][0], read[2][1]
+        q["size_title"], q["size_unit"] = ss["name"], str(dsize.get("unit") or "")
+        q["size_range"] = [min(ss["values"]), max(ss["values"])]
+        q["notes"].append(stage1.bubble_size_note(q["size_title"], q["size_unit"]))
+        units.add(q["size_unit"])
+        pad = 0.14                                  # the largest circles stay inside
     # a title written for one unit (「…（億円）」) would name one axis only
     m = re.search(r"\s*[（(]([^（）()]*)[）)]\s*$", str(q.get("title") or ""))
-    if m and m.group(1).strip() in {u for u in (q["x_unit"], q["y_unit"]) if u}:
+    if m and m.group(1).strip() in {u for u in units if u}:
         q["title"] = q["title"][:m.start()]
-    q["x_range"], q["y_range"] = _scatter_range(sx["values"]), _scatter_range(sy["values"])
-    dropped = len(set(at[0]) ^ set(at[1]))
-    if dropped:
-        q["notes"].append(stage1.SCATTER_DROPPED_NOTE.format(n=dropped))
+    q["x_range"], q["y_range"] = _scatter_range(sx["values"], pad), _scatter_range(sy["values"], pad)
+    if bubble:
+        dropped = len(set().union(*at) - set(at[0]).intersection(*at[1:]))
+        if dropped:
+            q["notes"].append(stage1.BUBBLE_DROPPED_NOTE.format(n=dropped))
+    else:
+        dropped = len(set(at[0]) ^ set(at[1]))
+        if dropped:
+            q["notes"].append(stage1.SCATTER_DROPPED_NOTE.format(n=dropped))
     if len(both) > len(labels):
         q["notes"].append(stage1.SCATTER_AGGREGATE_NOTE.format(n=len(both) - len(labels)))
 
@@ -657,7 +711,7 @@ def _normalize_panel(q: Dict[str, Any]) -> None:
     the data's unit, y_max never clips a bar (raised to the data max),
     height is an int in pixels, highlight only applies to one series.
     The new forms take neither y_max nor highlight; a scatter has two
-    units, so its title is left as written."""
+    units (a bubble three), so its title is left as written."""
     if q.get("form") in NEW_FORMS:
         q.pop("y_max", None)
         q.pop("highlight", None)
@@ -676,7 +730,7 @@ def _normalize_panel(q: Dict[str, Any]) -> None:
             q.pop("y_max", None)
         else:
             q["y_max"] = max(float(y_max), top)
-    if q.get("title") and q.get("unit") and q.get("form") != "scatter":
+    if q.get("title") and q.get("unit") and q.get("form") not in ("scatter", "bubble"):
         q["title"] = fix_title_unit(q["title"], q["unit"])
     height = q.get("height")
     if height is not None:
@@ -845,6 +899,69 @@ def _validate_stage3(pid: str, p: Dict[str, Any], form: str, series: List[Dict[s
         raise bad("emphasis がラベルにありません")
 
 
+def _validate_stage4(pid: str, p: Dict[str, Any], form: str, series: List[Dict[str, Any]]) -> None:
+    """Structure of a resolved bubble / rank panel (the renderer
+    contract). Eligibility was decided before resolve."""
+    def bad(why: str) -> SpecError:
+        return SpecError(f"{pid}: {form} の形式が不正です（{why}）")
+
+    def is_range(v: Any) -> bool:
+        return isinstance(v, list) and len(v) == 2 and all(_is_finite(x) for x in v) and v[0] < v[1]
+
+    labels = p.get("labels") or []
+    notes = p.get("notes")
+    if not isinstance(notes, list):
+        raise bad("notes がありません")
+    for s in series:
+        vals = s.get("values") or []
+        if not len(vals) == len(s.get("basis") or []) == len(s.get("sources") or []) == len(labels):
+            raise bad(f"{s.get('name')}: ラベル数・値数・basis・sources の長さが不一致です")
+        if not vals or not all(_is_finite(v) for v in vals):
+            raise bad(f"{s.get('name')}: 値は数値だけです（空白は描けません）")
+    if form == "bubble":
+        if len(series) != 3:
+            raise bad(f"系列は 3 本です（{len(series)}）")
+        lo, hi = stage1.BUBBLE_POINTS
+        if not lo <= len(labels) <= hi or len(set(labels)) != len(labels):
+            raise bad(f"3 つの値がそろう項目は {lo}〜{hi} 個です（{len(labels)}）")
+        sizes = series[2]["values"]
+        if not all(v > 0 for v in sizes):
+            raise bad("円の面積にする値は正の数だけです")
+        if not all(isinstance(p.get(k), str) for k in ("x_title", "y_title", "x_unit", "y_unit",
+                                                        "size_title", "size_unit")):
+            raise bad("軸・面積の名前・単位がありません")
+        if not (is_range(p.get("x_range")) and is_range(p.get("y_range"))):
+            raise bad("x_range / y_range がありません")
+        if p.get("size_range") != [min(sizes), max(sizes)] or not is_range(p["size_range"]):
+            raise bad("size_range が値の最小・最大と一致しません")
+        if notes[:1] != [stage1.bubble_size_note(p["size_title"], p["size_unit"])]:
+            raise bad("円の面積の注記がありません")
+        if p.get("emphasis") is not None and p.get("emphasis") not in labels:
+            raise bad("emphasis がラベルにありません")
+        return
+    lo, hi = stage1.RANK_SERIES
+    n = len(series)
+    if not lo <= n <= hi:
+        raise bad(f"系列は {lo}〜{hi} 本です（{n}）")
+    x = p.get("x")
+    if not isinstance(x, list) or len(x) != len(labels) or len(labels) < stage1.RANK_PERIODS[0]:
+        raise bad(f"{stage1.RANK_PERIODS[0]} 時点以上の時間軸が必要です（{len(labels)} 時点）")
+    if p.get("n") != n or isinstance(p.get("n"), bool):
+        raise bad("n が系列数と一致しません")
+    if not _is_number(p.get("decimals")) or p["decimals"] not in (0, 1, 2):
+        raise bad("decimals がありません")
+    if notes[:1] != [stage1.RANK_NOTE.format(n=n)]:
+        raise bad("順位の注記がありません")
+    for j in range(len(labels)):
+        want = stage1.rank_by_size([s["values"][j] for s in series])
+        for s, rank in zip(series, want):
+            ranks = s.get("ranks")
+            if not (isinstance(ranks, list) and len(ranks) == len(labels)
+                    and isinstance(ranks[j], int) and not isinstance(ranks[j], bool)
+                    and 1 <= ranks[j] <= n and ranks[j] == rank):
+                raise bad(f"{s.get('name')}: ranks が値の順位と一致しません")
+
+
 def validate(panels: List[Dict[str, Any]], style: Optional[str] = None,
              new_forms: bool = False) -> None:
     """Raise SpecError on the first invalid (resolved) panel. ``style``
@@ -883,7 +1000,7 @@ def validate(panels: List[Dict[str, Any]], style: Optional[str] = None,
         if not str(p.get("title") or "").strip():
             raise SpecError(f"{pid}: title は必須です")
         units = {str(s.get("unit") or "") for s in series}
-        if len(units) > 1 and form != "scatter":     # a scatter is two measures
+        if len(units) > 1 and form not in ("scatter", "bubble"):     # two (three) measures
             raise SpecError(f"{pid}: 単位の違う系列が混在しています（{sorted(units)}）")
         if form == "line_xy":
             for s in series:
@@ -914,6 +1031,9 @@ def validate(panels: List[Dict[str, Any]], style: Optional[str] = None,
             continue
         if form in STAGE3_FORMS:
             _validate_stage3(pid, p, form, series)
+            continue
+        if form in STAGE4_FORMS:
+            _validate_stage4(pid, p, form, series)
             continue
         labels = p.get("labels") or []
         if len(labels) < 1:
@@ -989,7 +1109,12 @@ def validate_panels(panels: List[Dict[str, Any]], data: Dict[str, Any],
                     raise SpecError(f"{pid}: {requested} の条件を満たしません（{fail}）")
                 if final != requested:
                     swapped = f"{requested}→{final}（{why}）: "
-                r = resolve([dict(p, form=final)], data, new_forms=True)
+                q = dict(p, form=final)
+                if requested == "bubble" and final == "scatter":
+                    # the size measure is dropped: the pair that is left
+                    q["series"] = [s for s in (p.get("series") or []) if isinstance(s, dict)
+                                   and isinstance(s.get("values_ref"), str)][:2]
+                r = resolve([q], data, new_forms=True)
                 r[0].pop("form_reason", None)
                 if final != requested:
                     r[0]["form_reason"] = why
@@ -1050,12 +1175,20 @@ def panel_semantics(panel: Dict[str, Any]) -> Dict[str, Any]:
         "caption": panel.get("caption"),
         "judgment": panel.get("judgment"),
     }
-    if panel.get("form") == "scatter":
+    if panel.get("form") in ("scatter", "bubble"):
         # two measures, two units: each axis says its own (never one
         # unit for both)
         out.update({"unit": None, "x_axis": f"{panel.get('x_title')}（{panel.get('x_unit')}）",
                     "y_axis": f"{panel.get('y_title')}（{panel.get('y_unit')}）",
                     "highlight": [panel["emphasis"]] if panel.get("emphasis") else []})
+        if panel.get("form") == "bubble":
+            # the third measure and its unit: what the area of a circle is
+            out["size_axis"] = stage1.bubble_size_note(panel.get("size_title"), panel.get("size_unit"))
+    elif panel.get("form") == "rank":
+        # the computed ranks, named as what they are, next to the values
+        n = panel.get("n")
+        for name, s in zip(list(series), panel.get("series") or []):
+            series[f"{name}（図の {n} 系列の中での順位）"] = list(s.get("ranks") or [])
     elif panel.get("form") == "flow":
         # entity x part: every cell is in "series"; the node totals are
         # sums of those cells and are not part of the verified content

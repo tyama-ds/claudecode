@@ -393,10 +393,10 @@ class TestHints:
     def test_candidate_counts(self):
         d = self._d()
         counts = forms.candidate_counts(d)
-        assert counts["flow"] == 2 and list(counts)[-1] == "flow"
+        assert counts["flow"] == 2 and list(counts)[-3:] == ["flow", "bubble", "rank"]
         assert chart_census.census_stage1(d) == counts
         assert forms.candidate_counts({}) == dict.fromkeys(
-            ("donut", "slope", "line_period", "ridge", "scatter", "heatmap", "flow"), 0)
+            ("donut", "slope", "line_period", "ridge", "scatter", "heatmap", "flow", "bubble", "rank"), 0)
         assert forms.candidate_counts(_regions())["flow"] == 1
 
 
@@ -752,7 +752,7 @@ class TestFacts:
 class TestPrompt:
     def test_forms_per_style(self):
         assert STAGE3_FORMS == ("flow",) == forms.STAGE3_FORMS
-        assert NEW_FORMS == forms.NEW_FORMS == STAGE1_FORMS + STAGE2_FORMS + STAGE3_FORMS
+        assert NEW_FORMS == forms.NEW_FORMS == STAGE1_FORMS + STAGE2_FORMS + STAGE3_FORMS + forms.STAGE4_FORMS
         assert spec.FORMS == FIVE == spec.FORMS_BY_STYLE["classic"]
         assert spec.FORMS_BY_STYLE == {"classic": FIVE, "enhanced": FIVE + NEW_FORMS}
         assert spec.forms_for("enhanced", new_forms=True) == FIVE + NEW_FORMS
@@ -957,7 +957,8 @@ class TestPipeline:
         r = _run_pipeline(tmp_path, monkeypatch)
         assert r.y["style"] == "enhanced" and r.y["new_forms"] is True
         assert r.ch["candidates"] == chart_census.census_stage1(r.data) == forms.candidate_counts(r.data) == \
-            {"donut": 0, "slope": 0, "line_period": 0, "ridge": 0, "scatter": 0, "heatmap": 0, "flow": 2}
+            {"donut": 0, "slope": 0, "line_period": 0, "ridge": 0, "scatter": 0, "heatmap": 0, "flow": 2,
+             "bubble": 0, "rank": 0}
         assert r.ch["proposed"] == 4 and r.ch["valid"] == 2
         got = {p["id"]: (p["form"], p["form_requested"], p["form_reason"], p["rendered"]) for p in r.ch["panels"]}
         assert got == {"s1_auto": ("flow", "stacked_hbar", "breakdown_table", True),

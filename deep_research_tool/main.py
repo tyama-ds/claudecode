@@ -735,6 +735,13 @@ class DeepResearchTool:
                 "url_crawl_depth": getattr(c.research, "url_crawl_depth", 0),
                 "preferred_domains": list(getattr(c.research, "preferred_domains", None) or []),
                 "engine_max_time_seconds": getattr(c.research, "engine_max_time_seconds", None),
+                # 芋づる式: recorded only when on (an off run's snapshot is unchanged)
+                **({"imozuru": True,
+                    "imozuru_max_rounds": c.research.imozuru_max_rounds,
+                    "imozuru_max_sources": c.research.imozuru_max_sources,
+                    "imozuru_chunks_per_section": c.research.imozuru_chunks_per_section,
+                    "imozuru_max_seconds": c.research.imozuru_max_seconds}
+                   if getattr(c.research, "imozuru", False) else {}),
             }
         except Exception:
             return {}
@@ -1075,6 +1082,57 @@ class DeepResearchTool:
                     1 for e in locker.get_all_evidence()
                     if getattr(e, "access_method", "") == "url"
                     or (getattr(e, "metadata", {}) or {}).get("source") == "url")
+        except Exception:
+            pass
+        return out
+
+    def _attach_imozuru(self) -> None:
+        """Attach the 芋づる式 (imozuru) pre-pass to this run's researcher —
+        called only when the option is on. It needs the built-in
+        researcher and a source mode that searches the Web; otherwise it
+        is skipped with a LOW warning and the research runs as usual."""
+        rc = self.config.research
+        self._imozuru_skip = None
+        if not rc.source_mode.uses_web_search:
+            self._imozuru_skip = "Webを使わない資料モードでは芋づる式は実行しません"
+        elif getattr(self, "research_engine_id", "builtin") != "builtin":
+            self._imozuru_skip = "外部の調査エンジンでは芋づる式は実行しません"
+        if self._imozuru_skip:
+            ResearchWarnings.get_instance().add(
+                ResearchWarnings.LOW, "Imozuru", self._imozuru_skip)
+            return
+        r = self.researcher
+        r.imozuru_chunks_per_section = rc.imozuru_chunks_per_section
+        # the folder needs the session id, so the tracer is built by the
+        # researcher right before it runs (module-level factory: a seam)
+        r.imozuru_factory = lambda out_dir: build_imozuru_tracer(
+            r.planning_llm, r.search, out_dir,
+            max_rounds=rc.imozuru_max_rounds, max_sources=rc.imozuru_max_sources,
+            max_seconds=rc.imozuru_max_seconds,
+            chunks_per_section=rc.imozuru_chunks_per_section,
+            cancel_check=r._check_cancel, progress=r._imozuru_progress)
+
+    def _imozuru_summary(self) -> Optional[Dict[str, Any]]:
+        """What the 芋づる式 pre-pass did (None unless the option is on):
+        the tracer's summary (stop reason, rounds, counts, points located,
+        folder) plus how much evidence came from its originals, or
+        ``{"skipped": reason}``."""
+        if not getattr(self.config.research, "imozuru", False):
+            return None
+        if getattr(self, "_imozuru_skip", None):
+            return {"skipped": self._imozuru_skip}
+        researcher = getattr(self, "researcher", None)
+        summary = getattr(researcher, "imozuru_summary", None)
+        if not summary:
+            return None
+        out = dict(summary)
+        try:
+            out.setdefault("folder", str(researcher._imozuru_dir()))
+            locker = researcher.get_evidence_locker()
+            if locker is not None:
+                out["evidence_count"] = sum(
+                    1 for e in locker.get_all_evidence()
+                    if getattr(e, "access_method", "") == "imozuru")
         except Exception:
             pass
         return out
@@ -1715,6 +1773,10 @@ class DeepResearchTool:
             worker = getattr(self.researcher, worker_name, None)
             if worker is not None:
                 worker.cancel_check = _cancel_checkpoint
+
+        # 芋づる式 (imozuru): attached only when switched on
+        if getattr(rc_, "imozuru", False):
+            self._attach_imozuru()
 
         # Conduct research. On cancel/error the researcher has ALREADY
         # persisted an atomic checkpoint (bodies, evidence, stage); the
@@ -2546,6 +2608,9 @@ class DeepResearchTool:
             "engine": self._engine_summary(),
             # 指定 URL: requested / fetched / failed pages, evidence from them
             "url_sources": self._url_sources_summary(),
+            # 芋づる式: the pre-pass summary (the key exists only when on)
+            **({"imozuru": self._imozuru_summary()}
+               if getattr(self.config.research, "imozuru", False) else {}),
             # the plan that was researched (table of contents / queries)
             "research_plan": self.current_plan(),
             "timings": self._collect_timings(run_token_stats),
@@ -4918,7 +4983,8 @@ Output only the text (no JSON, no heading):"""
         # classic keeps the v1.5 look; enhanced = the recommended changes
         style = str(getattr(rp, "chart_style", "enhanced") or "enhanced")
         # the enhanced style's new forms (donut / slope / ridge / line_period /
-        # scatter / heatmap / flow); off = the five forms, made exactly as before
+        # scatter / heatmap / flow / bubble / rank); off = the five forms, made
+        # exactly as before
         new_forms = style == "enhanced" and bool(getattr(rp, "chart_new_forms", True))
         primary = tuple(DEFAULT_PRIMARY_DOMAINS) + tuple(getattr(rp, "chart_primary_domains", None) or [])
         policy = SourcePolicy.for_style(style, primary)
@@ -4955,8 +5021,9 @@ Output only the text (no JSON, no heading):"""
                                         new_forms=new_forms)
             chart_yield["chapters"][str(sid)] = {"catalog": dict(cat.stats)}
             if new_forms:
-                # how many series (ridge / heatmap: sets, scatter: pairs,
-                # flow: breakdowns) fit each new form, whatever the LLM picks
+                # how many series (ridge / heatmap / rank: sets, scatter: pairs,
+                # bubble: pairs with a size series, flow: breakdowns) fit each
+                # new form, whatever the LLM picks
                 chart_yield["chapters"][str(sid)]["candidates"] = \
                     chart_forms.candidate_counts(cat.to_data(extended=True))
             if not cat.is_empty():
@@ -5770,6 +5837,20 @@ Note any conflicting information or areas requiring more research."""
         }
 
 
+def build_imozuru_tracer(llm, search, out_dir, *, max_rounds: int = 3,
+                         max_sources: int = 12, max_seconds: int = 600,
+                         chunks_per_section: int = 2, cancel_check=None,
+                         progress=None):
+    """The 芋づる式 (imozuru) tracer of one run. The module is imported
+    here, so a run with the option off never loads it."""
+    from .research.imozuru import ImozuruLimits, ImozuruTracer
+    limits = ImozuruLimits(max_rounds=max_rounds, max_sources=max_sources,
+                           max_seconds=max_seconds,
+                           chunks_per_section=chunks_per_section)
+    return ImozuruTracer(llm, search, Path(out_dir), limits,
+                         cancel_check=cancel_check, progress=progress)
+
+
 # Convenience function for programmatic usage
 def run_research(
     query: str,
@@ -5827,6 +5908,12 @@ def run_research(
     ai_crawl_politeness_delay: float = 1.0,
     # Information source mode
     source_mode: str = "web",
+    # 芋づる式 (imozuru) pre-pass: off by default
+    imozuru: bool = False,
+    imozuru_max_rounds: int = 3,
+    imozuru_max_sources: int = 12,
+    imozuru_chunks_per_section: int = 2,
+    imozuru_max_seconds: int = 600,
     # Evidence importance / gap-fill parameters
     importance_threshold: float = 0.6,
     min_high_importance_sources: int = 2,
@@ -5931,6 +6018,17 @@ def run_research(
         ai_crawl_politeness_delay: aicrawl - min seconds between same-domain fetches
         source_mode: Information sources: 'web' (default), 'local' (local
             documents only; requires additional_documents), 'hybrid' (both)
+        imozuru: Run the 芋づる式 (imozuru) pre-pass after the plan: follow
+            original texts from lead to lead, save them under
+            output_dir/imozuru_<session_id>/ and use them as section
+            evidence (default False; needs the built-in researcher and a
+            source mode with Web search, else it is skipped with a warning).
+            The result then carries its summary under "imozuru"
+        imozuru_max_rounds: imozuru - chaining rounds (default 3, 1-4)
+        imozuru_max_sources: imozuru - most originals saved (default 12, 1-30)
+        imozuru_chunks_per_section: imozuru - chunks of the originals handed
+            to each section (default 2, 1-6)
+        imozuru_max_seconds: imozuru - wall-clock budget (default 600, 30-3600)
         importance_threshold: min importance score to count as high-importance
         min_high_importance_sources: below this, gap-fill re-search triggers
         max_gap_fill_rounds: max gap-fill re-search rounds per section
@@ -6060,6 +6158,11 @@ def run_research(
         ai_crawl_max_pages_per_domain=ai_crawl_max_pages_per_domain,
         ai_crawl_politeness_delay=ai_crawl_politeness_delay,
         source_mode=source_mode,
+        imozuru=imozuru,
+        imozuru_max_rounds=imozuru_max_rounds,
+        imozuru_max_sources=imozuru_max_sources,
+        imozuru_chunks_per_section=imozuru_chunks_per_section,
+        imozuru_max_seconds=imozuru_max_seconds,
         importance_threshold=importance_threshold,
         min_high_importance_sources=min_high_importance_sources,
         max_gap_fill_rounds=max_gap_fill_rounds,

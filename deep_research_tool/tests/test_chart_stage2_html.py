@@ -232,7 +232,7 @@ class TestPage:
         assert 'onerror="' not in page
 
     def test_unknown_forms_are_still_refused(self):
-        for form in ("matrix", "bubble", "treemap"):
+        for form in ("matrix", "bubbles", "treemap"):                    # (bubble itself is a form since stage 4)
             with pytest.raises(ValueError, match="描画できません"):
                 render_html([dict(scatter(), form=form)], title="t")
 

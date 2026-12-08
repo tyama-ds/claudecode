@@ -339,7 +339,8 @@ class TestRecording:
 
     def test_census_counts_what_the_gates_count(self, run):
         r = run(AUTO)
-        want = {"donut": 1, "slope": 2, "line_period": 2, "ridge": 1, "scatter": 0, "heatmap": 1, "flow": 0}
+        want = {"donut": 1, "slope": 2, "line_period": 2, "ridge": 1, "scatter": 0, "heatmap": 1, "flow": 0,
+                "bubble": 0, "rank": 0}
         assert r.ch["candidates"] == chart_census.census_stage1(r.data) == forms.candidate_counts(r.data) == want
         assert set(want) == set(forms.NEW_FORMS)
         # the file is the extended catalog the validator read
