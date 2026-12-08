@@ -1352,8 +1352,6 @@ class JobManager:
             "engine": result.get("engine"),
             # 指定 URL: what was fetched / failed and the evidence from them
             "url_sources": result.get("url_sources"),
-            # 芋づる式 (imozuru): the tracer's summary (None = not used)
-            "imozuru": result.get("imozuru"),
             # feedback re-research: the plan, per-chapter changes, the parent
             "revision": result.get("revision"),
             "parent_job_id": params.get("parent_job_id"),
@@ -1373,6 +1371,10 @@ class JobManager:
             # verify-only: where the body and the evidence came from
             "verify_source": result.get("verify_source"),
         }
+        # 芋づる式 (imozuru): the tracer's summary, only for a run that had
+        # the option on (off = the result and the history have no such key)
+        if result.get("imozuru") is not None:
+            job.result["imozuru"] = result["imozuru"]
         job.progress = 100.0
         if result.get("verification_cancelled"):
             job.finish("cancelled")

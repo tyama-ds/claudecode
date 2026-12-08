@@ -179,7 +179,13 @@ class TestResult:
         assert job.result["imozuru"]["points_located"] == 4
         plain = ResearchJob("job-n", "q", {})
         JobManager._finish_from_result(plain, {}, {"report_path": "out/r.docx"}, srv_warnings())
-        assert plain.result["imozuru"] is None
+        assert "imozuru" not in plain.result                  # off: no key at all
+        after_feedback = ResearchJob("job-f", "q", {})
+        JobManager._finish_from_result(after_feedback, {}, {"report_path": "out/r.docx", "imozuru": None},
+                                       srv_warnings())
+        assert "imozuru" not in after_feedback.result
+        assert "imozuru" not in json.dumps(after_feedback.to_dict() if hasattr(after_feedback, "to_dict")
+                                           else after_feedback.result)
 
     def test_the_files_open_through_the_output_file_route(self, ui_server, tmp_path):
         folder = _imozuru_folder(tmp_path)
@@ -479,6 +485,10 @@ def test_the_result_panel_shows_the_summary_and_the_files(tmp_path, no_keys):
         assert "止めた理由" not in text
         # a run without the option shows no panel at all
         assert page.evaluate("renderImozuru(null)") == "" and page.evaluate("renderImozuru(undefined, 'x')") == ""
+        # ... and a result without the key draws the overview as before
+        assert page.evaluate("""() => { showResults({report_path: 'x/r.md', status: {process: 'completed'}}, 'job-n', true);
+            return document.getElementById('resultOverview').innerText.includes('芋づる式'); }""") is False
+        assert page.evaluate("imozuruBadge({}, {})") == "" and page.evaluate("imozuruBadge(undefined, undefined)") == ""
         assert errors == [], errors
     finally:
         browser.close()
