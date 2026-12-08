@@ -2,7 +2,7 @@
 HTML renderer: one self-contained page (Chart.js 4.4.1 embedded from
 ``vendor/chart.umd.js``, no network, no LLM-written script) drawing the
 resolved panels with the fixed rules in ``prelude.js`` (and, for the
-stage-1 and stage-2 forms, ``prelude_forms.js``).
+stage-1, stage-2 and stage-3 forms, ``prelude_forms.js``).
 """
 
 from __future__ import annotations
@@ -35,10 +35,13 @@ _DRAWN_FORMS = ("bar", "hbar", "stacked_bar", "stacked_hbar", "line_xy")
 _STAGE1_FORMS = ("donut", "slope", "ridge", "line_period")
 # stage 2: scatter is a canvas chart, heatmap is a table built in the page
 _STAGE2_FORMS = ("scatter", "heatmap")
-_NEW_FORMS = _STAGE1_FORMS + _STAGE2_FORMS
+# stage 3: flow is an inline SVG built in the page (two columns of nodes, bands)
+_STAGE3_FORMS = ("flow",)
+_NEW_FORMS = _STAGE1_FORMS + _STAGE2_FORMS + _STAGE3_FORMS
 # what the spec decided for a stage-2 panel (passed through to the script)
 _STAGE2_KEYS = {"scatter": ("x_title", "y_title", "x_unit", "y_unit", "x_range", "emphasis"),
-                "heatmap": ("v_range", "diverging", "decimals")}
+                "heatmap": ("v_range", "diverging", "decimals"),
+                "flow": ("left_totals", "right_totals", "total", "decimals", "emphasis", "part_of")}
 _SCATTER_HEIGHT = 340
 
 
@@ -65,6 +68,18 @@ def panel_html(p: Dict[str, Any]) -> str:
         return (f'<section class="panel"><p class="lb">{e(str(p.get("title", "")))}</p>'
                 f'<div class="lg" id="lg_{e(str(p["id"]))}"></div>'
                 f'<div class="hm" id="hm_{e(str(p["id"]))}"></div>'
+                f'<p class="cap">{e(str(p.get("caption", "")))}</p>'
+                f'<p class="jd">{e(str(p.get("judgment", "")))}</p></section>')
+    if form == "flow":
+        # an SVG built by the script at the panel's width: it takes the height
+        # its nodes need. What the bands add up to ("売上高 2024（億円）") is
+        # text above the columns, whole, with the unit
+        head = _axis_title(p.get("part_of"), p.get("unit"))
+        style = "font-size:12px;line-height:1.4;color:var(--text-secondary);overflow-wrap:anywhere;margin:0 0 6px"
+        return (f'<section class="panel"><p class="lb">{e(str(p.get("title", "")))}</p>'
+                f'<div class="lg" id="lg_{e(str(p["id"]))}"></div>'
+                + (f'<p id="ft_{e(str(p["id"]))}" style="{style}">{e(head)}</p>' if head else "")
+                + f'<div class="fl" id="fl_{e(str(p["id"]))}"></div>'
                 f'<p class="cap">{e(str(p.get("caption", "")))}</p>'
                 f'<p class="jd">{e(str(p.get("judgment", "")))}</p></section>')
     if form == "scatter":
@@ -179,7 +194,7 @@ def render_html(panels: Sequence[Dict[str, Any]], kpis: Optional[Sequence[Dict[s
     if not chartjs:
         panels_html = ('<p class="empty">Chart.js が同梱されていないため描画できません'
                        '（deep_research_tool/chartkit/vendor/chart.umd.js）。</p>' + panels_html)
-    # the stage-1 and stage-2 forms have their own spec and script, added only when such
+    # the stage-1, stage-2 and stage-3 forms have their own spec and script, added only when such
     # a panel exists (a page without one is the page it always was)
     old = [p for p in panels if _drawn_form(p) not in _NEW_FORMS]
     new = [p for p in panels if _drawn_form(p) in _NEW_FORMS]

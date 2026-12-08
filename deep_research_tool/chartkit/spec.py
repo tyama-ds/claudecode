@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import forms as stage1
 from .data_layer import _CURRENCY_WORDS, canon, entity_base_key, parse_unit
-from .forms import NEW_FORMS, STAGE1_FORMS, STAGE2_FORMS
+from .forms import NEW_FORMS, STAGE1_FORMS, STAGE2_FORMS, STAGE3_FORMS
 
 FORMS = ("bar", "hbar", "stacked_bar", "stacked_hbar", "line_xy")
 # the forms each chart style may draw. classic (the v1.5 look) is frozen at
@@ -80,16 +80,16 @@ Schema: [{"id","form","title","labels_ref","series":[{"name","values_ref","role"
 
 
 # the enhanced style with its new forms (donut / slope / ridge /
-# line_period / scatter / heatmap): the catalog then carries, per series,
-# the forms it fits
+# line_period / scatter / heatmap / flow): the catalog then carries, per
+# series, the forms it fits
 STYLE_GUIDE_ENHANCED_JA = """あなたは比較判断用チャートの設計者です。与えられたデータカタログから、人が比較・判断しやすい
 チャート構成を JSON 配列で出力します。
 1. 数値は書かない。系列は values_ref でカタログのキー（例: ts3, cmp7）をそのまま参照する。計算・換算・推定は禁止。
    labels_ref もカタログに書かれたものをそのまま使う。1 パネル内の系列は labels_ref が同じもの同士で組み合わせる。
    例外は ridge / slope / line_period / heatmap で、同じ ridge_group の系列、または期の粒度（年・半期・四半期・月）が同じ時系列は
    labels_ref が違っても組み合わせてよい（labels_ref はどれか 1 系列のものを書く。共通の時間軸はプログラムが作る）。
-   scatter の 2 系列も labels_ref が違ってよい（両方に値のある項目だけをプログラムが描く）。
-2. form は bar / hbar / stacked_bar / stacked_hbar / line_xy / donut / slope / ridge / line_period / scatter / heatmap から、
+   scatter の 2 系列と flow の系列も labels_ref が違ってよい（すべての系列に値のある項目だけをプログラムが描く）。
+2. form は bar / hbar / stacked_bar / stacked_hbar / line_xy / donut / slope / ridge / line_period / scatter / heatmap / flow から、
    カタログの各系列の forms に載っているものを選ぶ。選択基準:
    量の比較=bar、項目が多い比較（6 以上）=hbar、構成比=stacked_hbar、年次の時系列=line_xy、能力と実績=stacked_bar、
    1 つの出典による合計 100% の構成（forms に donut がある比較）=donut（「その他」を足さない）、
@@ -98,7 +98,10 @@ STYLE_GUIDE_ENHANCED_JA = """あなたは比較判断用チャートの設計者
    同じ年の 2 つの指標で各社の位置を見る=scatter（系列はちょうど 2 本。forms に scatter がある比較と、その
    scatter_with に載っている相手を組み合わせる。1 本目が横軸、2 本目が縦軸。単位は違ってよい。
    目立たせたい項目は highlight に 1 つ書く。傾向線や相関は描かれない）、
-   同じ ridge_group の 4〜12 系列（forms に heatmap がある時系列）の値を「系列×期」の表として色で見せる=heatmap。
+   同じ ridge_group の 4〜12 系列（forms に heatmap がある時系列）の値を「系列×期」の表として色で見せる=heatmap、
+   出典が公表している内訳（地域別・事業別など）を「各社×内訳」の帯で見せる=flow（同じ flow_group の比較を 2〜6 本、
+   内訳 1 つにつき 1 系列。合計の系列や「その他」を足さない。目立たせたい会社は highlight に 1 つ書く。
+   描かれるのは公表値だけで、お金や物の流れを表す図ではない）。
 3. 1 パネル=1 つの問い。パネルは最大 {max_panels}、系列は最大 8（heatmap だけ最大 12）、二軸は禁止。
    単位の違う系列を 1 パネルに混ぜない（scatter の 2 系列を除く）。
    折れ線（line_xy / line_period / ridge）と heatmap には 3 時点以上が要る。ちょうど 2 時点の時系列は slope にする。
@@ -111,19 +114,19 @@ STYLE_GUIDE_ENHANCED_JA = """あなたは比較判断用チャートの設計者
 6. 出力はスキーマに従う JSON 配列のみ。説明文やコードフェンスを付けない。
 
 スキーマ:
-[{"id": "[a-z0-9_]+", "form": "bar|hbar|stacked_bar|stacked_hbar|line_xy|donut|slope|ridge|line_period|scatter|heatmap", "title": "…（単位）",
+[{"id": "[a-z0-9_]+", "form": "bar|hbar|stacked_bar|stacked_hbar|line_xy|donut|slope|ridge|line_period|scatter|heatmap|flow", "title": "…（単位）",
   "labels_ref": "カタログの labels_ref", "series": [{"name": "表示名", "values_ref": "カタログの values_ref", "role": "emphasis|context|context2|part"}],
   "highlight": ["ラベル"], "unit": "単位", "y_max": 数値, "caption": "出所と確度", "judgment": "見るべき点を 1 文"}]
 """
 
 STYLE_GUIDE_ENHANCED_EN = """You design charts for comparison and judgment. From the data catalog, output a JSON array of panels.
-1. Never write numbers: series reference catalog keys through values_ref (e.g. ts3, cmp7); labels_ref must be the catalog's. Combine series that share one labels_ref in a panel. Exception for ridge / slope / line_period / heatmap: series of one ridge_group, or time series of one period granularity (year, half, quarter, month), may be combined even when their labels_ref differ (write any member's labels_ref; the program builds the common time axis). The two series of a scatter may also have different labels_ref (the program draws only the items that have both values).
-2. form is one of bar / hbar / stacked_bar / stacked_hbar / line_xy / donut / slope / ridge / line_period / scatter / heatmap, chosen from the "forms" listed for each series in the catalog (quantity comparison=bar, many items=hbar, composition=stacked_hbar, annual time series=line_xy, capacity vs actual=stacked_bar, a 100 % composition from one source (a comparison whose forms include donut)=donut and never add an "other" slice, change between exactly two periods=slope, half-year / quarterly / monthly time series=line_period, 3-8 series of one ridge_group shown as bands=ridge, where each entity stands on two measures of the same year=scatter (exactly 2 series: a comparison whose forms include scatter and a partner listed in its scatter_with; the first is the x axis, the second the y axis; their units may differ; put one item to emphasise in highlight; no trend line or correlation is drawn), the values of 4-12 series of one ridge_group (time series whose forms include heatmap) as a coloured series-by-period grid=heatmap).
+1. Never write numbers: series reference catalog keys through values_ref (e.g. ts3, cmp7); labels_ref must be the catalog's. Combine series that share one labels_ref in a panel. Exception for ridge / slope / line_period / heatmap: series of one ridge_group, or time series of one period granularity (year, half, quarter, month), may be combined even when their labels_ref differ (write any member's labels_ref; the program builds the common time axis). The two series of a scatter and the series of a flow may also have different labels_ref (the program draws only the items that have a value in every series).
+2. form is one of bar / hbar / stacked_bar / stacked_hbar / line_xy / donut / slope / ridge / line_period / scatter / heatmap / flow, chosen from the "forms" listed for each series in the catalog (quantity comparison=bar, many items=hbar, composition=stacked_hbar, annual time series=line_xy, capacity vs actual=stacked_bar, a 100 % composition from one source (a comparison whose forms include donut)=donut and never add an "other" slice, change between exactly two periods=slope, half-year / quarterly / monthly time series=line_period, 3-8 series of one ridge_group shown as bands=ridge, where each entity stands on two measures of the same year=scatter (exactly 2 series: a comparison whose forms include scatter and a partner listed in its scatter_with; the first is the x axis, the second the y axis; their units may differ; put one item to emphasise in highlight; no trend line or correlation is drawn), the values of 4-12 series of one ridge_group (time series whose forms include heatmap) as a coloured series-by-period grid=heatmap, a breakdown the sources publish (by region, by segment) as bands between each entity and each part=flow (2-6 comparisons of one flow_group, one series per part; never add a total series or an "other" part; put one entity to emphasise in highlight; only published values are drawn, it is not a diagram of money or goods moving)).
 3. One panel = one question. At most {max_panels} panels, at most 8 series (12 for heatmap only), no dual axes, never mix units in one panel (except the two series of a scatter). A line (line_xy / line_period / ridge) and a heatmap need 3 periods; with exactly 2 periods use slope. Skip uninformative panels (single value, flat values, a single-series bar with fewer than 3 categories, unrelated to the chapter). Return [] if nothing is worth plotting.
 4. Exactly one role="emphasis" series at most; others "context" / "context2"; composition parts are "part". Use highlight for single-series bars.
 5. caption states sources and certainty (公表/換算/導出/推定/二次 from the catalog's basis and sources); judgment says in one sentence what to look at; the title includes the unit in parentheses.
 6. Output the JSON array only, no prose, no code fences.
-Schema: [{"id","form":"bar|hbar|stacked_bar|stacked_hbar|line_xy|donut|slope|ridge|line_period|scatter|heatmap","title","labels_ref","series":[{"name","values_ref","role"}],"highlight":[],"unit","y_max","caption","judgment"}]
+Schema: [{"id","form":"bar|hbar|stacked_bar|stacked_hbar|line_xy|donut|slope|ridge|line_period|scatter|heatmap|flow","title","labels_ref","series":[{"name","values_ref","role"}],"highlight":[],"unit","y_max","caption","judgment"}]
 """
 
 
@@ -198,8 +201,8 @@ def resolve(panels: List[Dict[str, Any]], data: Dict[str, Any],
     be drawn under the wrong labels). ``new_forms``: the new forms are
     resolved too (slope / line_period / ridge / heatmap onto a common
     time axis built here, a scatter onto the entities both measures
-    have; everything a renderer would otherwise decide from the values
-    is written into the panel)."""
+    have, a flow onto the entities every part has; everything a renderer
+    would otherwise decide from the values is written into the panel)."""
     out = []
     for p in panels:
         q = dict(p)
@@ -211,6 +214,10 @@ def resolve(panels: List[Dict[str, Any]], data: Dict[str, Any],
             continue
         if new_forms and q.get("form") == "scatter":
             _resolve_scatter(q, data)
+            out.append(q)
+            continue
+        if new_forms and q.get("form") == "flow":
+            _resolve_flow(q, data)
             out.append(q)
             continue
         xy_form = q.get("form") == "line_xy"
@@ -415,6 +422,55 @@ def _resolve_scatter(q: Dict[str, Any], data: Dict[str, Any]) -> None:
         q["notes"].append(stage1.SCATTER_DROPPED_NOTE.format(n=dropped))
     if len(both) > len(labels):
         q["notes"].append(stage1.SCATTER_AGGREGATE_NOTE.format(n=len(both) - len(labels)))
+
+
+def _resolve_flow(q: Dict[str, Any], data: Dict[str, Any]) -> None:
+    """flow: one series per part of a published breakdown. Each is read
+    under its OWN label array; the panel keeps the entities that have a
+    number in every part, largest total first, and the parts largest
+    total first. Names are the data's part names. The node totals — the
+    only numbers the chart adds — are summed here, once."""
+    read = _read_series(q, data)
+    keys = [s.get("values_ref") for s, _d, _own, _values in read]
+    part_of, names = stage1.flow_part_names(data, keys)
+    at = [{lab: i for i, lab in enumerate(own) if _is_finite(values[i])} for _s, _d, own, values in read]
+    labels = [lab for lab in read[0][2] if all(lab in a for a in at)
+              and not stage1.is_aggregate_label(lab)] if read else []
+    table = [[float(values[pos[lab]]) for lab in labels] for (_s, _d, _own, values), pos in zip(read, at)]
+    rows = sorted(range(len(labels)), key=lambda j: -sum(column[j] for column in table))
+    labels = [labels[j] for j in rows]
+    for n, ((s, d, _own, values), pos) in enumerate(zip(read, at)):
+        size = len(values)
+        basis = list(d.get("basis") or []) + [None] * size
+        sources = list(d.get("sources") or []) + [None] * size
+        idx = [pos[lab] for lab in labels]
+        s["values"] = [float(values[i]) for i in idx]
+        s["basis"] = [basis[i] for i in idx]
+        s["sources"] = [sources[i] for i in idx]
+        s["unit"] = d.get("unit")            # the DATA's unit, never the LLM's
+        s["_data"] = {"name": d.get("name") or "", "kind": d.get("kind") or "",
+                      "entity": d.get("entity") or "", "year": d.get("year")}
+        s["source"] = d.get("source", "")
+        s["name"] = str((names[n] if names else "") or d.get("name") or s.get("values_ref") or "")
+        s["role"] = "context"                # the emphasis is an entity, not a part
+    q["series"].sort(key=lambda s: -sum(s["values"]))
+    q["labels"] = labels
+    hl = q.get("highlight")
+    q["emphasis"] = next((h for h in (hl if isinstance(hl, list) else [hl]) if h in labels), None)
+    _normalize_panel(q)
+    cells = [v for s in q["series"] for v in s["values"]]
+    q["left_totals"] = [round(sum(s["values"][j] for s in q["series"]), 6) for j in range(len(labels))]
+    q["right_totals"] = [round(sum(s["values"]), 6) for s in q["series"]]
+    q["total"] = round(sum(cells), 6)
+    q["decimals"] = stage1.donut_decimals(cells)
+    first = read[0][1] if read else {}
+    q["part_of"] = f"{part_of} {first.get('period') or first.get('year') or ''}".strip()
+    q["notes"] = [stage1.FLOW_SUM_NOTE]
+    if any(b != "公表" for s in q["series"] for b in s["basis"]):
+        q["notes"].append(stage1.FLOW_BASIS_NOTE)
+    reported = stage1.flow_reported_totals(data, keys)
+    if any(lab in reported and t < 0.98 * reported[lab] for lab, t in zip(labels, q["left_totals"])):
+        q["notes"].append(stage1.FLOW_PARTIAL_NOTE)
 
 
 def _slope_direction(s: Dict[str, Any]) -> str:
@@ -747,6 +803,48 @@ def _validate_stage2(pid: str, p: Dict[str, Any], form: str, series: List[Dict[s
         raise SpecError(f"{pid}: 値の差が小さく、マスの数値で書き分けられません")
 
 
+def _validate_stage3(pid: str, p: Dict[str, Any], form: str, series: List[Dict[str, Any]]) -> None:
+    """Structure of a resolved flow panel (the renderer contract).
+    Eligibility was decided before resolve."""
+    def bad(why: str) -> SpecError:
+        return SpecError(f"{pid}: {form} の形式が不正です（{why}）")
+
+    def is_sum(total: Any, parts: List[float]) -> bool:
+        return _is_finite(total) and abs(total - sum(parts)) <= 1e-6 * max(abs(total), 1.0)
+
+    labels = p.get("labels") or []
+    notes = p.get("notes")
+    if not isinstance(notes, list) or notes[:1] != [stage1.FLOW_SUM_NOTE]:
+        raise bad("notes がありません")
+    lo, hi = stage1.FLOW_PARTS
+    if not lo <= len(series) <= hi:
+        raise bad(f"内訳は {lo}〜{hi} 個です（{len(series)}）")
+    lo, hi = stage1.FLOW_ENTITIES
+    if not lo <= len(labels) <= hi or len(set(labels)) != len(labels):
+        raise bad(f"すべての内訳に値のある項目は {lo}〜{hi} 個です（{len(labels)}）")
+    for s in series:
+        vals = s.get("values") or []
+        if not len(vals) == len(s.get("basis") or []) == len(s.get("sources") or []) == len(labels):
+            raise bad(f"{s.get('name')}: ラベル数・値数・basis・sources の長さが不一致です")
+        if not all(_is_finite(v) and v >= 0 for v in vals):
+            raise bad(f"{s.get('name')}: 値は 0 以上の数値だけです")
+    left, right = p.get("left_totals"), p.get("right_totals")
+    if not (isinstance(left, list) and len(left) == len(labels)
+            and all(is_sum(t, [s["values"][j] for s in series]) and t > 0 for j, t in enumerate(left))):
+        raise bad("left_totals が値の合計と一致しません")
+    if not (isinstance(right, list) and len(right) == len(series)
+            and all(is_sum(t, s["values"]) and t > 0 for t, s in zip(right, series))):
+        raise bad("right_totals が値の合計と一致しません")
+    if not is_sum(p.get("total"), [v for s in series for v in s["values"]]):
+        raise bad("total が値の合計と一致しません")
+    if not _is_number(p.get("decimals")) or p["decimals"] not in (0, 1, 2):
+        raise bad("decimals がありません")
+    if not isinstance(p.get("part_of"), str):
+        raise bad("part_of がありません")
+    if p.get("emphasis") is not None and p.get("emphasis") not in labels:
+        raise bad("emphasis がラベルにありません")
+
+
 def validate(panels: List[Dict[str, Any]], style: Optional[str] = None,
              new_forms: bool = False) -> None:
     """Raise SpecError on the first invalid (resolved) panel. ``style``
@@ -813,6 +911,9 @@ def validate(panels: List[Dict[str, Any]], style: Optional[str] = None,
             continue
         if form in STAGE2_FORMS:
             _validate_stage2(pid, p, form, series)
+            continue
+        if form in STAGE3_FORMS:
+            _validate_stage3(pid, p, form, series)
             continue
         labels = p.get("labels") or []
         if len(labels) < 1:
@@ -955,4 +1056,8 @@ def panel_semantics(panel: Dict[str, Any]) -> Dict[str, Any]:
         out.update({"unit": None, "x_axis": f"{panel.get('x_title')}（{panel.get('x_unit')}）",
                     "y_axis": f"{panel.get('y_title')}（{panel.get('y_unit')}）",
                     "highlight": [panel["emphasis"]] if panel.get("emphasis") else []})
+    elif panel.get("form") == "flow":
+        # entity x part: every cell is in "series"; the node totals are
+        # sums of those cells and are not part of the verified content
+        out["highlight"] = [panel["emphasis"]] if panel.get("emphasis") else []
     return out

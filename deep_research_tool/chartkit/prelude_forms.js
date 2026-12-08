@@ -1,5 +1,6 @@
 // chartkit stage-1 forms (enhanced only): donut, slope, line_period, ridge;
-// stage-2 forms: scatter (canvas) and heatmap (a table built in the page).
+// stage-2 forms: scatter (canvas) and heatmap (a table built in the page);
+// stage-3 form: flow (an inline SVG built in the page).
 // Appended after prelude.js only when the page has such a panel; SPEC1 is
 // defined by render_html. Everything that depends on the data's meaning
 // (slope direction, ridge range and fill, donut centre text, extra notes)
@@ -27,6 +28,17 @@ function check1(p) {
   if (p.form === 'heatmap') {
     if (!n || !p.series.every(s => s.values.every(v => v == null || isNum(v)))) bad('values');
     if (!range(p.v_range, true) || typeof p.diverging !== 'boolean' || ![0, 1, 2].includes(p.decimals)) bad('v_range / diverging / decimals');
+  }
+  if (p.form === 'flow') {
+    if (!n || !p.series.every(s => s.values.every(v => isNum(v) && v >= 0))) bad('values');
+    if (![0, 1, 2].includes(p.decimals)) bad('decimals');
+    // the node totals are the spec's; they must be the sums of the bands drawn
+    const same = (a, b) => isNum(a) && a > 0 && Math.abs(a - b) <= 1e-6 * Math.max(Math.abs(a), Math.abs(b));
+    const rows = p.labels.map((_, i) => p.series.reduce((t, s) => t + s.values[i], 0));
+    const cols = p.series.map(s => s.values.reduce((t, v) => t + v, 0));
+    if (!Array.isArray(p.left_totals) || p.left_totals.length !== n || !rows.every((t, i) => same(p.left_totals[i], t))) bad('left_totals');
+    if (!Array.isArray(p.right_totals) || p.right_totals.length !== cols.length || !cols.every((t, j) => same(p.right_totals[j], t))) bad('right_totals');
+    if (!same(p.total, rows.reduce((t, v) => t + v, 0))) bad('total');
   }
 }
 
@@ -59,6 +71,13 @@ function periodScale(p) {
 }
 const periodTitle = (p) => ({ callbacks: { title: items => items.length ? p.labels[items[0].dataIndex] : '' } });
 
+// a legend item that is one long word (a full name listed because it is cut
+// on the drawing) breaks inside the legend box instead of widening the page
+function setLegend(lg, items) {
+  if (!lg) return;
+  lg.innerHTML = items.join('');
+  if (lg.children) Array.from(lg.children).forEach(el => { el.style.overflowWrap = 'anywhere'; el.style.minWidth = '0'; });
+}
 // legend box: series items (when the form has them), the encoding notes,
 // then the spec's notes verbatim
 function buildLegend1(p, items, lineLike) {
@@ -69,7 +88,7 @@ function buildLegend1(p, items, lineLike) {
     items.push('<span>' + (lineLike ? NOTE_HOLLOW : NOTE_STRIPE) + '</span>');
   if (fc.some(f => f.some(Boolean))) items.push('<span>' + NOTE_FORECAST + '</span>');
   (p.notes || []).forEach(t => items.push('<span>' + esc(t) + '</span>'));
-  lg.innerHTML = items.join('');
+  setLegend(lg, items);
 }
 const swatch = (color, text) => '<span><span class="sw" style="background:' + color + '"></span>' + esc(text) + '</span>';
 
@@ -107,7 +126,7 @@ function cut(x, name, tail, room) {
 function fullNames(c, on) {
   const d = c.data; if (!d.$names || d.$named === on) return;
   d.$named = on;
-  const lg = document.getElementById(d.$lg); if (lg) lg.innerHTML = (on ? d.$names : []).concat(d.$items).join('');
+  const lg = document.getElementById(d.$lg); setLegend(lg, (on ? d.$names : []).concat(d.$items));
 }
 // ridge: the first and last round number inside the range, as the PNG's
 // _two_ticks (step = the largest of 5 / 2 / 1 x 10^n within 80% of the range)
@@ -186,7 +205,7 @@ function scatterLegend(p, items) {
   if (fc.some(f => f.some(Boolean))) notes.push(NOTE_FORECAST);
   (p.notes || []).forEach(t => { if (!notes.includes(t)) notes.push(t); });
   notes.forEach(t => items.push('<span>' + esc(t) + '</span>'));
-  lg.innerHTML = items.join('');
+  setLegend(lg, items);
 }
 // scatter: every point carries its entity name. A name goes to the first free
 // place around its point: right, left, above, below, the corners, then step
@@ -358,9 +377,173 @@ function heatmap(p) {
   const lg = document.getElementById('lg_' + p.id); if (lg) lg.innerHTML = items.join('');
 }
 
+// ---- stage 3 ----
+// flow: a published breakdown table (entity x part) as two columns of nodes
+// on ONE value scale, joined by bands as thick as the cell's value. Built as
+// an inline SVG at the panel's width (drawn again when the width changes).
+// Colours follow the entity; text wears the page's text colours (so it reads
+// in light and dark mode); every number is the spec's.
+const FLOW_CSS = '.fl{position:relative;width:100%;margin:0 0 2px}'
+  + '.fl svg{display:block;max-width:100%;height:auto;overflow:visible}'
+  + '.fl text{font-size:12px;fill:var(--text-secondary);paint-order:stroke;stroke:var(--surface-1);stroke-width:3px;stroke-linejoin:round}'
+  + '.fl text.fln{font-size:11px}.fl .flt{fill:var(--text-primary);font-weight:600}'
+  + '.fl text.fle{fill:var(--text-primary);font-weight:600}'
+  + '.fl text.flx{font-size:11px;fill:var(--text-primary);pointer-events:none}'
+  + '.fl .flb{fill-opacity:.45;stroke-width:0}.fl .flb.flh{fill-opacity:.62}.fl .flb.flc{fill-opacity:.3}'
+  + '.fl .flb.fls{fill-opacity:1}.fl .flb.flm{fill-opacity:.8}.fl .flb.flc.flm{fill-opacity:.6}'
+  + '.fl .flb:hover{fill-opacity:.85;stroke-width:1px}.fl .flb.fls:hover{fill-opacity:1}'
+  + '.fl .flv{position:absolute;left:0;top:0;width:1px;height:1px;margin:-1px;padding:0;border:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}';
+const FLOW_ALPHA = { flb: 0.45, flh: 0.62, flc: 0.3 };
+let flowSeq = 0;
+// text widths in the page's font (a rough count where there is no canvas)
+function flowMeasure(box) {
+  let g = null, family = 'sans-serif';
+  try { g = document.createElement('canvas').getContext('2d'); if (typeof g.measureText !== 'function') g = null; } catch (e) { g = null; }
+  try { family = getComputedStyle(box).fontFamily || family; } catch (e) { /* no styles here */ }
+  return (t, px, bold) => {
+    if (!g) return Array.from(t).reduce((w, ch) => w + (ch.charCodeAt(0) > 255 ? 1 : 0.6), 0) * px;
+    g.font = (bold ? '600 ' : '') + px + 'px ' + family; return g.measureText(t).width;
+  };
+}
+// how far a band has moved from its left height to its right height at the
+// fraction u of the way across (the cubic Bezier whose two inner control
+// points sit at the middle: level at both ends, steepest halfway) — as the PNG
+function flowEase(u) {
+  u = Math.min(1, Math.max(0, u));
+  let a = 0, b = 1;
+  for (let n = 0; n < 40; n++) { const t = (a + b) / 2; if (1.5 * t - 1.5 * t * t + t * t * t < u) a = t; else b = t; }
+  const t = (a + b) / 2;
+  return 3 * t * t - 2 * t * t * t;
+}
+function flowDraw(p, box, k, W) {
+  const nL = p.labels.length, nR = p.series.length, d = p.decimals, text = (v) => fixedText(v, d);
+  const measure = flowMeasure(box), r1 = (v) => Math.round(v * 10) / 10;
+  const em = p.emphasis == null ? -1 : p.labels.indexOf(p.emphasis);
+  const color = p.labels.map((_, i) => em < 0 ? CAT[i % CAT.length] : i === em ? ROLE.emphasis : ROLE.context);
+  const kind = p.labels.map((_, i) => em < 0 ? 'flb' : i === em ? 'flh' : 'flc');
+  const names = [p.labels.map(l => String(l == null ? '' : l)), p.series.map(s => String(s.name == null ? '' : s.name))];
+  const totals = [p.left_totals.map(text), p.right_totals.map(text)];
+  // the node heights: the sums of the bands (check1 made sure they are the spec's totals)
+  const sums = [p.labels.map((_, i) => p.series.reduce((t, s) => t + s.values[i], 0)), p.series.map(s => s.values.reduce((t, v) => t + v, 0))];
+  const all = sums[0].reduce((t, v) => t + v, 0);
+  // the labels: "name  total" beside the columns when the bands keep enough
+  // room; on a narrow panel above each node instead; a name that still does
+  // not fit is cut (its total never is) and the full names go to the legend
+  const NODE = 10, PAD = 7, GAPX = 6, px = W < 520 ? 11 : 12;
+  const width = (side, i, name) => measure(name, px, side === 0 && i === em) + GAPX + measure(totals[side][i], px, true);
+  const need = [0, 1].map(side => Math.max(...names[side].map((t, i) => width(side, i, t))));
+  const least = Math.max(120, 0.36 * W);
+  let above = false, room;
+  if (W - need[0] - need[1] - 2 * (NODE + PAD) >= least) room = need.slice();
+  else if (W < 520) { above = true; room = [W / 2 - 8, W / 2 - 8]; }
+  else {
+    const free = W - 2 * (NODE + PAD) - least, a = Math.min(need[0], Math.max(free / 2, free - need[1]));
+    room = [a, Math.min(need[1], free - a)];
+  }
+  let short = false;
+  const shown = [0, 1].map(side => names[side].map((t, i) => {
+    let s = t;
+    if (width(side, i, s) > room[side] + 0.5) {
+      short = true;
+      while (s.length > 1 && width(side, i, s + '…') > room[side]) s = s.slice(0, -1);
+      s += '…';
+    }
+    return s;
+  }));
+  // the columns: one scale for both (the column with more nodes fills the
+  // height, the other is centred on it); node order = list order, top down
+  const most = Math.max(nL, nR), gap = above ? 24 : 16, top = above ? 18 : 8;
+  const plot = Math.max(above ? 240 : 220, (above ? 46 : 36) * most + 40);
+  const scale = (plot - (most - 1) * gap) / all, H = Math.round(top + plot + 8);
+  const xL = above ? 0 : Math.ceil(room[0]) + PAD, xR = W - NODE - (above ? 0 : Math.ceil(room[1]) + PAD);
+  const nodes = [0, 1].map(side => {
+    const n = sums[side].length; let y = top + (plot - (all * scale + (n - 1) * gap)) / 2;
+    return sums[side].map(t => { const o = { y, h: t * scale, used: 0 }; y += o.h + gap; return o; });
+  });
+  // the bands: stacked inside a node in the other column's order (no crossing
+  // inside a node), as thick as the value at both ends; a zero cell has none;
+  // a very thin one is drawn at least about 1 px thick, around its true place
+  const x0 = xL + NODE, x1 = xR, mx = r1((x0 + x1) / 2);
+  const bands = [], values = [], used = {};
+  p.labels.forEach((_, i) => p.series.forEach((s, j) => {
+    const v = s.values[i]; if (!(v > 0)) return;
+    const t = v * scale, a = nodes[0][i], b = nodes[1][j], ya = a.y + a.used, yb = b.y + b.used;
+    a.used += t; b.used += t;
+    const td = Math.max(t, 1.2), s0 = r1(ya - (td - t) / 2), s1 = r1(yb - (td - t) / 2), e0 = r1(s0 + td), e1 = r1(s1 + td);
+    const striped = !published((s.basis || [])[i]), thin = td < 2.5;
+    if (striped) used[i] = true;
+    const tip = names[0][i] + ' → ' + names[1][j] + ': ' + text(v) + (p.unit ? ' ' + p.unit : '');
+    bands.push({ em: i === em, html: '<path class="flb' + (kind[i] === 'flb' ? '' : ' ' + kind[i]) + (striped ? ' fls' : thin ? ' flm' : '')
+      + '" data-i="' + i + '" data-j="' + j + '" fill="' + (striped ? 'url(#flp' + k + '_' + i + ')' : color[i]) + '" stroke="' + color[i]
+      + '" d="M' + r1(x0) + ',' + s0 + 'C' + mx + ',' + s0 + ' ' + mx + ',' + s1 + ' ' + r1(x1) + ',' + s1 + 'L' + r1(x1) + ',' + e1
+      + 'C' + mx + ',' + e1 + ' ' + mx + ',' + e0 + ' ' + r1(x0) + ',' + e0 + 'Z"><title>' + esc(tip) + '</title></path>' });
+    // the value, at the entity's end of the band (there the bands lie side by
+    // side): at the mean height of the band's centre line under the text, and
+    // only when the band, less what its centre line moves over the text's
+    // width, still holds the text (the tooltip and the table always have it)
+    const vt = text(v), tw = measure(vt, 11, false), tx = x0 + 5;
+    if (t >= 14 && tw + 12 <= (x1 - x0) * 0.4) {
+      const c0 = ya + t / 2 + (yb - ya) * flowEase((tx - 1 - x0) / (x1 - x0)), c1 = ya + t / 2 + (yb - ya) * flowEase((tx + tw + 1 - x0) / (x1 - x0));
+      if (t - Math.abs(c1 - c0) >= 14)
+        values.push('<text class="flx" data-i="' + i + '" data-j="' + j + '" x="' + r1(tx) + '" y="' + r1((c0 + c1) / 2) + '" dominant-baseline="central">' + vt + '</text>');
+    }
+  }));
+  // (the emphasised entity's bands are drawn last: on top where bands cross)
+  bands.sort((a, b) => a.em - b.em);
+  const defs = Object.keys(used).map(i => '<pattern id="flp' + k + '_' + i + '" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">'
+    + '<rect width="6" height="6" fill="' + color[i] + '" fill-opacity="' + FLOW_ALPHA[kind[i]] + '"/>'
+    + '<rect width="2.2" height="6" fill="' + color[i] + '" fill-opacity=".9"/></pattern>').join('');
+  const rects = [0, 1].map(side => nodes[side].map((o, i) => '<rect class="flr" data-side="' + side + '" data-n="' + i + '" x="' + r1(side ? xR : xL)
+    + '" y="' + r1(o.h < 2 ? o.y - (2 - o.h) / 2 : o.y) + '" width="' + NODE + '" height="' + r1(Math.max(o.h, 2)) + '" rx="2" fill="' + (side ? ROLE.context : color[i]) + '"/>').join('')).join('');
+  const labels = [0, 1].map(side => nodes[side].map((o, i) => {
+    const x = above ? (side ? W : 0) : side ? xR + NODE + PAD : xL - PAD, y = above ? o.y - 5 : o.y + o.h / 2;
+    const cls = (px === 11 ? 'fln' : '') + (side === 0 && i === em ? ' fle' : '');
+    return '<text' + (cls ? ' class="' + cls.trim() + '"' : '') + ' data-side="' + side + '" data-n="' + i + '" x="' + r1(x) + '" y="' + r1(y)
+      + '" text-anchor="' + ((above ? !side : side) ? 'start' : 'end') + '"' + (above ? '' : ' dominant-baseline="central"') + '>'
+      + esc(shown[side][i]) + '<tspan class="flt" dx="' + GAPX + '">' + totals[side][i] + '</tspan></text>';
+  }).join('')).join('');
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-label="' + esc(p.title) + '" width="' + W + '" height="' + H
+    + '" viewBox="0 0 ' + W + ' ' + H + '"' + (above ? ' data-labels="above"' : '') + '>' + (defs ? '<defs>' + defs + '</defs>' : '')
+    + '<g>' + bands.map(b => b.html).join('') + '</g><g>' + rects + '</g><g>' + values.join('') + '</g><g>' + labels + '</g></svg>';
+  // the legend box: the full names while a name is cut, then the spec's notes
+  const items = !short ? [] : names[0].map((t, i) => swatch(color[i], t + ' ' + totals[0][i]))
+    .concat(names[1].map((t, j) => swatch(ROLE.context, t + ' ' + totals[1][j])));
+  (p.notes || []).forEach(t => items.push('<span>' + esc(t) + '</span>'));
+  return { svg, items };
+}
+// the same numbers as text for a screen reader: the whole table, with headers
+function flowTable(p) {
+  const text = (v) => fixedText(v, p.decimals), head = (p.part_of == null ? '' : String(p.part_of)) + (p.unit ? '（' + p.unit + '）' : '');
+  let h = '<div class="flv"><table><caption>' + esc(p.title) + (head ? ' ' + esc(head) : '') + '</caption><thead><tr><td></td>'
+    + p.series.map(s => '<th scope="col">' + esc(s.name) + '</th>').join('') + '<th scope="col">計</th></tr></thead><tbody>';
+  p.labels.forEach((l, i) => {
+    h += '<tr><th scope="row">' + esc(l) + '</th>' + p.series.map(s => { const b = (s.basis || [])[i];
+      return '<td>' + text(s.values[i]) + (published(b) ? '' : '（' + esc(b) + '）') + '</td>'; }).join('') + '<td>' + text(p.left_totals[i]) + '</td></tr>';
+  });
+  return h + '</tbody><tfoot><tr><th scope="row">計</th>' + p.right_totals.map(v => '<td>' + text(v) + '</td>').join('')
+    + '<td>' + text(p.total) + '</td></tr></tfoot></table></div>';
+}
+function flow(p) {
+  const box = document.getElementById('fl_' + p.id); if (!box) throw new Error('flow の置き場所がありません');
+  if (!document.getElementById('fl_css')) {
+    const st = document.createElement('style'); st.id = 'fl_css'; st.textContent = FLOW_CSS; document.head.appendChild(st);
+  }
+  const k = flowSeq++, table = flowTable(p);
+  let drawn = 0;
+  const draw = () => {
+    const W = Math.max(240, Math.floor(box.clientWidth || 640)); if (W === drawn) return;
+    const got = flowDraw(p, box, k, W); drawn = W;
+    box.innerHTML = got.svg + table;
+    setLegend(document.getElementById('lg_' + p.id), got.items);
+  };
+  draw();
+  if (typeof ResizeObserver === 'function') new ResizeObserver(() => { try { draw(); } catch (e) { console.error('panel ' + p.id, e); } }).observe(box);
+}
+
 function renderPanel1(p) {
   check1(p);
   if (p.form === 'heatmap') return heatmap(p);
+  if (p.form === 'flow') return flow(p);
   const fmt = p.form === 'donut' ? (p.unit === '%' ? (v => v + '%') : num) : fmtOf(p);
   const options = { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } } };
   const valueAxis = { beginAtZero: lineFromZero(p), grace: '5%', grid: { color: grid }, border: { display: false },

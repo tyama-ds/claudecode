@@ -451,7 +451,9 @@ _DRAWN_FORMS = ("bar", "hbar", "stacked_bar", "stacked_hbar", "line_xy")
 _STAGE1_FORMS = ("donut", "slope", "ridge", "line_period")
 # stage 2: two more, under the same rule (enhanced only)
 _STAGE2_FORMS = ("scatter", "heatmap")
-_NEW_FORMS = _STAGE1_FORMS + _STAGE2_FORMS
+# stage 3: the two-column flow chart of a published breakdown (enhanced only)
+_STAGE3_FORMS = ("flow",)
+_NEW_FORMS = _STAGE1_FORMS + _STAGE2_FORMS + _STAGE3_FORMS
 # a slope line's colour comes from the direction the spec wrote, never
 # from comparing the two values here
 _SLOPE_COLOR = {"up": ROLE["emphasis"], "down": ROLE["negative"], "flat": ROLE["context"],
@@ -989,6 +991,32 @@ def _check_new(panel: Dict[str, Any], form: str) -> None:
         d = panel.get("decimals")
         if not (isinstance(d, int) and not isinstance(d, bool) and 0 <= d <= 6):
             bad("decimals がありません")
+    elif form == "flow":
+        m = len(series)
+        if not (_FLOW_ENTITIES[0] <= n <= _FLOW_ENTITIES[1]) or not (_FLOW_PARTS[0] <= m <= _FLOW_PARTS[1]):
+            bad("項目は 2〜8、内訳は 2〜6 が必要です")
+        if not all(_is_num(v) and math.isfinite(v) and v >= 0 for s in series for v in s["values"]):
+            bad("0 以上の欠損のない数値が必要です")
+        rows = [math.fsum(float(s["values"][i]) for s in series) for i in range(n)]
+        cols = [math.fsum(float(v) for v in s["values"]) for s in series]
+        for key, sums in (("left_totals", rows), ("right_totals", cols), ("total", [math.fsum(rows)])):
+            got = panel.get(key)
+            got = [got] if key == "total" else got
+            if not (isinstance(got, list) and len(got) == len(sums)
+                    and all(_is_num(v) and math.isfinite(v) for v in got)):
+                bad(f"{key} がありません")
+            # a node's number is the sum of the bands drawn at it, nothing else
+            if any(abs(float(g) - t) > 1e-6 * max(1.0, abs(t)) for g, t in zip(got, sums)):
+                bad(f"{key} が値の合計と違います")
+        if min(rows + cols) <= 0:
+            bad("合計が 0 の項目があります")
+        d = panel.get("decimals")
+        if not (isinstance(d, int) and not isinstance(d, bool) and 0 <= d <= 6):
+            bad("decimals がありません")
+        if not (panel.get("emphasis") is None or isinstance(panel.get("emphasis"), str)):
+            bad("emphasis が文字列ではありません")
+        if not isinstance(panel.get("part_of", ""), str):
+            bad("part_of が文字列ではありません")
     else:
         x = panel.get("x")
         if not isinstance(x, list) or len(x) != n or not all(_is_num(v) for v in x):
@@ -1869,6 +1897,278 @@ def _draw_heatmap(fig, panel, L, forecast):
         auto_notes=False, extra_facts=facts)
 
 
+# stage 3 (enhanced only): the two-column flow chart of a published
+# breakdown table (entity x part). Entities at the left, parts at the right,
+# one value scale for both columns, one band per cell whose thickness at
+# both ends is the cell's value. Nothing is computed here: the order, the
+# node totals, the decimals, the emphasis and the notes arrive in the panel
+# (the totals are only checked against the cells before drawing).
+_FLOW_ENTITIES = (2, 8)
+_FLOW_PARTS = (2, 6)
+# (matplotlib gids: 'flow-band:<entity>:<part>', 'flow-node:L:<i>' / 'flow-node:R:<j>')
+_FLOW_BAND_GID = "flow-band"
+_FLOW_NODE_GID = "flow-node"
+# band opacity: entity colours without an emphasis; with one, that entity's
+# bands are stronger and every other band is a light context grey
+_FLOW_ALPHA = {"plain": 0.45, "emphasis": 0.62, "context": 0.3}
+# a band never draws thinner than this many image pixels (its place in the
+# node keeps the true thickness: the nodes do not grow)
+_FLOW_MIN_PX = 1.2
+# node labels: line spacing (used for measuring and for drawing), and the
+# extra height (inches) a wrapped label keeps free around itself
+_FLOW_LINESPACING = 1.1
+_FLOW_BLOCK_AIR = 0.09
+
+
+def _flow_ease(u: float) -> float:
+    """How far a band has moved from its left height to its right height at
+    the fraction ``u`` of the way across (the cubic Bezier whose two inner
+    control points sit at the middle: level at both ends, steepest halfway)."""
+    u = min(1.0, max(0.0, u))
+    a, b = 0.0, 1.0
+    for _ in range(40):
+        t = (a + b) / 2
+        if 1.5 * t - 1.5 * t * t + t ** 3 < u:
+            a = t
+        else:
+            b = t
+    t = (a + b) / 2
+    return 3 * t * t - 2 * t ** 3
+
+
+def _flow_columns(totals: List[float], label_h: List[float], k: float, gap: float, room: float):
+    """Top edge and height of each node of one column (figure pixels, top =
+    0) and the column's full height. Neighbours are ``gap`` apart, or more
+    when their labels (centred on the nodes) would otherwise touch."""
+    hs = [t * k for t in totals]
+    top = max(0.0, (label_h[0] - hs[0]) / 2)
+    ys = []
+    for i, h in enumerate(hs):
+        ys.append(top)
+        if i + 1 < len(hs):
+            top += h + max(gap, (label_h[i] + label_h[i + 1]) / 2 + room - (h + hs[i + 1]) / 2)
+    return ys, hs, ys[-1] + hs[-1] + max(0.0, (label_h[-1] - hs[-1]) / 2)
+
+
+def _draw_flow(fig, panel, L):
+    from matplotlib.colors import to_rgba
+    from matplotlib.patches import PathPatch, Rectangle
+    from matplotlib.path import Path as MPath
+    from matplotlib.patheffects import withStroke
+    ax = fig.add_subplot(111)
+    series = panel["series"]
+    names_l = [str(l) for l in panel["labels"]]
+    names_r = [str(s.get("name", "")) for s in series]
+    n, m = len(names_l), len(names_r)
+    cell = [[float(s["values"][i]) for s in series] for i in range(n)]
+    published = [[_published(s["basis"][i]) for s in series] for i in range(n)]
+    tot_l = [float(v) for v in panel["left_totals"]]
+    tot_r = [float(v) for v in panel["right_totals"]]
+    total = float(panel["total"])
+    decimals = int(panel["decimals"])
+    unit = str(panel.get("unit") or "")
+    emphasis = panel.get("emphasis") if panel.get("emphasis") in names_l else None
+    renderer = fig.canvas.get_renderer()
+    dpi = fig.dpi
+    one_px = dpi / L["dpi"]                          # one pixel of the image, in figure pixels
+    left, right = 0.02, 0.98
+    width = (right - left) * fig.bbox.width
+    node_w, pad, gap = 0.065 * dpi, 0.045 * dpi, 0.07 * dpi
+
+    def number(v: float) -> str:
+        return _heat_text(v, decimals, True)
+
+    bold = emphasis is not None and _has_bold()
+
+    def measure(text: str, size: float, heavy: bool = False):
+        # exactly as the labels are drawn (line spacing, weight): a wrapped
+        # label measured with another line spacing comes out shorter than it is
+        t = fig.text(0, 0, text, fontsize=size, linespacing=_FLOW_LINESPACING,
+                     fontweight="bold" if heavy else "normal")
+        b = t.get_window_extent(renderer=renderer)
+        t.remove()
+        return b.width, b.height
+
+    # node labels 'name  total' outside the columns; a long name is wrapped
+    # (the total then takes its own line) so that the bands keep their room
+    def node_labels(names: List[str], totals: List[float], size: float, cap: float, strong: Optional[str] = None):
+        out = []
+        for name, value in zip(names, totals):
+            heavy = bold and name == strong
+            text = f"{name}  {number(value)}"
+            w, h = measure(text, size, heavy)
+            if w > cap:
+                for chars in (16, 14, 12, 10, 8, 6):
+                    text = _wrap(name, max(chars, _word_floor(name))) + "\n" + number(value)
+                    w, h = measure(text, size, heavy)
+                    if w <= cap:
+                        break
+            out.append((text, w, h))
+        return out
+
+    def rooms(labels) -> List[float]:
+        # the height a label keeps free: a wrapped one gets more air above and
+        # below, so that it reads as one block (its total on the last line
+        # belongs to it, not to the next node's name)
+        return [h + (_FLOW_BLOCK_AIR * dpi if "\n" in text else 0.0) for text, _w, h in labels]
+    for label_size in (L["cat"], 7.5, 7.0, 6.5, 6.0):
+        lab_l = node_labels(names_l, tot_l, label_size, 0.28 * width, emphasis)
+        lab_r = node_labels(names_r, tot_r, label_size, 0.28 * width)
+        x_l = max(w for _t, w, _h in lab_l) + pad    # left edge of the left column
+        x_r = width - max(w for _t, w, _h in lab_r) - pad   # right edge of the right column
+        if x_r - x_l - 2 * node_w >= 0.36 * width:
+            break
+    xa, xb = x_l + node_w, x_r - node_w              # the bands run from xa to xb
+    xm = (xa + xb) / 2
+
+    # the unit, once, above the columns
+    head = str(panel.get("part_of") or "")
+    head = _wrap(head + (f"（{unit}）" if unit else ""), 44)
+    top_extra = 0.1 + (0.16 * (head.count("\n") + 1) if head else 0.0)
+
+    def colour(i: int):
+        if emphasis is None:
+            return CAT[i % len(CAT)], _FLOW_ALPHA["plain"]
+        if names_l[i] == emphasis:
+            return ROLE["emphasis"], _FLOW_ALPHA["emphasis"]
+        return ROLE["context"], _FLOW_ALPHA["context"]
+
+    facts: Dict[str, Any] = {}
+    band_labels: List[Any] = []
+
+    def plot_h(overhead: float) -> float:
+        # the value scale: the taller column's values take ``values_in``; the
+        # chart shrinks them before it grows past a page (10.5 in)
+        values_in = 1.5 + 0.23 * max(n, m)
+        budget = (10.5 - overhead) * dpi
+        while True:
+            k = values_in * dpi / total
+            room = 0.03 * dpi
+            ys_l, hs_l, end_l = _flow_columns(tot_l, rooms(lab_l), k, gap, room)
+            ys_r, hs_r, end_r = _flow_columns(tot_r, rooms(lab_r), k, gap, room)
+            height = max(end_l, end_r)
+            if height <= budget or values_in <= 1.0:
+                break
+            values_in = max(1.0, values_in * 0.9)
+        # (the image height is a whole number of pixels)
+        plot_in = math.ceil((overhead + height / dpi) * 100 - 1e-6) / 100 - overhead
+        full = plot_in * dpi
+        # the shorter column is centred on the taller one
+        ys_l = [y + (full - end_l) / 2 for y in ys_l]
+        ys_r = [y + (full - end_r) / 2 for y in ys_r]
+        ax.set_xlim(0, width)
+        ax.set_ylim(full, 0)                         # figure pixels, panel order = top to bottom
+        ax.set_xticks([]); ax.set_yticks([])
+        for sp in ax.spines.values():
+            sp.set_visible(False)
+        ax.patch.set_visible(False)
+
+        # nodes
+        min_h = 2 * one_px
+        for side, x, ys, hs in (("L", x_l, ys_l, hs_l), ("R", xb, ys_r, hs_r)):
+            for i, (y, h) in enumerate(zip(ys, hs)):
+                shown = max(h, min_h)
+                # (the parts are always the context grey: the colour belongs to the entities)
+                face = colour(i)[0] if side == "L" else ROLE["context"]
+                ax.add_patch(Rectangle((x, y - (shown - h) / 2), node_w, shown, facecolor=face, edgecolor="none",
+                                       linewidth=0, zorder=5, gid=f"{_FLOW_NODE_GID}:{side}:{i}"))
+        # labels, centred on their nodes
+        for i, (text, _w, _h) in enumerate(lab_l):
+            t = ax.text(x_l - pad, ys_l[i] + hs_l[i] / 2, text, ha="right", va="center", fontsize=label_size,
+                        color=INK, linespacing=_FLOW_LINESPACING, zorder=6, gid=f"flow-label:L:{i}")
+            if emphasis is not None and names_l[i] == emphasis:
+                t.set_color("#0b0b0b")
+                if _has_bold():
+                    t.set_fontweight("bold")
+                else:
+                    t.set_path_effects([withStroke(linewidth=0.3, foreground="#0b0b0b")])
+        for j, (text, _w, _h) in enumerate(lab_r):
+            ax.text(x_r + pad, ys_r[j] + hs_r[j] / 2, text, ha="left", va="center", fontsize=label_size,
+                    color=INK, linespacing=_FLOW_LINESPACING, zorder=6, gid=f"flow-label:R:{j}")
+        if head:
+            ax.text(xm, -0.06 * dpi, head, ha="center", va="bottom", fontsize=L["tick"], color=INK,
+                    clip_on=False, zorder=6, gid="flow-head")
+
+        # bands: stacked in a node in the order of the other column (they do
+        # not cross inside a node); a zero cell draws nothing
+        at_l = list(ys_l)
+        at_r = list(ys_r)
+        bands = []
+        for i in range(n):
+            for j in range(m):
+                t = cell[i][j] * k
+                if cell[i][j] > 0:
+                    bands.append((i, j, at_l[i], at_r[j], t))
+                at_l[i] += t
+        for j in range(m):
+            at = ys_r[j]
+            for i in range(n):
+                for b, band in enumerate(bands):
+                    if band[0] == i and band[1] == j:
+                        bands[b] = (i, j, band[2], at, band[4])
+                at += cell[i][j] * k
+        min_t = _FLOW_MIN_PX * one_px
+        thin = 0
+        size = L["value"]
+        text_h = measure("0", size)[1]
+        for rank, (i, j, y0, y1, t) in enumerate(sorted(bands, key=lambda b: -b[4])):
+            shown = max(t, min_t)
+            thin += shown > t
+            a0, a1 = y0 + (t - shown) / 2, y1 + (t - shown) / 2      # widened around its true middle
+            verts = [(xa, a0), (xm, a0), (xm, a1), (xb, a1), (xb, a1 + shown), (xm, a1 + shown),
+                     (xm, a0 + shown), (xa, a0 + shown), (xa, a0)]
+            codes = [MPath.MOVETO, MPath.CURVE4, MPath.CURVE4, MPath.CURVE4, MPath.LINETO, MPath.CURVE4,
+                     MPath.CURVE4, MPath.CURVE4, MPath.CLOSEPOLY]
+            hue, alpha = colour(i)
+            if shown < 3 * one_px:
+                alpha = min(1.0, alpha + 0.3)        # a hair-thin band needs more ink to be seen
+            strong = emphasis is not None and names_l[i] == emphasis
+            kw = dict(facecolor=to_rgba(hue, alpha), edgecolor="none", linewidth=0,
+                      zorder=(3 if strong else 2) + 0.9 * rank / max(1, len(bands)),
+                      gid=f"{_FLOW_BAND_GID}:{i}:{j}")
+            if not published[i][j]:
+                # 換算・二次: hatched in the band's own colour
+                kw.update(hatch="////", edgecolor=to_rgba(hue, min(1.0, alpha + 0.35)))
+            ax.add_patch(PathPatch(MPath(verts, codes), **kw))
+            # the cell's value at the entity's end of the band, where the
+            # bands of a node still lie side by side — only when it fits inside
+            text = number(cell[i][j])
+            tw = measure(text, size)[0]
+            x0 = xa + 0.04 * dpi
+            if x0 + tw > xa + 0.45 * (xb - xa):
+                continue
+            mid0, mid1 = y0 + t / 2, y1 + t / 2
+            c0 = mid0 + (mid1 - mid0) * _flow_ease((x0 - xa) / (xb - xa))
+            c1 = mid0 + (mid1 - mid0) * _flow_ease((x0 + tw - xa) / (xb - xa))
+            if t - abs(c1 - c0) >= text_h * 0.92:
+                band_labels.append(ax.text(x0, (c0 + c1) / 2, text, ha="left", va="center", fontsize=size,
+                                           color="#0b0b0b", zorder=7, gid=f"flow-value:{i}:{j}",
+                                           path_effects=[withStroke(linewidth=1.4, foreground="white",
+                                                                    alpha=0.75)]))
+        facts.update(bands=len(bands), left_nodes=n, right_nodes=m, thin_bands=int(thin),
+                     px_per_unit=k / one_px, label_font=label_size)
+        return plot_in
+
+    def place(_renderer):
+        # two values never print over each other (the larger band keeps its number)
+        _drop_overlapping(fig, band_labels)
+        facts["band_labels"] = sum(1 for t in band_labels if t.figure is not None)
+        # label_overlaps for this form: every pair of node labels (and the
+        # heading) whose boxes meet at all, and any other pair of texts that
+        # overlap as the shared fact counts them
+        fig.canvas.draw()
+        r = fig.canvas.get_renderer()
+        texts = [t for t in ax.texts if t.get_visible() and t.get_text()]
+        boxes = [t.get_window_extent(renderer=r) for t in texts]
+        outer = [not str(t.get_gid() or "").startswith("flow-value") for t in texts]
+        facts["label_overlaps"] = sum(
+            1 for a in range(len(boxes)) for b in range(a + 1, len(boxes))
+            if _overlaps(boxes[a], boxes[b], pad=0.0 if outer[a] and outer[b] else -1.0))
+    return [ax], [], place, (0.0, total), plot_h, dict(
+        ticks_in=0.1, left=left, right=right, top_extra=top_extra, fit_right=False, auto_notes=False,
+        extra_facts=facts)
+
+
 def _fit_legend(fig, handles: List[Any], L: Dict[str, Any], ncol: int, **kw):
     """A legend at the bottom centre that fits the image width: fewer
     columns, then wrapped names. Returns (legend, rows)."""
@@ -1924,6 +2224,8 @@ def _render_new_form(panel: Dict[str, Any], path: Path, form: str, L: Dict[str, 
             kw = dict(ticks_in=0.62, top_extra=0.24, fit_right=False, extra_facts=facts)
         elif form == "heatmap":
             axes, handles, place, value_lim, plot_h, kw = _draw_heatmap(fig, panel, L, forecast)
+        elif form == "flow":
+            axes, handles, place, value_lim, plot_h, kw = _draw_flow(fig, panel, L)
         else:
             axes, handles, place, value_lim = _draw_ridge(fig, panel, L, unit, forecast, fmt)
             # a band shrinks before the chart grows past a page (10.5 in)
