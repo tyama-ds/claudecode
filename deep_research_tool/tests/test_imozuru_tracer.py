@@ -1553,6 +1553,7 @@ class TestTermsAndQueries:
         ("inurl:admin intitle:x filetype:pdf 強度", "強度"), ("「熱分解」 'a' “b”", "熱分解 a b"),
         ("SITE:Evil.Example x", "x"), ("a - b", "a b"), ("C++ 12:30 ratio", "C++ 12:30 ratio"),
         ("cache:x related:y", ""), (["x"], ""), (None, ""), ({"a": 1}, ""),
+        ("Carbon fibre: a review", "Carbon fibre: a review"), ("Re: site:evil.example", "Re:"),
     ])
     def test_query_text(self, raw, clean):
         assert imozuru.query_text(raw) == clean
@@ -1584,7 +1585,7 @@ class TestTermsAndQueries:
         for q in later:                       # the only operators and quotes are the tracer's own
             assert re.fullmatch(r'"[^"]+" -site:[a-z0-9.-]+|"[^"]+"( [^":]+)?|site:[a-z0-9.-]+ [^":]+|[^":]+', q), q
         assert [e["name"] for e in state.terms] == ['強度"評価']
-        assert [e["name"] for e in state.people] == ['山田" -site:good.example "太郎'] or state.people == []
+        assert state.people == []
         assert [e["name"] for e in state.venues] == ["架空学会誌"]
 
 

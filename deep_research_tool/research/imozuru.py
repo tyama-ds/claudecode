@@ -105,7 +105,8 @@ _SOURCE_NAME = re.compile(r"^\d{3}-[a-z0-9-]{1,40}\.md$")
 _URL_IN_TEXT = re.compile(r"https?://[^\s<>\"'`|（）「」『』【】\[\]()]+")
 _DOI_IN_TEXT = re.compile(r"\b10\.\d{4,9}/[^\s\"'<>（）「」()\[\]]+")
 _TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9+.#-]{2,}|[゠-ヿー]{3,}|[一-鿿]{2,}")
-_SEARCH_OPERATOR = re.compile(r"(?i)(?:^|(?<=\s))[-+]?[a-z]{2,12}:\S*")
+# "site:x", "-site:x", "inurl:x" … — a colon followed by a space ("Carbon fibre: a review") is not one
+_SEARCH_OPERATOR = re.compile(r"(?i)(?:^|(?<=\s))[-+]?[a-z]{2,12}:\S+")
 _QUOTE_CHARS = "\"'`“”„‟«»「」『』"
 _SKIP_LINK_PARTS = ("/share", "intent/", "/login", "/signin", "/signup", "/logout", "/cart")
 
