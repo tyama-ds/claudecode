@@ -674,7 +674,9 @@ class TestErrors:
         monkeypatch.setattr(ImozuruTracer, "_round", lambda self, rnd: 1 / 0)
         tracer, state, out = run(tmp_path, standard_world(), FakeLLM(POINTS, WORLD_MAP, {}))
         assert state.stop_code == "error" and "内部エラーで止めた（ZeroDivisionError" in state.stop_reason
-        assert json.loads(read(out, "state.json"))["done"] is True
+        data = json.loads(read(out, "state.json"))
+        assert (data["done"], data["status"], data["stop_code"]) == (False, "error", "error")
+        assert ImozuruTracer.load(out) is None
 
     def test_an_unwritable_folder_does_not_raise(self, tmp_path):
         blocker = tmp_path / "file"
@@ -845,7 +847,10 @@ class TestCancel:
         assert state.stop_code == "cancelled" and "利用者の操作で中止した" in state.stop_reason
         assert len(search.search_calls) == 2 and search.fetch_calls == []
         assert tracer.llm_calls == 1 and calls
-        assert json.loads(read(out, "state.json"))["done"] is True
+        data = json.loads(read(out, "state.json"))
+        assert (data["done"], data["status"], data["stop_code"]) == (False, "cancelled", "cancelled")
+        assert data["summary"]["stop_code"] == "cancelled"
+        assert ImozuruTracer.load(out) is None            # a cancelled run is not reused on resume
         assert "## 止めた理由" in read(out, "log.md")
 
     def test_cancel_before_anything_makes_no_call(self, tmp_path):
@@ -866,7 +871,9 @@ class TestCancel:
             tracer.run(QUERY, "", None)
         assert len(search.fetch_calls) == 1
         assert tracer.state.stop_code == "cancelled"
-        assert json.loads(read(out, "state.json"))["summary"]["stop_code"] == "cancelled"
+        data = json.loads(read(out, "state.json"))
+        assert data["summary"]["stop_code"] == "cancelled" and data["done"] is False
+        assert ImozuruTracer.load(out) is None
 
     def test_a_cancel_raised_inside_a_client_is_not_swallowed(self, tmp_path):
         search = standard_world()
@@ -903,6 +910,7 @@ class TestLoad:
                                  ImozuruLimits(max_rounds=2, max_sources=7, max_seconds=99, chunks_per_section=3))
         data = json.loads(read(out, "state.json"))
         assert data["version"] == 1 and data["done"] is True and data["query"] == QUERY
+        assert data["status"] == "finished" and data["stop_code"] == "all_points_located"
         assert set(data["state"]) == {"points", "terms", "people", "venues", "sources", "leads", "rounds",
                                       "stop_reason", "stop_code"}
         assert data["summary"] == tracer.summary()
@@ -931,7 +939,7 @@ class TestLoad:
         tracer = ImozuruTracer(FakeLLM(POINTS, WORLD_MAP, {}), search, out, ImozuruLimits(), cancel_check=cancel_check)
         with pytest.raises(KeyboardInterrupt):
             tracer.run(QUERY, "", None)
-        assert json.loads(read(out, "state.json"))["done"] is False
+        assert json.loads(read(out, "state.json"))["status"] == "running"
         assert ImozuruTracer.load(out) is None
         (out / "sources" / "notes.txt").write_text("the user's own file", encoding="utf-8")
         (out / "sources" / "099-stale-example.md").write_text("stale", encoding="utf-8")

@@ -754,11 +754,11 @@ function renderPanel1(p) {
       pointBackgroundColor: pts.map(q => q.open ? hollow : q.color), pointBorderColor: pts.map(q => q.color),
       pointHoverBackgroundColor: pts.map(q => q.open ? hollow : q.color), pointHoverBorderColor: pts.map(q => q.color) }] };
     if (bub) {
-      // translucent discs with a thin outline in the same colour; open = the outline alone
+      // translucent discs with a thin outline in the same colour; open = the outline alone, a little thicker
       const rOf = (w, q) => bubbleRadius(w, q.size, p.size_range[1]), rad = ctx => ctx.raw ? rOf(ctx.chart.width, ctx.raw) : BUBBLE_FLOOR;
       const fill = pts.map(q => q.open ? 'rgba(0,0,0,0)' : tint(q.color, BUBBLE_ALPHA));
       Object.assign(data.datasets[0], { $bubble: rOf, pointRadius: rad, pointHoverRadius: ctx => rad(ctx) + 1,
-        pointBorderWidth: pts.map(q => q.em ? 2 : 1.2), pointBackgroundColor: fill, pointHoverBackgroundColor: fill });
+        pointBorderWidth: pts.map(q => q.em ? 2 : q.open ? 1.8 : 1.2), pointBackgroundColor: fill, pointHoverBackgroundColor: fill });
     }
     // the ranges are the spec's, exactly; a zero line is drawn darker when the range crosses 0
     // (the axis titles are text above and below the canvas: render_html writes them, whole)

@@ -2732,8 +2732,9 @@ function collectParams() {
     }
   }
   // 芋づる式: only where the box is shown (Web search + the built-in loop)
-  if (imozuruAvailable(params.source_mode, params.research_engine, params.run_mode))
-    params.imozuru = $('imozuru').checked;
+  // (off = the parameter is not sent at all)
+  if ($('imozuru').checked && imozuruAvailable(params.source_mode, params.research_engine, params.run_mode))
+    params.imozuru = true;
   // an external engine makes its own plan and reads the Web (or the named URLs) only
   if (params.research_engine !== 'builtin') {
     params.plan_review = false;
@@ -5241,7 +5242,7 @@ function simpleParams() {
     const docs = uploadedDocs.filter(d => d.readable).map(d => d.path);
     if (docs.length) p.local_documents = docs;
   }
-  if (imozuruAvailable(source, 'builtin', 'research_verify')) p.imozuru = $('imozuru').checked;
+  if ($('imozuru').checked && imozuruAvailable(source, 'builtin', 'research_verify')) p.imozuru = true;
   return onlySimpleKeys(p);
 }
 

@@ -378,10 +378,14 @@ class ImozuruTracer:
     @classmethod
     def load(cls, out_dir: Path) -> Optional["ImozuruTracer"]:
         """Reload a FINISHED run from state.json (no network, no LLM).
-        Returns None when there is no finished run in ``out_dir``."""
+        Returns None when there is no finished run in ``out_dir`` — also for
+        a run that was cancelled or ended with an internal error
+        (state.json: "done": false, "status": "cancelled" / "error")."""
         try:
             data = json.loads((Path(out_dir) / "state.json").read_text(encoding="utf-8"))
             if not isinstance(data, dict) or data.get("done") is not True:
+                return None
+            if (data.get("state") or {}).get("stop_code") in (STOP_CANCELLED, STOP_ERROR):
                 return None
             raw_limits = data.get("limits") or {}
             limits = ImozuruLimits(**{k: raw_limits[k] for k in
@@ -1317,8 +1321,15 @@ class ImozuruTracer:
 
     def _state_dict(self, done: bool) -> Dict[str, Any]:
         elapsed = self._elapsed if done else self._seconds()
+        # "done" means: finished by one of the stop rules, safe to reuse on
+        # resume. A cancelled or failed run is written out in full but is
+        # NOT done, so load() returns None and the caller runs it again.
+        code = self.state.stop_code
+        status = ("running" if not done else "cancelled" if code == STOP_CANCELLED
+                  else "error" if code == STOP_ERROR else "finished")
         return {
-            "version": 1, "done": bool(done), "query": self.query, "requirements": self.requirements,
+            "version": 1, "done": status == "finished", "status": status, "stop_code": code,
+            "query": self.query, "requirements": self.requirements,
             "started_at": self._started_at, "finished_at": self._finished_at,
             "limits": self.limits.to_dict(),
             "counters": {"searches": self.searches, "fetches": self.fetches, "llm_calls": self.llm_calls,

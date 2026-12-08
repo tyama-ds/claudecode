@@ -310,7 +310,7 @@ def test_both_modes_send_the_choice(ui_server):
 
         # simple: off, on, and not sent where the box is hidden
         body = _start(page, sent)
-        assert body["use_recommended"] is True and body["imozuru"] is False
+        assert body["use_recommended"] is True and "imozuru" not in body      # off = not sent
         page.check("#imozuru")
         assert "芋づる式" in page.inner_text("#summaryStrip")
         body = _start(page, sent)
@@ -332,7 +332,7 @@ def test_both_modes_send_the_choice(ui_server):
         assert body["imozuru"] is True and "use_recommended" not in body
         page.uncheck("#imozuru")
         assert "芋づる式" not in page.inner_text("#summaryStrip")
-        assert _start(page, sent)["imozuru"] is False
+        assert "imozuru" not in _start(page, sent)
         page.check("#imozuru")
         _source(page, "urls")
         assert "芋づる式" not in page.inner_text("#summaryStrip")
@@ -435,7 +435,7 @@ def test_the_history_marks_the_runs_and_copies_the_choice(tmp_path, no_keys):
         page.evaluate("setView('history')")
         _row(page, "ふつうの調査").query_selector("button[data-act=dup]").click()
         page.wait_for_timeout(300)
-        assert not page.is_checked("#imozuru") and page.evaluate("collectParams().imozuru") is False
+        assert not page.is_checked("#imozuru") and page.evaluate("'imozuru' in collectParams()") is False
         assert errors == [], errors
     finally:
         browser.close()

@@ -513,6 +513,7 @@ class TestBubbleConfig:
         assert pts["A社"]["line"] > pts["B社"]["line"] and pts["B社"]["line"] <= 1.5
         # D: its x value is 推定 -> the outline alone
         assert pts["D社"]["fill"] == CLEAR and pts["D社"]["edge"] == GREY
+        assert pts["B社"]["line"] < pts["D社"]["line"] <= pts["A社"]["line"]          # (the outline alone: a little thicker)
         tip = {q["title"]: q["label"] for q in d["tips"]}
         assert tip["A社"] == ["売上高 2024: 1,200 億円", "営業利益率 2024: 12.5%", "従業員数 2024: 12,000 人"]
         assert tip["D社"] == ["売上高 2024: 300 億円", "営業利益率 2024: 5.5%", "従業員数 2024: 900 人"]
@@ -532,7 +533,8 @@ class TestBubbleConfig:
         out = _node(tmp_path, [a, b])
         for k in ("none", "stranger"):
             d = out["panels"][k]
-            assert {q["edge"] for q in d["points"]} == {CAT[0]} and len({q["line"] for q in d["points"]}) == 1
+            assert {q["edge"] for q in d["points"]} == {CAT[0]}
+            assert len({q["line"] for q in d["points"] if q["fill"] != CLEAR}) == 1
         assert all(q["fill"] == _tint(CAT[0]) for q in out["panels"]["none"]["points"])
         assert _spans(out["panels"]["none"]["legend"]) == ["円の面積＝従業員数 2024（人）", "○12,000 人○900 人"]
         assert len(out["styles"]) == 1                                   # the CSS is added once
