@@ -71,6 +71,13 @@ function periodScale(p) {
 }
 const periodTitle = (p) => ({ callbacks: { title: items => items.length ? p.labels[items[0].dataIndex] : '' } });
 
+// a legend item that is one long word (a full name listed because it is cut
+// on the drawing) breaks inside the legend box instead of widening the page
+function setLegend(lg, items) {
+  if (!lg) return;
+  lg.innerHTML = items.join('');
+  if (lg.children) Array.from(lg.children).forEach(el => { el.style.overflowWrap = 'anywhere'; el.style.minWidth = '0'; });
+}
 // legend box: series items (when the form has them), the encoding notes,
 // then the spec's notes verbatim
 function buildLegend1(p, items, lineLike) {
@@ -81,7 +88,7 @@ function buildLegend1(p, items, lineLike) {
     items.push('<span>' + (lineLike ? NOTE_HOLLOW : NOTE_STRIPE) + '</span>');
   if (fc.some(f => f.some(Boolean))) items.push('<span>' + NOTE_FORECAST + '</span>');
   (p.notes || []).forEach(t => items.push('<span>' + esc(t) + '</span>'));
-  lg.innerHTML = items.join('');
+  setLegend(lg, items);
 }
 const swatch = (color, text) => '<span><span class="sw" style="background:' + color + '"></span>' + esc(text) + '</span>';
 
@@ -119,7 +126,7 @@ function cut(x, name, tail, room) {
 function fullNames(c, on) {
   const d = c.data; if (!d.$names || d.$named === on) return;
   d.$named = on;
-  const lg = document.getElementById(d.$lg); if (lg) lg.innerHTML = (on ? d.$names : []).concat(d.$items).join('');
+  const lg = document.getElementById(d.$lg); setLegend(lg, (on ? d.$names : []).concat(d.$items));
 }
 // ridge: the first and last round number inside the range, as the PNG's
 // _two_ticks (step = the largest of 5 / 2 / 1 x 10^n within 80% of the range)
@@ -198,7 +205,7 @@ function scatterLegend(p, items) {
   if (fc.some(f => f.some(Boolean))) notes.push(NOTE_FORECAST);
   (p.notes || []).forEach(t => { if (!notes.includes(t)) notes.push(t); });
   notes.forEach(t => items.push('<span>' + esc(t) + '</span>'));
-  lg.innerHTML = items.join('');
+  setLegend(lg, items);
 }
 // scatter: every point carries its entity name. A name goes to the first free
 // place around its point: right, left, above, below, the corners, then step
@@ -398,6 +405,16 @@ function flowMeasure(box) {
     g.font = (bold ? '600 ' : '') + px + 'px ' + family; return g.measureText(t).width;
   };
 }
+// how far a band has moved from its left height to its right height at the
+// fraction u of the way across (the cubic Bezier whose two inner control
+// points sit at the middle: level at both ends, steepest halfway) — as the PNG
+function flowEase(u) {
+  u = Math.min(1, Math.max(0, u));
+  let a = 0, b = 1;
+  for (let n = 0; n < 40; n++) { const t = (a + b) / 2; if (1.5 * t - 1.5 * t * t + t * t * t < u) a = t; else b = t; }
+  const t = (a + b) / 2;
+  return 3 * t * t - 2 * t * t * t;
+}
 function flowDraw(p, box, k, W) {
   const nL = p.labels.length, nR = p.series.length, d = p.decimals, text = (v) => fixedText(v, d);
   const measure = flowMeasure(box), r1 = (v) => Math.round(v * 10) / 10;
@@ -460,10 +477,16 @@ function flowDraw(p, box, k, W) {
       + '" data-i="' + i + '" data-j="' + j + '" fill="' + (striped ? 'url(#flp' + k + '_' + i + ')' : color[i]) + '" stroke="' + color[i]
       + '" d="M' + r1(x0) + ',' + s0 + 'C' + mx + ',' + s0 + ' ' + mx + ',' + s1 + ' ' + r1(x1) + ',' + s1 + 'L' + r1(x1) + ',' + e1
       + 'C' + mx + ',' + e1 + ' ' + mx + ',' + e0 + ' ' + r1(x0) + ',' + e0 + 'Z"><title>' + esc(tip) + '</title></path>' });
-    // the value, at the entity's end of the band (there the bands lie side by side)
-    const vt = text(v);
-    if (t >= 14 && measure(vt, 11, false) + 12 <= (x1 - x0) * 0.4)
-      values.push('<text class="flx" data-i="' + i + '" data-j="' + j + '" x="' + r1(x0 + 5) + '" y="' + r1(ya + t / 2) + '" dominant-baseline="central">' + vt + '</text>');
+    // the value, at the entity's end of the band (there the bands lie side by
+    // side): at the mean height of the band's centre line under the text, and
+    // only when the band, less what its centre line moves over the text's
+    // width, still holds the text (the tooltip and the table always have it)
+    const vt = text(v), tw = measure(vt, 11, false), tx = x0 + 5;
+    if (t >= 14 && tw + 12 <= (x1 - x0) * 0.4) {
+      const c0 = ya + t / 2 + (yb - ya) * flowEase((tx - 1 - x0) / (x1 - x0)), c1 = ya + t / 2 + (yb - ya) * flowEase((tx + tw + 1 - x0) / (x1 - x0));
+      if (t - Math.abs(c1 - c0) >= 14)
+        values.push('<text class="flx" data-i="' + i + '" data-j="' + j + '" x="' + r1(tx) + '" y="' + r1((c0 + c1) / 2) + '" dominant-baseline="central">' + vt + '</text>');
+    }
   }));
   // (the emphasised entity's bands are drawn last: on top where bands cross)
   bands.sort((a, b) => a.em - b.em);
@@ -511,7 +534,7 @@ function flow(p) {
     const W = Math.max(240, Math.floor(box.clientWidth || 640)); if (W === drawn) return;
     const got = flowDraw(p, box, k, W); drawn = W;
     box.innerHTML = got.svg + table;
-    const lg = document.getElementById('lg_' + p.id); if (lg) lg.innerHTML = got.items.join('');
+    setLegend(document.getElementById('lg_' + p.id), got.items);
   };
   draw();
   if (typeof ResizeObserver === 'function') new ResizeObserver(() => { try { draw(); } catch (e) { console.error('panel ' + p.id, e); } }).observe(box);

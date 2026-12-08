@@ -849,3 +849,132 @@ class TestFlowBrowser:
               const px = cv.getContext('2d').getImageData(0, 0, cv.width, cv.height).data;
               let n = 0; for (let i = 3; i < px.length; i += 4) if (px[i]) n++; return n; }""", cid) > 1000
         page.close()
+
+
+# --------------------------------------------------------------------------
+# review findings: a band's number stays inside its band; a name that is one
+# long word never widens the page
+# --------------------------------------------------------------------------
+
+LONG_WORD = "Supercalifragilisticexpialidocious_International_Holdings_Corporation_Limited"
+
+
+def steep():
+    """3 entities x 6 parts, two decimals, values around 1,250,000.25: thick
+    bands that climb or fall steeply, with long numbers."""
+    rows = [[1250000.25, 2600000.5, 310000.75, 905000.25, 120000.5, 1480000.25],
+            [2600000.5, 150000.25, 1900000.75, 420000.5, 1250000.25, 60000.75],
+            [480000.25, 990000.5, 75000.25, 1700000.75, 640000.5, 1250000.25]]
+    return make("s3_steep", ["A社", "B社", "C社"], [f"P{j}" for j in range(6)], rows, decimals=2, unit="千円")
+
+
+def random_panels(seed, count):
+    import random
+    rnd = random.Random(seed)
+    out = []
+    for k in range(count):
+        n, m, d = rnd.randint(2, 8), rnd.randint(2, 6), rnd.choice([0, 0, 1, 2])
+        top = rnd.choice([90, 4000, 1250000, 26000000])
+        rows = [[round(rnd.choice([0, 1, 1, 1]) * top * rnd.random() ** rnd.choice([1, 3]), d) for _ in range(m)]
+                for _ in range(n)]
+        for i in range(n):                                    # no empty node
+            rows[i][i % m] = rows[i][i % m] or round(top / 3, d)
+        for j in range(m):
+            rows[j % n][j] = rows[j % n][j] or round(top / 5, d)
+        out.append(make(f"s3_r{seed}_{k}", [f"企業{i + 1}" for i in range(n)], [f"区分{j + 1}" for j in range(m)],
+                        rows, decimals=d, emphasis=rnd.choice([None, "企業2"])))
+    return out
+
+
+VALUES_IN_BANDS_JS = """id => { const svg = document.querySelector('#fl_' + id + ' svg'), o = svg.getBoundingClientRect();
+  const k = svg.viewBox.baseVal.width / o.width, out = [];
+  svg.querySelectorAll('text.flx').forEach(t => {
+    const b = t.getBoundingClientRect(), path = svg.querySelector('path.flb[data-i="' + t.dataset.i + '"][data-j="' + t.dataset.j + '"]');
+    // the digits' ink: the text's width, 4.5 px above and below its middle line
+    const cy = (b.top + b.bottom) / 2, pts = [];
+    for (const x of [b.left, (b.left + b.right) / 2, b.right]) for (const y of [cy - 4.5, cy, cy + 4.5]) pts.push([x, y]);
+    const inside = pts.map(([x, y]) => { const q = svg.createSVGPoint(); q.x = (x - o.left) * k; q.y = (y - o.top) * k; return path.isPointInFill(q); });
+    out.push({ i: +t.dataset.i, j: +t.dataset.j, text: t.textContent, inside, w: b.right - b.left });
+  });
+  return out; }"""
+
+
+class TestBandNumbersStayInsideTheirBand:
+
+    def test_a_steep_band_prints_no_number_that_would_leave_it(self, tmp_path):
+        p = steep()
+        out = _node(tmp_path, [p], 318)
+        f = _parse(out["panels"]["s3_steep"]["box"])
+        by = {(b["i"], b["j"]): b for b in f["bands"]}
+        assert len(by) == 18 and out["errors"] == []
+        printed = 0
+        for (i, j), b in by.items():
+            t = b["l"][1] - b["l"][0]
+            mid0, mid1 = sum(b["l"]) / 2, sum(b["r"]) / 2
+            v = f["values"].get((i, j))
+            if v is None:
+                continue
+            printed += 1
+            # the centre line under the text moves less than the room the band leaves
+            assert t >= 14 and min(mid0, mid1) - 0.2 <= v["y"] <= max(mid0, mid1) + 0.2
+            assert abs(v["y"] - mid0) <= (t - 14) / 2 + 0.2
+        # a thick band that leaves its node steeply has no number (tooltip and table keep it)
+        thick = {k: abs(sum(b["r"]) / 2 - sum(b["l"]) / 2) for k, b in by.items() if b["l"][1] - b["l"][0] >= 14}
+        dropped = {k for k in thick if k not in f["values"]}
+        assert printed and dropped and min(thick[k] for k in dropped) > max([thick[k] for k in f["values"]] + [0]) * 0.5
+        assert "2,600,000.50" in f["table"] and any("2,600,000.50" in b["tip"] for b in by.values())
+        # a level band keeps its number where it always was: the middle of its left end
+        e = _parse(_node(tmp_path, [two_by_two()], 640)["panels"]["s3_22"]["box"])
+        b = next(b for b in e["bands"] if (b["i"], b["j"]) == (0, 0))
+        assert e["values"][(0, 0)]["y"] == pytest.approx(sum(b["l"]) / 2, abs=1.0)
+        assert len(e["values"]) == 4
+
+    @pytest.mark.parametrize("width", [900, 390])
+    def test_every_printed_number_lies_inside_its_band(self, browser, tmp_path, width):
+        panels = [steep()] + random_panels(7, 30) + gallery()
+        page, errors, _ = _open(browser, tmp_path, panels, width)
+        assert errors == []
+        printed = 0
+        for p in panels:
+            for v in page.evaluate(VALUES_IN_BANDS_JS, p["id"]):
+                assert all(v["inside"]), (p["id"], v)
+                printed += 1
+        assert printed >= (150 if width == 900 else 60)          # (the check is not empty)
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        page.close()
+
+
+class TestALongWordNeverWidensThePage:
+
+    @pytest.mark.parametrize("width", [390, 430, 900])
+    def test_flow(self, browser, tmp_path, width):
+        p = make("s3_word", [LONG_WORD, "B社"], ["国内", "海外"], [[70, 30], [20, 40]])
+        q = make("s3_word2", ["A社", "B社"], [LONG_WORD, "海外"], [[70, 30], [20, 40]])
+        page, errors, _ = _open(browser, tmp_path, [p, q], width)
+        assert errors == []
+        assert page.evaluate("document.documentElement.scrollWidth") <= width
+        for pid in ("s3_word", "s3_word2"):
+            f = page.evaluate(FLOW_JS, pid)
+            assert f["pageFits"] and any("…" in t["text"] for t in f["labels"])
+            # the full name is in the legend box, whole (broken over lines), inside the panel
+            assert LONG_WORD + " " in f["legend"].replace("\n", "")
+            box = page.evaluate("""id => Array.from(document.getElementById('lg_' + id).children).map(e => {
+              const b = e.getBoundingClientRect(); return [b.left, b.right]; })""", pid)
+            assert all(l >= f["section"]["l"] and r <= f["section"]["r"] - 15 for l, r in box)
+        page.close()
+
+    def test_the_other_new_forms_that_list_full_names(self, browser, tmp_path):
+        T1 = importlib.import_module("deep_research_tool.tests.test_chart_stage1_html")
+        T2 = importlib.import_module("deep_research_tool.tests.test_chart_stage2_html")
+        sl, rg, sc = T1.slope(), T1.ridge(), T2.scatter()
+        sl["series"][0]["name"] = rg["series"][0]["name"] = LONG_WORD
+        sc["labels"][0] = LONG_WORD
+        sc["emphasis"] = None
+        page, errors, _ = _open(browser, tmp_path, [sl, rg, sc], 390)
+        page.wait_for_timeout(1300)
+        assert errors == []
+        for p in (sl, rg, sc):
+            legend = page.evaluate("id => document.getElementById('lg_' + id).innerText", p["id"])
+            assert LONG_WORD in legend.replace("\n", ""), p["id"]
+        assert page.evaluate("document.documentElement.scrollWidth") <= 390
+        page.close()
