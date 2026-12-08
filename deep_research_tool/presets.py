@@ -105,6 +105,8 @@ SIMPLE_INPUT_KEYS = frozenset({
     "query", "requirements",
     "source_mode", "source_urls", "url_crawl_depth", "preferred_domains",
     "local_documents",
+    # 芋づる式 (imozuru): the user's own choice, never a recommended setting
+    "imozuru",
     "output_format", "language",
 })
 

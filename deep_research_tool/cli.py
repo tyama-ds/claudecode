@@ -63,6 +63,14 @@ def print_config_summary(config: Config):
             charts += f", new forms {'on' if getattr(rp, 'chart_new_forms', True) else 'off'}"
         table.add_row("Charts", charts)
 
+    # 芋づる式 (imozuru): listed only when switched on
+    rc = config.research
+    if getattr(rc, "imozuru", False):
+        table.add_row(
+            "Imozuru",
+            f"on (max {rc.imozuru_max_rounds} rounds, {rc.imozuru_max_sources} sources, "
+            f"{rc.imozuru_chunks_per_section} chunks/section, {rc.imozuru_max_seconds}s)")
+
     console.print(table)
     console.print()
 
@@ -392,6 +400,37 @@ def cli():
     help="Auto-generate figures/tables and embed in report"
 )
 @click.option(
+    "--imozuru/--no-imozuru",
+    default=False,
+    help="芋づる式 (imozuru): after the plan, follow original texts from lead "
+         "to lead, save them under <output>/imozuru_<session>/ and use them "
+         "as evidence (off by default; needs a source mode with Web search)"
+)
+@click.option(
+    "--imozuru-max-rounds",
+    type=click.IntRange(1, 4),
+    default=3,
+    help="imozuru: chaining rounds (default: 3)"
+)
+@click.option(
+    "--imozuru-max-sources",
+    type=click.IntRange(1, 30),
+    default=12,
+    help="imozuru: most originals fetched and saved (default: 12)"
+)
+@click.option(
+    "--imozuru-chunks-per-section",
+    type=click.IntRange(1, 6),
+    default=2,
+    help="imozuru: chunks of the saved originals handed to each section (default: 2)"
+)
+@click.option(
+    "--imozuru-max-seconds",
+    type=click.IntRange(30, 3600),
+    default=600,
+    help="imozuru: wall-clock budget in seconds (default: 600)"
+)
+@click.option(
     "--live-word",
     is_flag=True,
     default=False,
@@ -568,6 +607,11 @@ def research(
     ai_crawl_site_depth: int,
     gap_fill_rounds: int,
     auto_figures: bool,
+    imozuru: bool,
+    imozuru_max_rounds: int,
+    imozuru_max_sources: int,
+    imozuru_chunks_per_section: int,
+    imozuru_max_seconds: int,
     live_word: bool,
     chart_library: str,
     chart_style: str,
@@ -665,6 +709,11 @@ def research(
         ai_crawl_site_depth=ai_crawl_site_depth,
         max_gap_fill_rounds=gap_fill_rounds,
         auto_figures=auto_figures,
+        imozuru=imozuru,
+        imozuru_max_rounds=imozuru_max_rounds,
+        imozuru_max_sources=imozuru_max_sources,
+        imozuru_chunks_per_section=imozuru_chunks_per_section,
+        imozuru_max_seconds=imozuru_max_seconds,
         live_report_word=live_word,
         chart_library=chart_library,
         chart_style=chart_style,

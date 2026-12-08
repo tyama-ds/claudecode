@@ -963,7 +963,8 @@ class SectionCatalog:
     def catalog_for_prompt(self, max_items: int = 40, forms: bool = False) -> List[Dict[str, Any]]:
         """What the LLM sees: keys, meaning, unit, labels, certainty kinds,
         source count — never the values. ``forms`` adds, per series, the
-        forms it fits, its ridge group and its scatter partners (hints
+        forms it fits, its ridge group, its scatter partners and the
+        series that may be its bubble size (hints
         computed over the listed series only, so a group or a partner is
         named only when it is shown)."""
         items = []

@@ -2,7 +2,9 @@
 The new chart forms (enhanced style only): which data may be drawn as a
 donut, a slope chart, ridge bands or a line over sub-year periods
 (stage 1), as a scatter of two measures or a heatmap (stage 2), as a
-two-column flow chart of a published breakdown (stage 3).
+two-column flow chart of a published breakdown (stage 3), as a bubble
+chart (a scatter with a third measure as the circle's area) or a chart of
+ranks over time (stage 4).
 
 The program decides, never the LLM: every gate is a pure function over
 one chapter's data (``SectionCatalog.to_data(extended=True)``) and
@@ -22,7 +24,8 @@ from typing import Any, Dict, List, Optional, Tuple
 STAGE1_FORMS = ("donut", "slope", "ridge", "line_period")
 STAGE2_FORMS = ("scatter", "heatmap")
 STAGE3_FORMS = ("flow",)
-NEW_FORMS = STAGE1_FORMS + STAGE2_FORMS + STAGE3_FORMS
+STAGE4_FORMS = ("bubble", "rank")
+NEW_FORMS = STAGE1_FORMS + STAGE2_FORMS + STAGE3_FORMS + STAGE4_FORMS
 DONUT_ITEMS = (3, 6)
 DONUT_TOL_MAX = 1.5
 RIDGE_SERIES = (3, 8)
@@ -38,6 +41,14 @@ FLOW_PARTS = (2, 6)           # the parts of the breakdown (right nodes)
 FLOW_ENTITIES = (2, 8)        # entities with a value for every part (left nodes)
 FLOW_TOTAL_TOL = 0.02         # the parts may exceed the reported total by this much (rounding)
 FLOW_AUTO_MIN = 3             # entities and parts of a stacked bar that becomes a flow
+BUBBLE_POINTS = (4, 12)       # entities with all three values
+BUBBLE_SIZES_MAX = 5          # size series named in a series' hint
+RANK_SERIES = (3, 8)
+RANK_PERIODS = (3, 24)        # periods of a rank chart (every series has every one)
+RANK_DECIMALS_MAX = 4         # values that differ only beyond this share a rank
+# a circle is never drawn smaller than 3/26 of the largest radius: a
+# value below this share of the largest is not shown by its area
+BUBBLE_FLOOR_RATIO = (3 / 26) ** 2
 
 SLOPE_NOTE = "青＝上昇、赤＝下落、灰＝横ばい"
 SLOPE_XSRC_NOTE = "薄灰＝出典の異なる2時点（増減は判定しない）"
@@ -49,6 +60,11 @@ HEATMAP_FORECAST_NOTE = "破線の枠＝予測値"
 FLOW_SUM_NOTE = "ノードの数値は、図に描いた値の合計です（出典に内訳のある項目のみ）"
 FLOW_BASIS_NOTE = "斜線＝換算・二次の値"
 FLOW_PARTIAL_NOTE = "内訳の合計は、各社の全体の値より小さい場合があります"
+BUBBLE_SIZE_NOTE = "円の面積＝{title}（{unit}）"
+BUBBLE_DROPPED_NOTE = "3 つの値がそろわない {n} 件は描いていません"
+BUBBLE_FLOOR_NOTE = "値が最大の約 1.3% に満たない円は、見える最小の大きさで描いています（面積は値に比例していません）"
+RANK_NOTE = "順位は、図に載せた {n} 系列の中での値の大きい順です（プログラムが計算）"
+RANK_TIE_NOTE = "同じ値は同じ順位です"
 
 _PERIOD = re.compile(r"^((?:19|20)\d{2})(?:Q([1-4])|H([12])|-(0[1-9]|1[0-2]))?$")
 _PER_YEAR = {"annual": 1, "half": 2, "quarter": 4, "month": 12}
@@ -453,6 +469,14 @@ _AVERAGE_ROW = re.compile(r"平均|中央値|業界全体|average|mean|median")
 # (not 日建設計 / セイコー時計, 全日本空輸, 合同会社…, 三社電機)
 _TOTAL_ROW = re.compile(r"合計|総計|小計|(?<![時設会統家])計$|[0-9]+\s*社|^(?:主要|上位|大手)(?:各社|[0-9一二三四五六七八九十]*社)"
                         r"|^全社|全体$|^業界|^市場(?:計|全体)|\btotal$|^total\b")
+# the whole under a name of its own: 全国 next to the prefectures, 世界
+# next to the countries, 全産業 next to the industries, 連結 next to the
+# segments. The whole label only (a parenthesis may follow): 世界銀行,
+# 全国農業協同組合連合会, 全日本空輸 and 連結会計システム株式会社 are names
+_WHOLE_ROW = re.compile(r"^(?:全国|日本全国|全世界|世界|世界市場|国内市場|海外市場|全産業|全業種|全業界|全メーカー|全店|全店舗"
+                        r"|全地域|全都道府県|全事業|全部門|全セグメント|連結|グローバル"
+                        r"|worldwide|world|global|nationwide|national|all industries|all companies|consolidated)"
+                        r"\s*(?:\(.*\))?$")
 
 
 def is_aggregate_label(label: Any) -> bool:
@@ -462,7 +486,7 @@ def is_aggregate_label(label: Any) -> bool:
     size would squeeze the companies into a corner."""
     name = unicodedata.normalize("NFKC", str(label or "")).strip().lower()
     return bool(_AGGREGATE_ROW.search(name) or _OTHER_ROW.search(name) or _AVERAGE_ROW.search(name)
-                or _TOTAL_ROW.search(name))
+                or _TOTAL_ROW.search(name) or _WHOLE_ROW.search(name))
 
 
 def _scatter_common(rows) -> List[Any]:
@@ -876,8 +900,216 @@ def gate_flow(data: Any, keys: Any) -> Optional[str]:
     return None
 
 
+# ----------------------------------------------------------------------
+# bubble: a scatter with a third measure as the circle's area
+# ----------------------------------------------------------------------
+
+def bubble_size_note(title: Any, unit: Any) -> str:
+    """What the area of a circle means ('円の面積＝従業員数 2024（人）'; a
+    measure without a unit gets no empty parentheses)."""
+    note = BUBBLE_SIZE_NOTE.format(title=str(title or ""), unit=str(unit or ""))
+    return note if str(unit or "") else note[:-len("（）")]
+
+
+# what the area of a circle may show: a count or an amount. The unit is
+# on this list (anything else — 歳, 点, ℃, 年, ppm, no unit — is not), …
+_SIZE_UNIT = re.compile(r"^[十百千]?(?:人|名|社|件|台|店|店舗|個|本|基|戸|世帯|棟|拠点|トン|t|kg|g|[kmgt]?wh|[kmgt]?w"
+                        r"|円|ドル|ユーロ|元|ポンド|ウォン|usd|jpy|eur|cny|gbp|yen|dollars?|euros?"
+                        r"|people|persons?|employees|companies|stores?|units?|vehicles|households|tons?|tonnes?)$")
+# … and the metric is not a level, a price or a per-head value that
+# happens to be written in such a unit (年収 in 万円, 定価 in 円)
+_SIZE_LEVEL_METRIC = re.compile(r"年齢|年収|給与|給料|賃金|時給|月給|報酬|料金|運賃|家賃|地価|定価|単価|価格|スコア|満足度"
+                                r"|偏差値|生産性|指数|気温|濃度|年数|期間|日数|時間"
+                                r"|(?<![a-z])(?:arpu|arppu|cpi|age|salary|salaries|wages?|pay|fees?|fares?|rent|score"
+                                r"|satisfaction|productivity|temperature|concentration|tenure|duration|hours?|days"
+                                r"|years)(?![a-z])")
+
+
+def _size_unfit(row) -> bool:
+    """The measure cannot be an area: its unit is not a count or an
+    amount, or it is a rate, a price, a per-unit value, a level or an
+    index (twice the area would not be twice anything)."""
+    from .data_layer import parse_unit               # (the data layer imports this module)
+    d = row[1]
+    if not _SIZE_UNIT.match(parse_unit(str(d.get("unit") or ""))[0]) or _norm(d.get("base_unit")) == "%":
+        return True
+    return bool(_not_additive([row])
+                or _SIZE_LEVEL_METRIC.search(_norm(split_metric_key(d.get("metric_key"))[0]))
+                or _SIZE_LEVEL_METRIC.search(_bare_name(d)))
+
+
+def _written_decimals(values: List[float]) -> int:
+    """The most decimals any value is written with (at most 12)."""
+    d = 0
+    for v in values:
+        text = f"{float(v):.12f}".rstrip("0")
+        d = max(d, len(text) - text.index(".") - 1)
+    return d
+
+
+def _same_measure(xs: List[float], ys: List[float]) -> bool:
+    """ys is xs again under another name: every ratio y / x is nearly
+    the same (連結売上高 next to 売上高), or y is a multiple of x within
+    the rounding of how both are written (1,200 億円 and 0.12 十兆円)."""
+    if _proportional(xs, ys):
+        return True
+    if len(xs) < 2 or any(x == 0 for x in xs):
+        return False
+    ratios = [y / x for x, y in zip(xs, ys)]
+    if min(ratios) > 0 and max(ratios) < 1.1 * min(ratios):
+        return True
+    # the factor from the largest pair, with the error its rounding
+    # leaves; every other pair must fit within half a last digit
+    half_x, half_y = 0.5 * 10 ** -_written_decimals(xs), 0.5 * 10 ** -_written_decimals(ys)
+    x0, y0 = max(zip(xs, ys), key=lambda pair: abs(pair[1]))
+    if not y0:
+        return False
+    k = y0 / x0
+    slack = (half_y + abs(k) * half_x) / abs(y0)    # relative error of k
+    return all(abs(y - k * x) <= half_y + abs(k) * half_x + slack * abs(k * x) + 1e-12 for x, y in zip(xs, ys))
+
+
+@_total
+def gate_bubble(data: Any, keys: Any) -> Optional[str]:
+    """Three comparisons of the same year — x, y and the size — of three
+    different measures, with 4-12 entities that have all three values,
+    the size a positive amount that adds up: None, else the first
+    failing condition. Everything gate_scatter asks of x and y is asked
+    here over the entities with all three values."""
+    rows = _rows(data, keys)
+    if rows is None:
+        return "unresolved"
+    if len(rows) != 3:
+        return "series_count"
+    series = [d for _k, d, _l in rows]
+    if any(d.get("kind") != "comparison" for d in series):
+        return "not_comparison"
+    if any(d.get("year") is None for d in series):
+        return "undated"
+    if not _same_point(rows):
+        return "year_mismatch"
+    metrics = [d.get("metric_key") for d in series]
+    if not all(metrics[:2]) or metrics[0] == metrics[1]:
+        return "same_metric"
+    common = _flow_entities(rows)
+    forecast = [_forecast_by_label(d, labels) for _k, d, labels in rows]
+    if any(len({f[lab] for f in forecast}) != 1 for lab in common):
+        return "mixed_forecast"                     # an actual value against a forecast
+    if any(len(set(labels)) != len(labels) for _k, _d, labels in rows):
+        return "duplicate_entity"
+    if len(common) < BUBBLE_POINTS[0]:
+        return "too_few_common"
+    if len(common) > BUBBLE_POINTS[1]:
+        return "too_many"
+    columns = []
+    for _key, d, labels in rows:
+        at = dict(zip(labels, d["values"]))
+        columns.append([float(at[lab]) for lab in common])
+    x, y, size = columns
+    if len(set(x)) < 2 or len(set(y)) < 2:
+        return "no_spread"
+    if _proportional(x, y):
+        return "same_metric"
+    # the size: a third measure, a positive amount
+    if not metrics[2] or metrics[2] in metrics[:2]:
+        return "same_metric"
+    if _size_unfit(rows[2]):
+        return "not_additive"
+    if any(v <= 0 for v in size):
+        return "non_positive_size"                  # a circle has no negative area
+    if len(set(size)) < 2:
+        return "no_spread"
+    if _same_measure(x, size) or _same_measure(y, size):
+        return "same_metric"                        # the area would repeat an axis
+    return None
+
+
+# ----------------------------------------------------------------------
+# rank: the order of the entities over time
+# ----------------------------------------------------------------------
+
+_RANK_METRIC = re.compile(r"順位|ランキング|ランク|(?<![a-z])rank")
+
+
+# 1位 would be the worst: defects, costs, delays
+_LOWER_IS_BETTER = re.compile(r"不良|欠陥|故障|事故|離職|失業|赤字|損失|負債|コスト|費用|原価|納期|リードタイム|待ち時間"
+                              r"|所要時間|遅延|排出|誤差|エラー"
+                              r"|(?<![a-z])(?:defects?|failures?|accidents?|attrition|churn|unemployment|deficits?"
+                              r"|loss(?:es)?|debts?|liabilit(?:y|ies)|costs?|expenses?|lead times?|wait(?:ing)? times?"
+                              r"|delays?|emissions?|errors?|downtime|latency)(?![a-z])")
+
+
+def rank_by_size(values: List[float]) -> List[int]:
+    """The rank of each value among the others, the largest first; equal
+    values share the better rank (1, 1, 3). Values are compared at 4
+    decimals — the most a chart prints — so two values that print the
+    same never get two ranks."""
+    shown = [round(float(v), RANK_DECIMALS_MAX) for v in values]
+    return [1 + sum(1 for other in shown if other > v) for v in shown]
+
+
+def rank_decimals(columns: List[List[float]]) -> int:
+    """The decimals a rank chart prints its values with: as the data is
+    written (at most 2), and more (at most 4) where two values of one
+    period with different ranks would otherwise print the same."""
+    d = donut_decimals([v for column in columns for v in column])
+    while d < RANK_DECIMALS_MAX and any(
+            len({f"{v:.{d}f}" for v in column}) < len({round(float(v), RANK_DECIMALS_MAX) for v in column})
+            for column in columns):
+        d += 1
+    return d
+
+
+def _period_values(rows) -> List[Dict[int, float]]:
+    """Per series {period index: value} of its numeric points."""
+    out = []
+    for _key, d, labels in rows:
+        pts: Dict[int, float] = {}
+        for label, v in zip(labels, d["values"]):
+            parsed = parse_period_label(label)
+            if parsed is not None and _num(v):
+                pts[parsed[1]] = float(v)
+        out.append(pts)
+    return out
+
+
+@_total
+def gate_rank(data: Any, keys: Any) -> Optional[str]:
+    """3-8 time series of one metric and unit, one entity each, with a
+    value in every one of 3-24 periods, whose order by size changes at
+    least once: None, else the first failing condition."""
+    rows = _rows(data, keys)
+    if rows is None:
+        return "unresolved"
+    if not RANK_SERIES[0] <= len(rows) <= RANK_SERIES[1]:
+        return "series_count"
+    code = _ridge_rows(rows, strict=True)
+    if code:
+        return code
+    if any(is_aggregate_label(d.get("entity")) for _k, d, _l in rows):
+        return "aggregate_row"                      # a total is always first
+    # values that are ranks already: the smallest is the best, not the last
+    if any(_norm(d.get("unit")).endswith("位") or _RANK_METRIC.search(_norm(d.get("metric_key")))
+           for _k, d, _l in rows):
+        return "already_rank"
+    if any(_LOWER_IS_BETTER.search(_norm(split_metric_key(d.get("metric_key"))[0]))
+           or _LOWER_IS_BETTER.search(_bare_name(d)) for _k, d, _l in rows):
+        return "lower_is_better"                    # the largest would be 1位
+    t = _Time(rows)
+    axis = t.axis()
+    if len(axis) > RANK_PERIODS[1]:
+        return "axis_too_long"
+    values = _period_values(rows)
+    if any(i not in pts for pts in values for i in axis):
+        return "has_gap"                            # a rank needs everybody's value
+    if len({tuple(rank_by_size([pts[i] for pts in values])) for i in axis}) == 1:
+        return "no_rank_change"                     # a line chart says more
+    return None
+
+
 _GATES = {"donut": gate_donut, "slope": gate_slope, "line_period": gate_line_period,
-          "ridge": gate_ridge, "scatter": gate_scatter, "heatmap": gate_heatmap, "flow": gate_flow}
+          "ridge": gate_ridge, "scatter": gate_scatter, "heatmap": gate_heatmap, "flow": gate_flow,
+          "bubble": gate_bubble, "rank": gate_rank}
 
 
 # ----------------------------------------------------------------------
@@ -971,23 +1203,57 @@ def flow_groups(data: Any, keys: Any = None) -> List[List[str]]:
     return out
 
 
+def bubble_sizes(data: Any, keys: Any = None,
+                 pairs: Optional[List[Tuple[str, str]]] = None) -> Dict[Tuple[str, str], List[str]]:
+    """{(x, y): the series that may be the bubble size of that scatter
+    pair} — only the pairs (see scatter_pairs) that have one."""
+    listed = [k for k in _series_keys(data, keys) if data[k].get("kind") == "comparison"]
+    sizes = [k for k in listed if not _size_unfit(_rows(data, [k])[0])]
+    out: Dict[Tuple[str, str], List[str]] = {}
+    for a, b in (scatter_pairs(data, listed) if pairs is None else pairs):
+        fit = [k for k in sizes if k not in (a, b) and gate_bubble(data, [a, b, k]) is None]
+        if fit:
+            out[(a, b)] = fit
+    return out
+
+
+def rank_groups(data: Any, keys: Any = None) -> List[List[str]]:
+    """The ridge groups (see ridge_groups) whose members, 3-8 of them,
+    pass the rank gate together."""
+    out = []
+    for members in ridge_groups(data, keys):
+        members = [k for k in members if not is_aggregate_label(data[k].get("entity"))]
+        if gate_rank(data, members) is None:
+            out.append(members)
+    return out
+
+
 def drawable_forms(data: Any, keys: Any = None) -> Dict[str, Dict[str, Any]]:
     """{series key: {"forms": [...], "ridge_group": "r1", "scatter_with":
-    [keys], "flow_group": "f1"}} — a hint for the prompt (which forms a
-    series fits); validation never reads it. ``keys`` limits the hints
-    (the ridge groups, the scatter partners, the flow groups) to those
-    series. A ``ridge_group`` whose series list 'heatmap' is also the
-    set a heatmap is made of; the series of one ``flow_group`` are the
-    parts of one breakdown."""
+    [keys], "bubble_size": [keys], "flow_group": "f1"}} — a hint for the
+    prompt (which forms a series fits); validation never reads it.
+    ``keys`` limits the hints (the ridge groups, the scatter partners,
+    the bubble sizes, the flow groups) to those series. A ``ridge_group``
+    whose series list 'heatmap' (or 'rank') is also the set a heatmap (a
+    rank chart) is made of; the series of one ``flow_group`` are the
+    parts of one breakdown; ``bubble_size`` names the series that may be
+    the circle's area for at least one of the series' scatter pairs."""
     listed = _series_keys(data, keys)
     groups = ridge_groups(data, listed)
     group_of = {key: f"r{n}" for n, members in enumerate(groups, 1) for key in members}
     in_heatmap = {key for members in heatmap_groups(data, listed) for key in members}
+    in_rank = {key for members in rank_groups(data, listed) for key in members}
     flow_of = {key: f"f{n}" for n, members in enumerate(flow_groups(data, listed), 1) for key in members}
     partners: Dict[str, List[str]] = {}
-    for a, b in scatter_pairs(data, listed):
+    pairs = scatter_pairs(data, listed)
+    for a, b in pairs:
         partners.setdefault(a, []).append(b)
         partners.setdefault(b, []).append(a)
+    sizes: Dict[str, List[str]] = {}
+    for pair, fit in bubble_sizes(data, listed, pairs).items():
+        for key in pair:
+            sizes.setdefault(key, [])
+            sizes[key] += [k for k in fit if k not in sizes[key]]
     out: Dict[str, Dict[str, Any]] = {}
     for key in listed:
         d = data[key]
@@ -1009,12 +1275,16 @@ def drawable_forms(data: Any, keys: Any = None) -> Dict[str, Dict[str, Any]]:
                 forms.append("ridge")
             if key in in_heatmap:
                 forms.append("heatmap")
+            if key in in_rank:
+                forms.append("rank")
         elif d.get("kind") == "comparison" and points >= 2:
             forms += ["bar", "hbar"]
             if gate_donut(data, [key]) is None:
                 forms.append("donut")
             if key in partners:
                 forms.append("scatter")
+            if key in sizes:
+                forms.append("bubble")
             if key in flow_of:
                 forms.append("flow")
         if points >= 2:
@@ -1024,16 +1294,20 @@ def drawable_forms(data: Any, keys: Any = None) -> Dict[str, Dict[str, Any]]:
             out[key]["ridge_group"] = group_of[key]
         if key in partners:
             out[key]["scatter_with"] = partners[key][:SCATTER_PARTNERS_MAX]
+        if key in sizes:
+            out[key]["bubble_size"] = sizes[key][:BUBBLE_SIZES_MAX]
         if key in flow_of:
             out[key]["flow_group"] = flow_of[key]
     return out
 
 
 def candidate_counts(data: Any) -> Dict[str, int]:
-    """How many series (ridge, heatmap: sets of series, see
-    ridge_groups; scatter: pairs of series; flow: breakdowns, see
-    flow_groups) of a chapter fit each new form."""
-    counts = dict.fromkeys(("donut", "slope", "line_period", "ridge", "scatter", "heatmap", "flow"), 0)
+    """How many series (ridge, heatmap, rank: sets of series, see
+    ridge_groups; scatter: pairs of series; bubble: scatter pairs that
+    have a size series; flow: breakdowns, see flow_groups) of a chapter
+    fit each new form."""
+    counts = dict.fromkeys(("donut", "slope", "line_period", "ridge", "scatter", "heatmap", "flow",
+                            "bubble", "rank"), 0)
     for key in _series_keys(data):
         kind = data[key].get("kind")
         if kind == "comparison":
@@ -1042,7 +1316,10 @@ def candidate_counts(data: Any) -> Dict[str, int]:
             counts["slope"] += gate_slope(data, [key]) is None
             counts["line_period"] += gate_line_period(data, [key]) is None
     counts["ridge"] = len(ridge_groups(data))
-    counts["scatter"] = len(scatter_pairs(data))
+    pairs = scatter_pairs(data)
+    counts["scatter"] = len(pairs)
+    counts["bubble"] = len(bubble_sizes(data, pairs=pairs))
+    counts["rank"] = len(rank_groups(data))
     counts["heatmap"] = len(heatmap_groups(data))
     counts["flow"] = len(flow_groups(data))
     return counts
@@ -1109,6 +1386,11 @@ def _choose(requested: Any, keys: Any, data: Any, has_highlight: bool,
                     return requested, None, stop
                 return "stacked_hbar", f"flow_unfit:{code}", None
             return requested, None, code
+        if requested == "bubble":
+            # without its size the pair is still an honest scatter
+            if len(keys) in (2, 3) and gate_scatter(data, list(keys[:2])) is None:
+                return "scatter", f"bubble_unfit:{code}", None
+            return requested, None, code
         line = None
         if requested == "slope":
             line = _line_fallback(data, keys, min_periods=3)
@@ -1123,6 +1405,8 @@ def _choose(requested: Any, keys: Any, data: Any, has_highlight: bool,
                 line = _line_fallback(data, keys)
             elif gate_ridge(data, keys) is None:
                 return "ridge", "heatmap_unfit:series_count", None
+        elif requested == "rank" and len(keys) <= RANK_SERIES[1]:
+            line = _line_fallback(data, keys, min_periods=3)
         if line:
             return line, f"{requested}_unfit:{code}", None
         return requested, None, code
@@ -1162,7 +1446,8 @@ def choose_form(requested: Any, keys: Any, data: Any, has_highlight: bool = Fals
     A new form whose gate fails falls back to the form that still shows
     the data (donut → hbar, slope / ridge / heatmap → a line, a heatmap
     of 3 series → ridge, a flow → stacked_hbar where the series can be
-    stacked as they are and are the parts of one whole) or, when there is none (always so for a
+    stacked as they are and are the parts of one whole, a bubble → the
+    scatter of its first two series, a rank chart → a line) or, when there is none (always so for a
     scatter), fails with the gate's code. An old form is replaced only
     where the data has the new form's exact shape; bars of two measures
     in two units become a scatter, 9-12 lines or bands a heatmap, and a

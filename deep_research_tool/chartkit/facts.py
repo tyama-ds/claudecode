@@ -327,7 +327,8 @@ def apply_facts(panel: Dict[str, Any], style: str = "classic") -> Dict[str, Any]
         panel["caption"] = f"{caption}　{line}" if caption else line
         record["source_line"] = line
     unit = str(panel.get("unit") or "")
-    # a scatter has two units (one per axis): none is added to its title
-    if unit and panel.get("title") and panel.get("form") != "scatter":
+    # a scatter has two units (one per axis), a bubble three: none is
+    # added to its title
+    if unit and panel.get("title") and panel.get("form") not in ("scatter", "bubble"):
         panel["title"] = fix_title_unit(str(panel["title"]), unit, append=True)
     return record

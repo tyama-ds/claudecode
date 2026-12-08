@@ -453,7 +453,10 @@ _STAGE1_FORMS = ("donut", "slope", "ridge", "line_period")
 _STAGE2_FORMS = ("scatter", "heatmap")
 # stage 3: the two-column flow chart of a published breakdown (enhanced only)
 _STAGE3_FORMS = ("flow",)
-_NEW_FORMS = _STAGE1_FORMS + _STAGE2_FORMS + _STAGE3_FORMS
+# stage 4a: a scatter with a third measure as the bubble's area, and the
+# order of the series over time (enhanced only)
+_STAGE4_FORMS = ("bubble", "rank")
+_NEW_FORMS = _STAGE1_FORMS + _STAGE2_FORMS + _STAGE3_FORMS + _STAGE4_FORMS
 # a slope line's colour comes from the direction the spec wrote, never
 # from comparing the two values here
 _SLOPE_COLOR = {"up": ROLE["emphasis"], "down": ROLE["negative"], "flat": ROLE["context"],
@@ -971,8 +974,10 @@ def _check_new(panel: Dict[str, Any], form: str) -> None:
             bad("2 時点の数値が必要です")
         if any(s.get("direction") not in _SLOPE_COLOR for s in series):
             bad("direction がありません")
-    elif form == "scatter":
-        if len(series) != 2 or not all(_is_num(v) for s in series for v in s["values"]):
+    elif form in ("scatter", "bubble"):
+        if form == "bubble" and (len(series) != 3 or not all(_is_num(v) for s in series for v in s["values"])):
+            bad("3 系列・欠損のない数値が必要です")
+        if form == "scatter" and (len(series) != 2 or not all(_is_num(v) for s in series for v in s["values"])):
             bad("2 系列・欠損のない数値が必要です")
         for key in ("x_range", "y_range"):
             r = panel.get(key)
@@ -980,6 +985,55 @@ def _check_new(panel: Dict[str, Any], form: str) -> None:
                 bad(f"{key} がありません")
         if not (panel.get("emphasis") is None or isinstance(panel.get("emphasis"), str)):
             bad("emphasis が文字列ではありません")
+        if form == "bubble":
+            sizes = [float(v) for v in series[2]["values"]]
+            if not all(math.isfinite(v) and v > 0 for v in sizes):
+                bad("円の大きさの値は 0 より大きい数値が必要です")
+            r = panel.get("size_range")
+            if not (isinstance(r, (list, tuple)) and len(r) == 2 and all(_is_num(v) and math.isfinite(v) for v in r)
+                    and 0 < r[0] <= r[1]):
+                bad("size_range がありません")
+            # the two legend circles are the smallest and the largest bubble drawn
+            if any(abs(float(a) - b) > 1e-6 * abs(b) for a, b in zip(r, (min(sizes), max(sizes)))):
+                bad("size_range が値の最小・最大と違います")
+            for key in ("size_title", "size_unit"):
+                if not isinstance(panel.get(key, ""), str):
+                    bad(f"{key} が文字列ではありません")
+            if "size_floor" in panel:
+                # the value below which a circle is drawn at the smallest radius
+                f, want = panel["size_floor"], float(r[1]) * (_BUBBLE_R_MIN / _BUBBLE_R_MAX) ** 2
+                if not (_is_num(f) and math.isfinite(f) and abs(float(f) - want) <= 1e-6 * want):
+                    bad("size_floor が size_range と合いません")
+            # the chart says what the area means (the spec writes the sentence)
+            if not (panel.get("notes") and isinstance(panel["notes"][0], str) and panel["notes"][0].strip()):
+                bad("円の面積の注記（notes[0]）がありません")
+    elif form == "rank":
+        m = len(series)
+        x = panel.get("x")
+        if not isinstance(x, list) or len(x) != n or not all(_is_num(v) for v in x):
+            bad("x がありません")
+        if not (_RANK_SERIES[0] <= m <= _RANK_SERIES[1]) or n < 2:
+            bad("系列は 3〜8、期間は 2 以上が必要です")
+        if not all(_is_num(v) and math.isfinite(v) for s in series for v in s["values"]):
+            bad("欠損のない数値が必要です")
+        if panel.get("n") != m or isinstance(panel.get("n"), bool):
+            bad("n が系列の数と違います")
+        d = panel.get("decimals")
+        if not (isinstance(d, int) and not isinstance(d, bool) and 0 <= d <= 6):
+            bad("decimals がありません")
+        for s in series:
+            ranks = s.get("ranks")
+            if not (isinstance(ranks, list) and len(ranks) == n
+                    and all(isinstance(k, int) and not isinstance(k, bool) and 1 <= k <= m for k in ranks)):
+                bad("ranks がありません")
+        # a better rank is never drawn for a smaller value (ties share a rank)
+        for j in range(n):
+            col = [(s["ranks"][j], float(s["values"][j])) for s in series]
+            if any(ka < kb and va <= vb for ka, va in col for kb, vb in col):
+                bad("ranks が値の大きい順と違います")
+        # the chart says that the ranks are computed (the spec writes the sentence)
+        if not (panel.get("notes") and isinstance(panel["notes"][0], str) and panel["notes"][0].strip()):
+            bad("順位の注記（notes[0]）がありません")
     elif form == "heatmap":
         if not any(_is_num(v) for s in series for v in s["values"]):
             bad("数値がありません")
@@ -1449,7 +1503,7 @@ def _box_dist(p, b) -> float:
 _LEADER_GID = "scatter-leader"
 
 
-def _place_point_labels(fig, ax, renderer, texts: List[Any], points: List[Any], radius: float,
+def _place_point_labels(fig, ax, renderer, texts: List[Any], points: List[Any], radius: Any,
                         first: Optional[int]) -> Dict[str, int]:
     """Scatter: every point keeps its name, and every name reads as its
     own point's. A name first looks for a place right beside its point:
@@ -1460,7 +1514,10 @@ def _place_point_labels(fig, ax, renderer, texts: List[Any], points: List[Any], 
     and is tied to its point by a thin leader line. Returns the facts:
     label_on_marks (names on another point's marker), label_leaders,
     label_misattached (names nearer to another point than to their own
-    WITHOUT a leader; always 0 by construction, measured all the same)."""
+    WITHOUT a leader; always 0 by construction, measured all the same).
+    ``radius`` is one number (scatter: every marker the same) or one per
+    point (bubble: the circles are tested as circles, and 'near' is the
+    distance to a circle's edge)."""
     box = ax.get_window_extent(renderer=renderer)
     pts = [tuple(float(v) for v in p) for p in ax.transData.transform(points)]
     n = len(pts)
@@ -1468,16 +1525,18 @@ def _place_point_labels(fig, ax, renderer, texts: List[Any], points: List[Any], 
     for t in texts:
         b = t.get_window_extent(renderer=renderer)
         sizes.append((b.width, b.height))
-    marks = [(x - radius, y - radius, x + radius, y + radius) for x, y in pts]
+    circles = isinstance(radius, (list, tuple))
+    radii = [float(r) for r in radius] if circles else [radius] * n
+    marks = [(x - r, y - r, x + r, y + r) for (x, y), r in zip(pts, radii)]
     line_h = min(h for _w, h in sizes) if sizes else 1.0
-    clear = radius + 3.0
-    near = clear + 0.75 * line_h
+    clears = [r + 3.0 for r in radii]
+    nears = [c + 0.75 * line_h for c in clears]
     reach = int(box.height / max(1.0, line_h / 2)) + 1
 
     def candidates(i: int) -> List[Any]:
         """(distance, …preference, box, beside): every place inside the plot
         that is off the point's own marker, nearest first, right before left."""
-        (w, h), (px, py) = sizes[i], pts[i]
+        (w, h), (px, py), clear = sizes[i], pts[i], clears[i]
         xs = sorted({0.0, w / 4, -w / 4, w / 2, -w / 2}
                     | {side * (w / 2 + clear + a * 8.0) for side in (1, -1) for a in range(40)})
         out = []
@@ -1496,13 +1555,17 @@ def _place_point_labels(fig, ax, renderer, texts: List[Any], points: List[Any], 
 
     def own(i: int, b, d: float) -> bool:
         """Is the box at least as near to its own point as to any other?"""
+        if circles:                                  # (to the circles' edges)
+            return not any(_box_dist(pts[j], b) - radii[j] < d - radii[i] - 1e-6 for j in range(n) if j != i)
         return not any(_box_dist(pts[j], b) < d - 1e-6 for j in range(n) if j != i)
 
     def off_marks(i: int, b) -> bool:
+        if circles:
+            return not any(_box_dist(pts[j], b) < radii[j] + 1.0 for j in range(n) if j != i)
         return not any(_box_hit(b, marks[j]) for j in range(n) if j != i)
 
     cands = [candidates(i) for i in range(n)]
-    beside = [[c for c in cands[i] if c[5] <= near and off_marks(i, c[4]) and own(i, c[4], c[5])]
+    beside = [[c for c in cands[i] if c[5] <= nears[i] and off_marks(i, c[4]) and own(i, c[4], c[5])]
               for i in range(n)]
     placed: List[Any] = []
     chosen: Dict[int, Any] = {}
@@ -1535,7 +1598,7 @@ def _place_point_labels(fig, ax, renderer, texts: List[Any], points: List[Any], 
         px, py = pts[i]
         ex, ey = min(max(px, b[0]), b[2]), min(max(py, b[1]), b[3])
         length = math.hypot(ex - px, ey - py) or 1.0
-        k = min(1.0, radius / length)
+        k = min(1.0, radii[i] / length)
         return (px + (ex - px) * k, py + (ey - py) * k), (ex, ey)
 
     def crosses(seg, boxes) -> bool:
@@ -1582,9 +1645,14 @@ def _place_point_labels(fig, ax, renderer, texts: List[Any], points: List[Any], 
         (sx, sy), (ex, ey) = to_data.transform(list(seg))
         ax.plot([sx, ex], [sy, ey], color="#898781", linewidth=0.6, zorder=2.5, clip_on=False, gid=_LEADER_GID,
                 solid_capstyle="butt", scalex=False, scaley=False)
+    if circles:
+        on_marks = sum(1 for i, b in chosen.items()
+                       if any(_box_dist(pts[j], b) < radii[j] - 1.0 for j in range(n)))
+    else:
+        on_marks = sum(1 for i, b in chosen.items()
+                       if any(_box_hit(b, marks[j], -1.0) for j in range(n) if j != i and pts[j] != pts[i]))
     return {
-        "label_on_marks": sum(1 for i, b in chosen.items()
-                              if any(_box_hit(b, marks[j], -1.0) for j in range(n) if j != i and pts[j] != pts[i])),
+        "label_on_marks": on_marks,
         "label_leaders": len(leaders),
         "label_misattached": sum(1 for i, b in chosen.items()
                                  if i not in leaders and not own(i, b, _box_dist(pts[i], b))),
@@ -1592,7 +1660,6 @@ def _place_point_labels(fig, ax, renderer, texts: List[Any], points: List[Any], 
 
 
 def _draw_scatter(fig, panel, L, forecast):
-    import matplotlib.ticker as mticker
     ax = fig.add_subplot(111)
     sx, sy = panel["series"]
     labels = list(panel["labels"])
@@ -1617,7 +1684,22 @@ def _draw_scatter(fig, panel, L, forecast):
         texts.append(ax.annotate(str(label), (x, y), textcoords="offset points", xytext=(0, 0), ha="center",
                                  va="center", multialignment="center", fontsize=L["value"],
                                  color="#0b0b0b" if emph else INK, annotation_clip=False, zorder=5))
-    # both ranges exactly as the spec wrote them
+    x0, x1, y0, y1, x_title = _scatter_frame(ax, panel, L)
+    facts: Dict[str, Any] = {"label_on_marks": 0, "label_leaders": 0, "label_misattached": 0,
+                             "x_lim": (x0, x1), "y_lim": (y0, y1)}
+
+    def place(renderer):
+        _scatter_fit(fig, ax, renderer, L, x_title, texts, labels)
+        radius = ((ms + 1) / 2 + 0.7) * fig.dpi / 72.0
+        first = labels.index(emphasis) if emphasis is not None else None
+        facts.update(_place_point_labels(fig, ax, renderer, texts, points, radius, first))
+    return [ax], [], place, (y0, y1), facts
+
+
+def _scatter_frame(ax, panel, L):
+    """Scatter / bubble: both ranges exactly as the spec wrote them, a grid,
+    zero lines, the two axis titles. Returns (x0, x1, y0, y1, x title)."""
+    import matplotlib.ticker as mticker
     x0, x1 = float(panel["x_range"][0]), float(panel["x_range"][1])
     y0, y1 = float(panel["y_range"][0]), float(panel["y_range"][1])
     ax.set_xlim(x0, x1)
@@ -1633,34 +1715,279 @@ def _draw_scatter(fig, panel, L, forecast):
     if y0 < 0 < y1:
         ax.axhline(0, color="#b9b8b1", linewidth=0.8, zorder=1.5)
     # axis titles, upright: the y measure above the axis, the x measure under it
-    y_title = ax.annotate(_wrap(_axis_title(panel.get("y_title"), panel.get("y_unit") or panel.get("unit")), 44),
-                          (0, 1), xycoords="axes fraction", textcoords="offset points", xytext=(0, 6),
-                          ha="left", va="bottom", fontsize=L["tick"], color=INK, annotation_clip=False)
+    ax.annotate(_wrap(_axis_title(panel.get("y_title"), panel.get("y_unit") or panel.get("unit")), 44),
+                (0, 1), xycoords="axes fraction", textcoords="offset points", xytext=(0, 6),
+                ha="left", va="bottom", fontsize=L["tick"], color=INK, annotation_clip=False)
     x_title = ax.annotate(_wrap(_axis_title(panel.get("x_title"), panel.get("x_unit")), 44),
                           (1, 0), xycoords="axes fraction", textcoords="offset points", xytext=(0, -20),
                           ha="right", va="top", fontsize=L["tick"], color=INK, annotation_clip=False)
-    facts: Dict[str, Any] = {"label_on_marks": 0, "label_leaders": 0, "label_misattached": 0,
-                             "x_lim": (x0, x1), "y_lim": (y0, y1)}
+    return x0, x1, y0, y1, x_title
+
+
+def _scatter_fit(fig, ax, renderer, L, x_title, texts: List[Any], labels: List[Any]) -> None:
+    """Scatter / bubble, once the plot has its place: tick labels that fit,
+    the x title under them, long names wrapped."""
+    _thin_value_ticks(fig, ax, True)
+    _fit_axis_edges(fig, ax)
+    _thin_value_ticks(fig, ax, True)
+    box = ax.get_window_extent(renderer=renderer)
+    # the x title sits under the tick labels, whatever their height
+    ticks = [t.get_window_extent(renderer=renderer).y0 for t in _shown_ticks(ax.xaxis, ax.get_xlim())]
+    x_title.xyann = (0, -((box.y0 - min(ticks or [box.y0])) * 72.0 / fig.dpi + 4))
+    # a long name is wrapped (measured; a Latin word is kept whole)
+    room = min(1.05 * fig.dpi, 0.45 * box.width)
+    for t, label in zip(texts, labels):
+        name = str(label)
+        floor = max(6, _word_floor(name))
+        widths = [w for w in (40, 32, 28, 24, 20, 16, 14, 12, 10, 8, 6) if w > floor] + [floor]
+        _wrap_to_fit(t, name, widths, lambda: t.get_window_extent(renderer=renderer).width <= room)
+
+
+# ---------------------------------------------------------------------------
+# stage-4a forms (enhanced only): bubble (a scatter whose circles carry a
+# third measure as their AREA) and rank (the order of the series over time).
+# Ranges, ranks, decimals and notes arrive in the panel.
+
+# a bubble's radius in px of the 1100 px wide image: the largest value
+# (size_range[1]) gets _BUBBLE_R_MAX, the others r = R_MAX * sqrt(v / max)
+# (the AREA is proportional to the value); a value below the panel's
+# size_floor (= size_range[1] * (R_MIN / R_MAX)**2, about 1.3 % of the
+# largest) is drawn at _BUBBLE_R_MIN so that it stays visible — the spec
+# says so in a note, and the size key marks such a circle
+_BUBBLE_R_MAX = 26.0
+_BUBBLE_R_MIN = 3.0
+_BUBBLE_ALPHA = 0.55
+_BUBBLE_EDGE = 0.8                                   # outline (pt); a hollow bubble: _BUBBLE_EDGE_HOLLOW
+_BUBBLE_EDGE_HOLLOW = 1.3
+_BUBBLE_GID = "bubble"
+# the size key's words for a circle drawn at the floor radius
+_BUBBLE_FLOOR_MARK = "（最小サイズ）"
+
+
+def _bubble_floor(panel: Dict[str, Any]) -> float:
+    """The value below which a circle is drawn at the floor radius: the
+    panel's size_floor, or the same number computed for a hand-built panel."""
+    floor = panel.get("size_floor")
+    if _is_num(floor) and math.isfinite(floor) and floor > 0:
+        return float(floor)
+    return float(panel["size_range"][1]) * (_BUBBLE_R_MIN / _BUBBLE_R_MAX) ** 2
+
+
+def _bubble_radius_px(value: float, largest: float, floor: Optional[float] = None) -> float:
+    """Radius in px of the 1100 px wide image (area proportional to the
+    value; exactly _BUBBLE_R_MIN for a value below ``floor``)."""
+    if floor is not None and float(value) < floor:
+        return _BUBBLE_R_MIN
+    return max(_BUBBLE_R_MIN, _BUBBLE_R_MAX * math.sqrt(max(0.0, float(value)) / float(largest)))
+
+
+def _amount(v: float) -> str:
+    """A data value as it is: thousands separators and its own decimals
+    (the number's shortest decimal form — nothing is rounded)."""
+    from decimal import Decimal
+    text = f"{Decimal(repr(float(v))):,f}"
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return "0" if not text.strip("-0.,") else text
+
+
+# text in a categorical colour is darkened until it reads on white
+_TEXT_CONTRAST = 4.5
+
+
+def _luminance(rgb) -> float:
+    lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb[:3]]
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+
+def _text_tone(color: str) -> str:
+    """The colour for TEXT of a categorical colour: the same hue, darkened
+    in 5 % steps until its contrast on white is at least 4.5 : 1 (the
+    palette has no text variants; yellow '#eda100' on white is 2.2 : 1)."""
+    from matplotlib.colors import to_hex, to_rgb
+    rgb = to_rgb(color)
+    for step in range(21):
+        tone = tuple(c * (1 - 0.05 * step) for c in rgb)
+        if 1.05 / (_luminance(tone) + 0.05) >= _TEXT_CONTRAST:
+            return to_hex(tone)
+    return "#000000"
+
+
+def _draw_bubble(fig, panel, L, forecast):
+    from matplotlib.colors import to_rgba
+    from matplotlib.lines import Line2D
+    ax = fig.add_subplot(111)
+    sx, sy, sz = panel["series"]
+    labels = list(panel["labels"])
+    emphasis = panel.get("emphasis") if panel.get("emphasis") in labels else None
+    largest = float(panel["size_range"][1])
+    to_pt = 72.0 * L["width"] / 1100.0               # px of the 1100 px image -> points
+    sizes = [float(v) for v in sz["values"]]
+    floor = _bubble_floor(panel)
+    radii_pt = [_bubble_radius_px(v, largest, floor) * to_pt for v in sizes]
+    # the largest first: a small bubble is never hidden under a large one
+    order = sorted(range(len(labels)), key=lambda j: (-sizes[j], j))
+    depth = {j: k for k, j in enumerate(order)}
+    points: List[Any] = []
+    texts: List[Any] = []
+    hollows: List[bool] = []
+    for j, label in enumerate(labels):
+        x, y = float(sx["values"][j]), float(sy["values"][j])
+        emph = emphasis is not None and label == emphasis
+        color = CAT[0] if emphasis is None else ROLE["emphasis"] if emph else ROLE["context"]
+        # outline only when ANY of the three values is not 公表 (or is a forecast)
+        hollow = (any(not _published(s["basis"][j]) for s in (sx, sy, sz))
+                  or any(forecast[i][j] for i in range(3)))
+        ax.plot([x], [y], linestyle="none", marker="o", markersize=2 * radii_pt[j],
+                markerfacecolor="none" if hollow else to_rgba(color, _BUBBLE_ALPHA), markeredgecolor=color,
+                markeredgewidth=_BUBBLE_EDGE_HOLLOW if hollow else _BUBBLE_EDGE,
+                zorder=3 + 0.01 * depth[j], clip_on=False, gid=_BUBBLE_GID)
+        points.append((x, y))
+        hollows.append(bool(hollow))
+        texts.append(ax.annotate(str(label), (x, y), textcoords="offset points", xytext=(0, 0), ha="center",
+                                 va="center", multialignment="center", fontsize=L["value"],
+                                 color="#0b0b0b" if emph else INK, annotation_clip=False, zorder=5))
+    x0, x1, y0, y1, x_title = _scatter_frame(ax, panel, L)
+    # the size key: the largest and the smallest bubble at their drawn radii,
+    # each with its REAL value (no invented reference sizes); a circle at the
+    # floor radius says that its size is the smallest drawn, not its value's
+    unit = str(panel.get("size_unit") or "")
+    ends = [order[0]] + ([order[-1]] if sizes[order[-1]] != sizes[order[0]] else [])
+    handles = [Line2D([0], [0], linestyle="none", marker="o", markersize=2 * radii_pt[j],
+                      markerfacecolor=to_rgba(ROLE["context"], _BUBBLE_ALPHA), markeredgecolor=ROLE["context"],
+                      markeredgewidth=_BUBBLE_EDGE,
+                      label=f"{_amount(sizes[j])} {unit}".strip()
+                      + (_BUBBLE_FLOOR_MARK if sizes[j] < floor else "")) for j in ends]
+    px = L["dpi"] / 72.0                             # points -> px of the saved image
+    facts: Dict[str, Any] = {
+        "label_on_marks": 0, "label_leaders": 0, "label_misattached": 0, "x_lim": (x0, x1), "y_lim": (y0, y1),
+        "bubbles": len(labels), "bubble_radii": [round(r * px, 2) for r in radii_pt],
+        "bubble_floored": sum(1 for v in sizes if v < floor), "size_floor": floor,
+        "bubble_hollow": sum(hollows), "bubbles_outside": 0,
+        "size_key": [(round(radii_pt[j] * px, 2), sizes[j]) for j in ends]}
 
     def place(renderer):
-        _thin_value_ticks(fig, ax, True)
-        _fit_axis_edges(fig, ax)
-        _thin_value_ticks(fig, ax, True)
-        box = ax.get_window_extent(renderer=renderer)
-        # the x title sits under the tick labels, whatever their height
-        ticks = [t.get_window_extent(renderer=renderer).y0 for t in _shown_ticks(ax.xaxis, ax.get_xlim())]
-        x_title.xyann = (0, -((box.y0 - min(ticks or [box.y0])) * 72.0 / fig.dpi + 4))
-        # a long name is wrapped (measured; a Latin word is kept whole)
-        room = min(1.05 * fig.dpi, 0.45 * box.width)
-        for t, label in zip(texts, labels):
-            name = str(label)
-            floor = max(6, _word_floor(name))
-            widths = [w for w in (40, 32, 28, 24, 20, 16, 14, 12, 10, 8, 6) if w > floor] + [floor]
-            _wrap_to_fit(t, name, widths, lambda: t.get_window_extent(renderer=renderer).width <= room)
-        radius = ((ms + 1) / 2 + 0.7) * fig.dpi / 72.0
+        _scatter_fit(fig, ax, renderer, L, x_title, texts, labels)
+        scale = fig.dpi / 72.0
+        radii = [(r + _BUBBLE_EDGE_HOLLOW / 2) * scale for r in radii_pt]
         first = labels.index(emphasis) if emphasis is not None else None
-        facts.update(_place_point_labels(fig, ax, renderer, texts, points, radius, first))
-    return [ax], [], place, (y0, y1), facts
+        facts.update(_place_point_labels(fig, ax, renderer, texts, points, radii, first))
+        # nothing is clipped: a bubble may cross the axes box, never the image edge
+        fb = fig.bbox
+        facts["bubbles_outside"] = sum(
+            1 for (cx, cy), r in zip(ax.transData.transform(points), radii)
+            if cx - r < fb.x0 or cx + r > fb.x1 or cy - r < fb.y0 or cy + r > fb.y1)
+    return [ax], handles, place, (y0, y1), facts
+
+
+# rank: the number of series a rank chart takes
+_RANK_SERIES = (3, 8)
+_RANK_LINE_GID = "rank-line"
+_RANK_LEADER_GID = "rank-leader"
+# a label column (names with their values) takes at most this share of the
+# plot's width on each side
+_RANK_SIDE = 0.27
+
+
+def _draw_rank(fig, panel, L, unit, forecast):
+    ax = fig.add_subplot(111)
+    series = panel["series"]
+    n = len(series)
+    x = [float(v) for v in panel["x"]]
+    decimals = int(panel["decimals"])
+    emphasised = any(s.get("role") == "emphasis" for s in series)
+    ms = 4.5 if len(x) <= 12 else 3.4 if len(x) <= 24 else 2.4      # many periods: small markers
+    # the ranks' rows, only between the first and the last period
+    ax.hlines(range(1, n + 1), x[0], x[-1], color=GRID, linewidth=0.8, zorder=1)
+    ends: List[Any] = []                              # (series index, left label, right label)
+    for i, s in enumerate(series):
+        emph = s.get("role") == "emphasis"
+        color = (ROLE["emphasis"] if emph else ROLE["context"]) if emphasised else CAT[i % len(CAT)]
+        lw = 1.8 * (1.4 if emph else 1.0)
+        z = 4 if emph else 2 + 0.01 * (n - i)
+        before = len(ax.lines)
+        # the line runs through (period, rank); the value's basis and forecast flag set the marker
+        _plot_runs(ax, x, {"values": [float(k) for k in s["ranks"]], "basis": s["basis"]}, forecast[i], color,
+                   "o", ms, lw, z)
+        for ln in ax.lines[before:]:
+            ln.set_gid(f"{_RANK_LINE_GID}-{i}")
+            ln.set_clip_on(False)
+        # without an emphasis a label takes its line's colour (series tied at
+        # both ends are told apart by it), darkened to read as text
+        ink = ("#0b0b0b" if emph else INK) if emphasised else _text_tone(color)
+        kw = dict(textcoords="offset points", va="center", fontsize=L["value"],
+                  color=ink, annotation_clip=False, zorder=5)
+        # (rounded as the HTML page rounds: half away from zero, never '-0.00')
+        texts = [f"{s.get('name', '')}  {_heat_text(float(s['values'][j]), decimals, True)}" for j in (0, -1)]
+        ends.append((i, ax.annotate(texts[0], (x[0], s["ranks"][0]), xytext=(-8, 0), ha="right",
+                                    multialignment="right", **kw),
+                     ax.annotate(texts[1], (x[-1], s["ranks"][-1]), xytext=(8, 0), ha="left",
+                                 multialignment="left", **kw), texts))
+    # 1 at the top; only whole ranks on the axis
+    ax.set_ylim(n + 0.5, 0.5)
+    ax.set_yticks(range(1, n + 1))
+    ax.set_yticklabels([f"{k}位" for k in range(1, n + 1)], fontsize=L["tick"])
+    ax.tick_params(axis="y", length=0)
+    ax.spines["left"].set_visible(False)
+    _period_ticks(ax, x, panel["labels"], L["tick"])
+    pad = (x[-1] - x[0]) * 0.5
+    ax.set_xlim(x[0] - pad, x[-1] + pad)
+    if unit:
+        # the unit of the printed values, once, above the right labels
+        ax.annotate(f"（{unit}）", (1, 1), xycoords="axes fraction", textcoords="offset points", xytext=(0, 5),
+                    ha="right", va="bottom", fontsize=L["tick"], color=INK, annotation_clip=False)
+    facts: Dict[str, Any] = {"rank_lines": n, "rank_labels": 2 * n, "rank_periods": len(x),
+                             "rank_label_leaders": 0, "x_lim": (x[0], x[-1])}
+
+    def place(renderer):
+        box = ax.get_window_extent(renderer=renderer)
+        gap = 8 * fig.dpi / 72.0
+        room = _RANK_SIDE * box.width - gap - 4
+
+        def wrap_all(cut_words: bool) -> None:
+            for _i, left, right, texts in ends:
+                for t, text in ((left, texts[0]), (right, texts[1])):
+                    floor = 6 if cut_words else max(6, _word_floor(text))
+                    widths = [w for w in (40, 32, 28, 24, 20, 16, 14, 12, 10, 8) if w > floor] + [floor]
+                    _wrap_to_fit(t, text, widths, lambda: t.get_window_extent(renderer=renderer).width <= room)
+
+        def widest(k: int) -> float:
+            return max(e[k].get_window_extent(renderer=renderer).width for e in ends)
+        wrap_all(False)
+        if max(widest(1), widest(2)) > room:
+            wrap_all(True)                           # (a word wider than the column is cut)
+        # labels of tied or close ends are spread apart (none is dropped);
+        # at the same rank the series listed first stays on top
+        moves: Dict[int, List[Any]] = {}
+        side_px: Dict[int, float] = {}
+        for k in (1, 2):
+            boxes = [e[k].get_window_extent(renderer=renderer) for e in ends]
+            want = [(bb.y0 + bb.y1) / 2 - 1e-3 * i for i, bb in enumerate(boxes)]
+            ys = _spread(want, [bb.height for bb in boxes], box.y0 + 1, box.y1 - 1, gap=2.0)
+            slack = 0.3 * min(bb.height for bb in boxes)
+            moves[k] = [(y - y0, abs(y - y0) > slack) for y0, y in zip(want, ys)]
+            # (a moved label sits 10 pt further out, behind its thin line)
+            far = (10 * fig.dpi / 72.0) if any(m for _d, m in moves[k]) else 0.0
+            side_px[k] = max(bb.width for bb in boxes) + gap + 4 + far
+        # the lines take what the two label columns leave
+        per_px = (x[-1] - x[0]) / max(1.0, box.width - side_px[1] - side_px[2])
+        ax.set_xlim(x[0] - side_px[1] * per_px, x[-1] + side_px[2] * per_px)
+        leaders = 0
+        for k in (1, 2):
+            side = -1 if k == 1 else 1
+            for e, (shift, moved) in zip(ends, moves[k]):
+                t, dy = e[k], shift * 72.0 / fig.dpi
+                if not moved:
+                    t.xyann = (side * 8, dy)
+                    continue
+                # a label moved off its end is tied to it by a thin line
+                t.xyann = (side * 18, dy)
+                leaders += 1
+                ax.annotate("", t.xy, xytext=(side * 16, dy), textcoords="offset points", annotation_clip=False,
+                            arrowprops=dict(arrowstyle="-", color="#898781", linewidth=0.6, shrinkA=0,
+                                            shrinkB=4), gid=_RANK_LEADER_GID)
+        facts["rank_label_leaders"] = leaders
+    return [ax], [], place, (1.0, float(n)), facts
 
 
 # heatmap colours: ONE hue from light to dark over v_range; with values on
@@ -2196,7 +2523,7 @@ def _fit_legend(fig, handles: List[Any], L: Dict[str, Any], ncol: int, **kw):
 
 def _render_new_form(panel: Dict[str, Any], path: Path, form: str, L: Dict[str, Any], dpi: Optional[int],
                      style: str, qa: Optional[Dict[str, Any]], embed_text: bool) -> Path:
-    """Draw a stage-1 / stage-2 panel (called inside the render lock and rc context)."""
+    """Draw a stage-1 … stage-4 panel (called inside the render lock and rc context)."""
     import matplotlib.pyplot as plt
     _check_new(panel, form)
     series = panel["series"]
@@ -2226,6 +2553,19 @@ def _render_new_form(panel: Dict[str, Any], path: Path, form: str, L: Dict[str, 
             axes, handles, place, value_lim, plot_h, kw = _draw_heatmap(fig, panel, L, forecast)
         elif form == "flow":
             axes, handles, place, value_lim, plot_h, kw = _draw_flow(fig, panel, L)
+        elif form == "bubble":
+            axes, handles, place, value_lim, facts = _draw_bubble(fig, panel, L, forecast)
+            plot_h = lambda overhead: math.ceil((overhead + 3.3) * 100 - 1e-6) / 100 - overhead  # noqa: E731
+            # (the size key's largest circle is taller than a legend row)
+            kw = dict(ticks_in=0.62, top_extra=0.24, fit_right=False, extra_facts=facts,
+                      handle_pad=max(0.0, _BUBBLE_R_MAX * L["width"] / 1100.0 - 0.07), notes_first=True)
+        elif form == "rank":
+            axes, handles, place, value_lim, facts = _draw_rank(fig, panel, L, unit, forecast)
+            # (a row per rank, at most a page; a whole number of pixels high)
+            plot_h = lambda overhead: math.ceil(  # noqa: E731
+                (overhead + min(max(2.3, 0.4 * n + 0.3), 10.4 - overhead)) * 100 - 1e-6) / 100 - overhead
+            kw = dict(ticks_in=0.4, left=0.07, top_extra=0.2, fit_right=False, period_axis=axes[-1],
+                      extra_facts=facts, notes_first=True)
         else:
             axes, handles, place, value_lim = _draw_ridge(fig, panel, L, unit, forecast, fmt)
             # a band shrinks before the chart grows past a page (10.5 in)
@@ -2241,7 +2581,8 @@ def _render_new_form(panel: Dict[str, Any], path: Path, form: str, L: Dict[str, 
 def _finish_new(fig, axes, panel, path, L, dpi, qa, embed_text, handles, forecast, plot_h, place, value_lim,
                 ticks_in: float = 0.45, left: float = 0.12, right: float = 0.98, top_extra: float = 0.0,
                 hspace: Optional[float] = None, line: bool = True, fit_right: bool = True,
-                period_axis=None, auto_notes: bool = True, extra_facts: Optional[Dict[str, Any]] = None) -> Path:
+                period_axis=None, auto_notes: bool = True, extra_facts: Optional[Dict[str, Any]] = None,
+                handle_pad: float = 0.0, notes_first: bool = False) -> Path:
     """The shared tail of the stage-1 forms. Top-down in inches: title,
     plot (``plot_h(overhead)``), tick labels, legend with the encoding
     notes, the panel's own notes, caption, judgment. Then the labels are
@@ -2275,7 +2616,7 @@ def _finish_new(fig, axes, panel, path, L, dpi, qa, embed_text, handles, forecas
         y_in += line_in * (text.count("\n") + 1) + line_in * 0.6
     # the panel's own notes (written by the spec), verbatim, under the legend
     notes = [Line2D([], [], linestyle="none", label=str(note)) for note in (panel.get("notes") or []) if note]
-    if notes:
+    if notes and not notes_first:
         legend, rows = _fit_legend(fig, notes, L, 1, handlelength=0, handletextpad=0)
         placed.append((legend, y_in))
         y_in += line_in * 1.3 * rows
@@ -2294,7 +2635,14 @@ def _finish_new(fig, axes, panel, path, L, dpi, qa, embed_text, handles, forecas
                               label=FORECAST_NOTE) if line
                        else Patch(label=FORECAST_NOTE, **_forecast_bar(INK)))
     if handles:
+        y_in += handle_pad                           # (room under and over tall legend marks; 0 but for bubble)
         legend, rows = _fit_legend(fig, handles, L, 3)
+        placed.append((legend, y_in))
+        y_in += line_in * 1.3 * rows + handle_pad
+    if notes and notes_first:
+        # bubble / rank: the note that says what the chart shows comes first
+        # (on top), the encoding key under it
+        legend, rows = _fit_legend(fig, notes, L, 1, handlelength=0, handletextpad=0)
         placed.append((legend, y_in))
         y_in += line_in * 1.3 * rows
     bottom_in = y_in + ticks_in + line_in * 0.5

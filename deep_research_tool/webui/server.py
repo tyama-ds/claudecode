@@ -61,6 +61,8 @@ _CONFIG_PARAM_MAP = {
     "url_crawl_depth": "url_crawl_depth",
     "url_max_pages": "url_max_pages",
     "preferred_domains": "preferred_domains",
+    # 芋づる式 (imozuru): trace links / citations / authors to the originals
+    "imozuru": "imozuru",
     "crawl_mode": "crawl_mode",
     "ai_crawl_max_pages": "ai_crawl_max_total_pages",
     "ai_crawl_site_depth": "ai_crawl_site_depth",
@@ -314,6 +316,7 @@ _PARAM_CONVERTERS = {
     "preferred_domains": _domain_list,
     "url_crawl_depth": _crawl_depth,
     "url_max_pages": _int_range(1, 100),
+    "imozuru": _opt_bool,
     "research_engine": _engine_id,
     "engine_python": _str_mapping,
     "engine_options": _mapping,
@@ -1368,6 +1371,10 @@ class JobManager:
             # verify-only: where the body and the evidence came from
             "verify_source": result.get("verify_source"),
         }
+        # 芋づる式 (imozuru): the tracer's summary, only for a run that had
+        # the option on (off = the result and the history have no such key)
+        if result.get("imozuru") is not None:
+            job.result["imozuru"] = result["imozuru"]
         job.progress = 100.0
         if result.get("verification_cancelled"):
             job.finish("cancelled")

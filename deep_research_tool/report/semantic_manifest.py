@@ -438,6 +438,7 @@ def figure_semantics_markdown(collection, language: str = "ja",
             lines.extend(_series_lines(chart_data, language))
             axes = " / ".join(x for x in (_present(chart_data.get("x_axis")),
                                           _present(chart_data.get("y_axis")),
+                                          _present(chart_data.get("size_axis")),
                                           _present(chart_data.get("unit"))) if x)
             if axes:
                 lines.append(("軸・単位: " if language == "ja"

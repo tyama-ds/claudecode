@@ -311,7 +311,9 @@ class TestHints:
         assert forms.scatter_pairs(d) == [("x", "y"), ("x", "hc"), ("y", "hc")]
         hints = forms.drawable_forms(d)
         stacked = ["stacked_bar", "stacked_hbar"]
-        assert hints["x"] == {"forms": ["bar", "hbar", "scatter"] + stacked, "scatter_with": ["y", "hc"]}
+        # (stage 4: 従業員数 can also be the bubble size of 売上高 x 営業利益率)
+        assert hints["x"] == {"forms": ["bar", "hbar", "scatter", "bubble"] + stacked, "scatter_with": ["y", "hc"],
+                              "bubble_size": ["hc"]}
         assert hints["hc"]["scatter_with"] == ["x", "y"]
         # no partner (another year; three common entities): no hint, as before
         assert hints["old"] == {"forms": ["bar", "hbar"] + stacked}
@@ -352,10 +354,10 @@ class TestHints:
     def test_candidate_counts(self):
         d = self._d()
         assert forms.candidate_counts(d) == {"donut": 1, "slope": 0, "line_period": 0, "ridge": 1,
-                                             "scatter": 3, "heatmap": 1, "flow": 0}
+                                             "scatter": 3, "heatmap": 1, "flow": 0, "bubble": 2, "rank": 0}
         assert chart_census.census_stage1(d) == forms.candidate_counts(d)
         assert list(forms.candidate_counts({})) == list(NEW_FORMS[:2]) + ["line_period", "ridge", "scatter",
-                                                                         "heatmap", "flow"]
+                                                                         "heatmap", "flow", "bubble", "rank"]
         # the older, loose census is as it was
         assert set(chart_census.census_chapter(d)) == set(chart_census.SHAPES)
         assert chart_census.SHAPES == ("donut", "donut_part", "ridge", "slope", "quarterly", "scatter", "heatmap")
@@ -422,7 +424,9 @@ class TestChooseForm:
         # unresolved keys and unknown forms come back unchanged
         ("scatter", ["x", "nope"], ("scatter", None, None)),
         ("heatmap", ["nope"], ("heatmap", None, None)),
-        ("bubble", ["x", "y"], ("bubble", None, None)),
+        ("pie", ["x", "y"], ("pie", None, None)),
+        # (stage 4 knows the bubble: without a size series it is the scatter of its pair)
+        ("bubble", ["x", "y"], ("scatter", "bubble_unfit:series_count", None)),
     ])
     def test_table(self, requested, keys, expected):
         assert forms.choose_form(requested, keys, self._d()) == expected
@@ -825,7 +829,7 @@ class TestPrompt:
     def test_forms_per_style(self):
         assert STAGE2_FORMS == ("scatter", "heatmap") == forms.STAGE2_FORMS
         assert STAGE1_FORMS == ("donut", "slope", "ridge", "line_period")
-        assert NEW_FORMS == forms.NEW_FORMS == STAGE1_FORMS + STAGE2_FORMS + forms.STAGE3_FORMS
+        assert NEW_FORMS == forms.NEW_FORMS == STAGE1_FORMS + STAGE2_FORMS + forms.STAGE3_FORMS + forms.STAGE4_FORMS
         assert spec.FORMS == FIVE == spec.FORMS_BY_STYLE["classic"]
         assert spec.FORMS_BY_STYLE == {"classic": FIVE, "enhanced": FIVE + NEW_FORMS}
         assert spec.forms_for("enhanced", new_forms=True) == FIVE + NEW_FORMS
@@ -1000,7 +1004,8 @@ class TestPipeline:
         assert y["style"] == "enhanced" and y["new_forms"] is True
         ch = y["chapters"]["1"]
         assert ch["candidates"] == chart_census.census_stage1(data) == forms.candidate_counts(data) == \
-            {"donut": 0, "slope": 0, "line_period": 0, "ridge": 1, "scatter": 1, "heatmap": 1, "flow": 0}
+            {"donut": 0, "slope": 0, "line_period": 0, "ridge": 1, "scatter": 1, "heatmap": 1, "flow": 0,
+             "bubble": 0, "rank": 0}
         assert ch["proposed"] == 5 and ch["valid"] == 4
         got = {p["id"]: (p["form"], p["form_requested"], p["form_reason"]) for p in ch["panels"]}
         assert got == {"s1_sc": ("scatter", "bar", "two_measures"), "s1_hm": ("heatmap", "line_xy", "many_series"),

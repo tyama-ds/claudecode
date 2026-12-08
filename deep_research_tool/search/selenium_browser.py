@@ -511,12 +511,33 @@ class SeleniumBrowser(BaseSearchClient):
         wait_for_dynamic: bool = True,
         scroll_to_load: bool = True,
         extract_images: Optional[bool] = None,
+        url_check=None,
         **kwargs
     ) -> PageContent:
         """Thread-safe wrapper: one navigation at a time per driver.
 
         Leaf permit FIRST (browser fetches honor the app-wide limit),
-        driver lock second (permit-waiting threads never hold it)."""
+        driver lock second (permit-waiting threads never hold it).
+
+        ``url_check`` (optional ``callable(url) -> bool``; None changes
+        nothing): the URL is checked before the browser navigates and the
+        browser's final URL (``driver.current_url``) is checked after the
+        page has loaded. A browser cannot be stopped between redirect hops,
+        so by the time the final URL is refused the requests to the
+        intermediate and final hosts HAVE ALREADY BEEN MADE; what the check
+        guarantees is that the content of a refused page is discarded
+        (empty text, ``metadata["url_check"] == "refused"``). On success
+        ``PageContent.url`` is the final URL and
+        ``metadata["url_check"] == "applied"``."""
+        if url_check is not None:
+            if not url_check(url):
+                return self._url_check_refused(url, url)
+            with self._leaf_permit():
+                with self._driver_lock:
+                    return self._get_page_content_impl(
+                        url, wait_for_dynamic=wait_for_dynamic,
+                        scroll_to_load=scroll_to_load,
+                        extract_images=extract_images, url_check=url_check, **kwargs)
         with self._leaf_permit():
             with self._driver_lock:
                 return self._get_page_content_impl(
@@ -524,12 +545,20 @@ class SeleniumBrowser(BaseSearchClient):
                     scroll_to_load=scroll_to_load,
                     extract_images=extract_images, **kwargs)
 
+    @staticmethod
+    def _url_check_refused(url: str, refused_url: str) -> PageContent:
+        return PageContent(
+            url=url, title="Error", text_content="",
+            metadata={"error": f"url_check refused: {refused_url}", "url_check": "refused",
+                      "refused_url": refused_url})
+
     def _get_page_content_impl(
         self,
         url: str,
         wait_for_dynamic: bool = True,
         scroll_to_load: bool = True,
         extract_images: Optional[bool] = None,
+        url_check=None,
         **kwargs
     ) -> PageContent:
         """
@@ -563,6 +592,19 @@ class SeleniumBrowser(BaseSearchClient):
                 )
                 time.sleep(2)  # Additional wait for JavaScript
 
+            requested_url = url
+            if url_check is not None:
+                # The navigation (and any redirect) has already happened:
+                # all that can still be done is to throw the page away.
+                final_url = str(getattr(driver, "current_url", "") or url)
+                if not url_check(final_url):
+                    try:
+                        driver.get("about:blank")
+                    except Exception:
+                        pass
+                    return self._url_check_refused(requested_url, final_url)
+                url = final_url
+
             # Scroll to load lazy content
             if scroll_to_load:
                 self._scroll_page(driver)
@@ -592,6 +634,9 @@ class SeleniumBrowser(BaseSearchClient):
             # Extract metadata
             metadata = self._extract_metadata(soup)
             metadata["dynamic_load"] = wait_for_dynamic
+            if url_check is not None:
+                metadata["url_check"] = "applied"
+                metadata["requested_url"] = requested_url
 
             return PageContent(
                 url=url,

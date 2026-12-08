@@ -2,7 +2,7 @@
 HTML renderer: one self-contained page (Chart.js 4.4.1 embedded from
 ``vendor/chart.umd.js``, no network, no LLM-written script) drawing the
 resolved panels with the fixed rules in ``prelude.js`` (and, for the
-stage-1, stage-2 and stage-3 forms, ``prelude_forms.js``).
+stage-1 to stage-4 forms, ``prelude_forms.js``).
 """
 
 from __future__ import annotations
@@ -37,12 +37,19 @@ _STAGE1_FORMS = ("donut", "slope", "ridge", "line_period")
 _STAGE2_FORMS = ("scatter", "heatmap")
 # stage 3: flow is an inline SVG built in the page (two columns of nodes, bands)
 _STAGE3_FORMS = ("flow",)
-_NEW_FORMS = _STAGE1_FORMS + _STAGE2_FORMS + _STAGE3_FORMS
+# stage 4: bubble is a scatter with a third measure as the circle's area, rank
+# a line chart of computed ranks (1 at the top) on the shared period axis
+_STAGE4_FORMS = ("bubble", "rank")
+_NEW_FORMS = _STAGE1_FORMS + _STAGE2_FORMS + _STAGE3_FORMS + _STAGE4_FORMS
 # what the spec decided for a stage-2 panel (passed through to the script)
 _STAGE2_KEYS = {"scatter": ("x_title", "y_title", "x_unit", "y_unit", "x_range", "emphasis"),
                 "heatmap": ("v_range", "diverging", "decimals"),
                 "flow": ("left_totals", "right_totals", "total", "decimals", "emphasis", "part_of")}
+# ... and for a stage-4 panel (a rank series also keeps its ranks)
+_STAGE4_KEYS = {"bubble": _STAGE2_KEYS["scatter"] + ("size_title", "size_unit", "size_range", "size_floor"),
+                "rank": ("n", "decimals")}
 _SCATTER_HEIGHT = 340
+_BUBBLE_HEIGHT = 360
 
 
 def _drawn_form(p: Dict[str, Any]) -> str:
@@ -82,11 +89,25 @@ def panel_html(p: Dict[str, Any]) -> str:
                 + f'<div class="fl" id="fl_{e(str(p["id"]))}"></div>'
                 f'<p class="cap">{e(str(p.get("caption", "")))}</p>'
                 f'<p class="jd">{e(str(p.get("judgment", "")))}</p></section>')
-    if form == "scatter":
+    if form == "rank":
+        # one row per rank; the same numbers as a table for a screen reader
+        # (filled by the script, visually hidden)
+        base = max(280, 34 * len(p.get("series") or []) + 80)
+        h = max(_px(p.get("height"), base), base)
+        return (f'<section class="panel"><p class="lb">{e(str(p.get("title", "")))}</p>'
+                f'<div class="lg" id="lg_{e(str(p["id"]))}"></div>'
+                f'<div style="position:relative;width:100%;height:{h}px">'
+                f'<canvas id="cv_{e(str(p["id"]))}" role="img" aria-label="{e(str(p.get("title", "")))}"></canvas></div>'
+                f'<div id="rt_{e(str(p["id"]))}" style="position:relative"></div>'
+                f'<p class="cap">{e(str(p.get("caption", "")))}</p>'
+                f'<p class="jd">{e(str(p.get("judgment", "")))}</p></section>')
+    if form in ("scatter", "bubble"):
         # the axis titles are text outside the canvas (the y title above the
         # plot at the left, the x title below it at the right, as in the PNG):
         # a long title wraps and is never cut, and keeps its unit
-        h = max(_px(p.get("height"), _SCATTER_HEIGHT), _SCATTER_HEIGHT)
+        # (a bubble's third measure is named in the panel's first note, with the size key)
+        least = _BUBBLE_HEIGHT if form == "bubble" else _SCATTER_HEIGHT
+        h = max(_px(p.get("height"), least), least)
         style = "font-size:12px;line-height:1.4;color:var(--text-secondary);overflow-wrap:anywhere;margin:"
         yt, xt = _axis_title(p.get("y_title"), p.get("y_unit")), _axis_title(p.get("x_title"), p.get("x_unit"))
         return (f'<section class="panel"><p class="lb">{e(str(p.get("title", "")))}</p>'
@@ -153,7 +174,7 @@ def _spec_json_stage1(panels: Sequence[Dict[str, Any]]) -> str:
     for p in panels:
         q = {k: p[k] for k in keep if k in p}
         q["form"] = _drawn_form(p)
-        for k in _STAGE2_KEYS.get(q["form"], ()):
+        for k in _STAGE2_KEYS.get(q["form"], ()) + _STAGE4_KEYS.get(q["form"], ()):
             if k in p:
                 q[k] = p[k]
         series = []
@@ -162,6 +183,8 @@ def _spec_json_stage1(panels: Sequence[Dict[str, Any]]) -> str:
                      forecast=forecast_flags(s, p.get("labels") or []))
             if "direction" in s:
                 t["direction"] = s["direction"]
+            if q["form"] == "rank" and "ranks" in s:
+                t["ranks"] = s["ranks"]
             series.append(t)
         q["series"] = series
         slim.append(q)
@@ -194,7 +217,7 @@ def render_html(panels: Sequence[Dict[str, Any]], kpis: Optional[Sequence[Dict[s
     if not chartjs:
         panels_html = ('<p class="empty">Chart.js が同梱されていないため描画できません'
                        '（deep_research_tool/chartkit/vendor/chart.umd.js）。</p>' + panels_html)
-    # the stage-1, stage-2 and stage-3 forms have their own spec and script, added only when such
+    # the stage-1 to stage-4 forms have their own spec and script, added only when such
     # a panel exists (a page without one is the page it always was)
     old = [p for p in panels if _drawn_form(p) not in _NEW_FORMS]
     new = [p for p in panels if _drawn_form(p) in _NEW_FORMS]

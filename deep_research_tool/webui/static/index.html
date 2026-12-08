@@ -1193,6 +1193,12 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
       </details>
     </div>
 
+    <!-- 芋づる式 (imozuru): both modes; only with Web search and the built-in loop -->
+    <div id="imozuruBox" style="margin-top:10px">
+      <label class="check" style="margin:0"><input type="checkbox" id="imozuru" aria-describedby="imozuruHint"> 芋づる式（imozuru）で原文をたどる</label>
+      <p class="hint" id="imozuruHint">リンク・引用・著者をたどって原文を探し、取得した本文を保存して根拠に加えます。時間と LLM の呼び出しが増えます（既定の上限: 3 周・12 ページ・LLM は約 5 回＋章ごとに最大 2 回）。</p>
+    </div>
+
     <!-- シンプル: 出力形式と言語だけ（ほかは推奨設定） -->
     <div class="grid2" data-simple>
       <div><label id="simpleFormatLabel">出力形式</label>
@@ -2725,6 +2731,10 @@ function collectParams() {
       if (domains.length) params.preferred_domains = domains;
     }
   }
+  // 芋づる式: only where the box is shown (Web search + the built-in loop)
+  // (off = the parameter is not sent at all)
+  if ($('imozuru').checked && imozuruAvailable(params.source_mode, params.research_engine, params.run_mode))
+    params.imozuru = true;
   // an external engine makes its own plan and reads the Web (or the named URLs) only
   if (params.research_engine !== 'builtin') {
     params.plan_review = false;
@@ -3797,6 +3807,37 @@ function renderUrlSources(u) {
     ${failed.length ? `<div class="warn-row"><b>取得できなかった URL:</b> ${failed.map(f => escapeHtml(f.url) + '（' + escapeHtml(f.error || '') + '）').join(' / ')}</div>` : ''}`;
 }
 
+// 芋づる式 (imozuru): the tracer's summary + its files, opened through the
+// output-file route (the server only serves files under the output folder)
+const IMOZURU_FILES = [['map.md', '地図（用語・人・媒体・原文の一覧）'], ['locations.md', '論点ごとの原文の場所'], ['log.md', 'たどった経過']];
+function renderImozuru(s, outputDir) {
+  if (!s || typeof s !== 'object') return '';
+  const num = v => (v === null || v === undefined || v === '' || !isFinite(Number(v))) ? null : Number(v);
+  const count = (label, v, unit) => num(v) === null ? '' : `<span>${label}: <b>${num(v)}</b> ${unit}</span>`;
+  const head = '<label style="margin-top:10px">🍠 芋づる式（imozuru）</label>';
+  if (s.skipped) {
+    return `${head}<div class="warn-row"><b>実行しませんでした:</b> ${escapeHtml(String(s.skipped))}</div>`;
+  }
+  const located = num(s.points_located), total = num(s.points_total);
+  const rows = [
+    s.stop_reason ? `<span style="grid-column:1/-1">止めた理由: <b>${escapeHtml(String(s.stop_reason))}</b></span>` : '',
+    count('周回', s.rounds, '周'),
+    count('保存した原文', s.sources, 'ページ'),
+    total !== null ? `<span>原文の場所が付いた論点: <b style="white-space:nowrap">${located === null ? 0 : located} / ${total}</b></span>` : '',
+    count('検索', s.searches, '回'),
+    count('ページ取得', s.fetches, '回'),
+    count('LLM 呼び出し', s.llm_calls, '回'),
+  ].filter(Boolean);
+  let folder = s.folder ? String(s.folder).replace(/[\\/]+$/, '') : '';
+  // a bare folder name is under the run's output folder
+  if (folder && !/[\\/]/.test(folder) && outputDir) folder = String(outputDir).replace(/[\\/]+$/, '') + '/' + folder;
+  const files = folder ? fileRows(IMOZURU_FILES.map(([name, label]) => ({label, path: folder + '/' + name}))) : '';
+  return `${head}
+    <div class="exec-summary" style="margin-top:4px">${rows.join('') || '<span>—</span>'}</div>
+    ${files}
+    <p class="hint">保存した原文は ${folder ? '<code>' + escapeHtml(folder.split(/[\\/]/).pop()) + '/sources/</code>' : '出力フォルダ'} にあります（取得した本文テキスト）。引用は保存したファイルと機械で照合済みです。</p>`;
+}
+
 function renderEngineSummary(e) {
   if (!e || !e.id) return '';
   const m = e.metrics || {}, ing = e.ingest || {};
@@ -3864,6 +3905,7 @@ function showResults(result, jobId, pinned) {
     ${renderResumePlan(result.resume_plan)}
     ${renderRevision(result.revision)}
     ${renderUrlSources(result.url_sources)}
+    ${renderImozuru(result.imozuru, result.output_dir)}
     ${renderEngineSummary(result.engine)}
     ${renderTimings(result.timings)}
     ${renderConcurrency(result.performance)}
@@ -4320,6 +4362,14 @@ function renderPresetEffects() {
 }
 
 // show only the advanced items that matter for the chosen modes
+// 芋づる式 (imozuru) runs with Web search in the built-in research loop only
+function imozuruAvailable(source, engine, runMode) {
+  source = source || 'web';
+  return source !== 'local' && source !== 'urls'
+    && (engine || 'builtin') === 'builtin' && runMode !== 'verify_only';
+}
+function flagOn(v) { return v === true || v === "true" || v === 1 || v === "1"; }
+
 function applyModeVisibility() {
   const runMode = radioValue('run_mode') || 'research_verify';
   $('verifyOnlyBox').style.display = runMode === 'verify_only' ? 'block' : 'none';
@@ -4359,6 +4409,8 @@ function applyModeVisibility() {
   const urlMode = source === 'urls' || source === 'urls_web';
   $('urlBox').style.display = urlMode ? 'block' : 'none';
   $('preferredDomainsField').style.display = source === 'urls_web' ? '' : 'none';
+  // 芋づる式 needs Web search and the built-in loop (not shown = not sent)
+  $('imozuruBox').style.display = imozuruAvailable(source, engine, simple ? 'research_verify' : runMode) ? '' : 'none';
   // Web からの収集の設定は Web 検索を行うモードだけ（指定 URL のみ＝検索なし）
   const web = source !== 'local' && source !== 'urls';
   // the crawl mode is the built-in loop's: an external engine crawls by itself
@@ -4474,6 +4526,8 @@ function updateSummaryStrip() {
     items.push(['指定URL', `${n}件${$('url_crawl_depth').checked ? '＋サイト内リンク' : ''}`]);
     if (source === 'urls_web' && $('preferred_domains').value.trim()) items.push(['優先サイト', $('preferred_domains').value.trim()]);
   }
+  if ($('imozuru').checked && imozuruAvailable(source, radioValue('research_engine'), radioValue('run_mode')))
+    items.push(['芋づる式', 'ON（原文をたどる）']);
   items.push(['再利用', $('cache_reuse').checked ? ($('refresh_fetched').checked ? 'ON（鮮度優先で更新確認）' : 'ON') : 'OFF']);
   items.push(['計画確認', $('plan_review').checked ? ($('plan_review_mode').value === 'auto60' ? '60秒で自動開始' : '操作を待つ') : 'なし']);
   const engine = radioValue('research_engine') || 'builtin';
@@ -4734,7 +4788,7 @@ function renderHistory(records) {
     const canReout = !!saved.session;
     return `<div class="hist-row" data-job="${escapeHtml(r.job_id)}">
       <div class="q">${escapeHtml(r.query || '(無題)')}</div>
-      <div class="meta">${HIST_STATE[r.state] || escapeHtml(r.state || '')} ・ ${fmtDate(r.started_at || r.created_at)} ・ ${fmtSec(r.elapsed_seconds)}${uiModeBadge(ps.auto_research ? 'auto' : ps.ui_mode)}
+      <div class="meta">${HIST_STATE[r.state] || escapeHtml(r.state || '')} ・ ${fmtDate(r.started_at || r.created_at)} ・ ${fmtSec(r.elapsed_seconds)}${uiModeBadge(ps.auto_research ? 'auto' : ps.ui_mode)}${imozuruBadge(ps, res)}
         ${ps.parent_job_id ? `<div style="margin-top:2px">↳ フィードバック再調査（元: ${escapeHtml((records.find(x => x.job_id === ps.parent_job_id) || {}).query || ps.parent_job_id)}${res.revision ? '・' + escapeHtml(res.revision.mode_label || res.revision.mode) : ''}）</div>` : ''}
         ${axes.verification ? '<div>' + statusBadges(axes, res) + '</div>' : ''}</div>
       ${historyParams(ps, res)}
@@ -4997,7 +5051,7 @@ const FORM_TEXT_IDS = ['requirements', 'language', 'output_format', 'iterations'
   'hard_max_body_chars', 'length_tolerance', 'provider', 'model', 'plan_review_mode',
   'temperature', 'max_tokens', 'max_results', 'target_pages', 'search_region',
   ...Object.keys(VERIFY_FIELDS)];
-const FORM_CHECK_IDS = ['url_crawl_depth', 'cache_reuse', 'refresh_fetched', 'waf_mitigation', 'auto_figures',
+const FORM_CHECK_IDS = ['url_crawl_depth', 'imozuru', 'cache_reuse', 'refresh_fetched', 'waf_mitigation', 'auto_figures',
   'v2_enable_polish', 'live_report_word', 'plan_review', 'verification_cache_enabled',
   'include_toc', 'include_citations', 'include_images'];
 const FORM_RADIOS = ['run_mode', 'research_engine', 'source_mode', 'deliverable', 'research_preset', 'crawl_mode', 'verification_profile'];
@@ -5091,6 +5145,7 @@ function applyParamsToForm(params, query) {
     else el.value = String(v);
   });
   if (p.plan_review_timeout !== undefined) $('plan_review_mode').value = Number(p.plan_review_timeout) > 0 ? 'auto60' : 'explicit';
+  $('imozuru').checked = flagOn(p.imozuru);      // not recorded = the run did not use it
   if (Array.isArray(p.local_documents)) {
     // server-side paths only: browser uploads are NOT re-attached
     $('local_documents').value = p.local_documents.filter(x => !/[\\/]uploads[\\/]/.test(x)).join('\n');
@@ -5187,6 +5242,7 @@ function simpleParams() {
     const docs = uploadedDocs.filter(d => d.readable).map(d => d.path);
     if (docs.length) p.local_documents = docs;
   }
+  if ($('imozuru').checked && imozuruAvailable(source, 'builtin', 'research_verify')) p.imozuru = true;
   return onlySimpleKeys(p);
 }
 
@@ -5228,6 +5284,10 @@ function renderSimpleSummary() {
   if (source === 'local' || source === 'hybrid') runItems.push(`ファイル ${b(uploadedDocs.filter(x => x.readable).length + '件')}`);
   if (source === 'urls' || source === 'urls_web') {
     runItems.push(`URL ${b($('source_urls').value.split('\n').map(s => s.trim()).filter(Boolean).length + '件')}`);
+  }
+  if ($('imozuru').checked && imozuruAvailable(source, 'builtin', 'research_verify')) {
+    runItems.push(`芋づる式 ${b('ON')}`);
+    detail.push('芋づる式（imozuru）: リンク・引用・著者をたどって原文を保存（最大 3 周・12 ページ）');
   }
   el.innerHTML = `<div class="simple-rec" title="${escapeHtml(detail.join('\n'))}">`
     + `<span>推奨設定（${kind === 'local' ? 'ローカルLLM' : 'クラウドAPI'}）: ${recItems.join('・')}</span>`
@@ -5293,6 +5353,13 @@ function uiModeBadge(mode) {
   return '';
 }
 
+// the history: a run that traced the originals (芋づる式)
+function imozuruBadge(ps, res) {
+  const s = (res || {}).imozuru;
+  const used = s && typeof s === 'object' ? !s.skipped : flagOn((ps || {}).imozuru);
+  return used ? ' ・ <span class="mode-badge" title="芋づる式（imozuru）で原文をたどった調査">芋づる式</span>' : '';
+}
+
 // 条件を複製 in the simple mode: only what this mode shows
 function applyParamsToSimple(p, query) {
   p = p || {};
@@ -5302,6 +5369,7 @@ function applyParamsToSimple(p, query) {
   if (p.url_crawl_depth !== undefined && p.url_crawl_depth !== null)
     $('url_crawl_depth').checked = p.url_crawl_depth === true || Number(p.url_crawl_depth) > 0;
   if (Array.isArray(p.preferred_domains)) $('preferred_domains').value = p.preferred_domains.join(', ');
+  $('imozuru').checked = flagOn(p.imozuru);      // not recorded = the run did not use it
   if (Object.prototype.hasOwnProperty.call(SIMPLE_FORMAT_LABELS, p.output_format)) setRadio('simple_output_format', p.output_format);
   if (p.language === 'ja' || p.language === 'en') setRadio('simple_language', p.language);
   applyModeVisibility(); updateSummaryStrip(); renderDelegationNotice();
@@ -5313,7 +5381,7 @@ function applyParamsToSimple(p, query) {
 let INITIAL_FORM = null;            // formSnapshot() when the page opened
 let proUndoSnapshot = null;
 // shared by both modes (the simple mode shows them): never reset
-const SHARED_FORM = {text: ['source_urls', 'preferred_domains', 'provider'], check: ['url_crawl_depth'], radio: ['source_mode']};
+const SHARED_FORM = {text: ['source_urls', 'preferred_domains', 'provider'], check: ['url_crawl_depth', 'imozuru'], radio: ['source_mode']};
 
 // the pro values the switch replaces: the form, and the ⚙設定 → 機能 boxes
 // the time preset / run mode also set (DeepThink, 検証)

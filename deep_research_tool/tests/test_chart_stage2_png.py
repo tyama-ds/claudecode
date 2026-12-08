@@ -984,4 +984,4 @@ class TestOtherFormsUntouched:
         old, _stage1 = _other_panels()
         for style in ("classic", "enhanced"):
             with pytest.raises(ValueError, match="描画できません"):
-                render_png(dict(old[0], form="bubble"), tmp_path / "x.png", style=style)
+                render_png(dict(old[0], form="sankey"), tmp_path / "x.png", style=style)

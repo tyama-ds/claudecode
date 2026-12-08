@@ -184,6 +184,33 @@ class ResearchSession:
             not self.completed_sections
 
 
+class _ImozuruSearch:
+    """The search client as the 芋づる式 tracer sees it: this run's
+    cached client (same cache, same calls)."""
+
+    def __init__(self, client):
+        self._client = client
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    def search(self, *args, **kwargs):
+        return self._client.search(*args, **kwargs)
+
+    def get_page_content(self, url):
+        return self._client.get_page_content(url)
+
+
+class _ImozuruGuardedSearch(_ImozuruSearch):
+    """The same, for a client whose ``get_page_content`` takes
+    ``url_check`` (every redirect hop is checked by the client)."""
+
+    def get_page_content(self, url, url_check=None):
+        if url_check is None:
+            return self._client.get_page_content(url)
+        return self._client.get_page_content(url, url_check=url_check)
+
+
 class Researcher:
     """
     Main research orchestrator.
@@ -532,6 +559,168 @@ class Researcher:
         # earlier research handed in as documents (feedback re-research):
         # registered in the local store at the start of a run / resume
         self.reference_documents = list(reference_documents or [])
+        # 芋づる式 (imozuru): optional pre-pass between the plan and the
+        # section loop. Both None = off (nothing of it runs, nothing is
+        # imported). ``imozuru`` is any object with run(query,
+        # requirements, plan) / documents() / summary();
+        # ``imozuru_factory(out_dir)`` builds one once the session id (and
+        # so the folder) is known; ``imozuru_loader(out_dir)`` reloads a
+        # finished run on resume (default: ImozuruTracer.load).
+        self.imozuru = None
+        self.imozuru_factory: Optional[Callable[[Path], Any]] = None
+        self.imozuru_loader: Optional[Callable[[Path], Any]] = None
+        self.imozuru_chunks_per_section = 2
+        # what the pre-pass reported (tracer summary, or {"skipped": ...})
+        self.imozuru_summary: Optional[Dict[str, Any]] = None
+        # the saved originals live in a store of their own, so the user's
+        # documents (files / named URLs / references) are retrieved exactly
+        # as without the pre-pass; created when the first original arrives
+        self.imozuru_store: Optional[LocalDocumentStore] = None
+        # sections that already received their originals (once per
+        # section: gap-fill rounds never add more)
+        self._imozuru_served: set = set()
+
+    # ------------------------------------------------------------------
+    # 芋づる式 (imozuru) pre-pass
+    # ------------------------------------------------------------------
+
+    def _imozuru_enabled(self) -> bool:
+        return self.imozuru is not None or self.imozuru_factory is not None
+
+    def _imozuru_search(self):
+        """The search client handed to the tracer: this run's cached
+        client, exposing ``get_page_content(url, url_check=None)`` only
+        when the wrapped client itself takes that keyword."""
+        inner = getattr(self.search, "_client", self.search)
+        try:
+            import inspect
+            guarded = "url_check" in inspect.signature(inner.get_page_content).parameters
+        except (TypeError, ValueError, AttributeError):
+            guarded = False
+        return (_ImozuruGuardedSearch if guarded else _ImozuruSearch)(self.search)
+
+    def _imozuru_dir(self) -> Path:
+        """Folder of this session's pre-pass (created by the tracer)."""
+        return self.output_dir / f"imozuru_{self.session.session_id}"
+
+    def _load_imozuru(self, out_dir: Path):
+        """A FINISHED pre-pass reloaded from its folder (no network / LLM),
+        or None when there is none to reuse."""
+        try:
+            if self.imozuru_loader is not None:
+                return self.imozuru_loader(out_dir)
+            if not out_dir.is_dir():
+                return None
+            from .imozuru import ImozuruTracer
+            return ImozuruTracer.load(out_dir)
+        except Exception as e:
+            print(f"[Imozuru] could not reload {out_dir}: {e}")
+            return None
+
+    def _imozuru_progress(self, message: Any = "", *_args, **_kwargs) -> None:
+        """Tracer notes on the bar (the pre-pass sits at the end of the
+        plan slice, so the bar does not move)."""
+        text = str(message)
+        if not text.startswith("芋づる式"):
+            text = f"芋づる式: {text}"
+        self._report_progress(text, 10)
+
+    def _imozuru_skipped(self, message: str) -> None:
+        ResearchWarnings.get_instance().add(
+            ResearchWarnings.LOW, "Imozuru", message)
+        self.imozuru_summary = {"skipped": message}
+        self._report_progress(message, 10)
+
+    def _run_imozuru(self, resume: bool = False, allow_run: bool = True) -> None:
+        """Run (or, on resume, reload) the 芋づる式 pre-pass and register
+        the saved originals in the local store, so the sections retrieve
+        them like any other document. A failure or a skip is a LOW
+        warning; only a cancel propagates — the research never aborts
+        because of the pre-pass."""
+        out_dir = self._imozuru_dir()
+        self.imozuru_store = None
+        self._imozuru_served = set()
+        try:
+            self._check_cancel()
+            tracer = self._load_imozuru(out_dir) if resume else None
+            if tracer is not None and allow_run:
+                # a pre-pass the user cancelled is not a finished one
+                try:
+                    if (tracer.summary() or {}).get("stop_code") == "cancelled":
+                        tracer = None
+                except Exception:
+                    tracer = None
+            if tracer is not None:
+                self._report_progress(
+                    "芋づる式: 保存済みの原文を再利用します", 10)
+            elif not allow_run:
+                return
+            else:
+                tracer = self.imozuru
+                if tracer is None:
+                    tracer = self.imozuru_factory(out_dir)
+                self._report_progress("芋づる式: 原文をたどっています...", 10)
+                tracer.run(self.session.query, self.session.requirements,
+                           self.session.research_plan)
+                # a cancel requested while the tracer worked stops the
+                # run here, before any section starts
+                self._check_cancel()
+            self.imozuru = tracer
+            documents = list(tracer.documents() or [])
+            summary = dict(tracer.summary() or {})
+        except RunCancelled:
+            raise
+        except Exception as e:
+            print(f"[Imozuru] failed: {e}")
+            self._imozuru_skipped(
+                f"芋づる式の実行に失敗したため、通常の調査だけで続行します（{str(e)[:200]}）")
+            return
+
+        added = 0
+        store = LocalDocumentStore()
+        for doc in documents:
+            text = str(doc.get("text") or "")
+            if not text.strip():
+                continue
+            url = str(doc.get("url") or "")
+            before = store.document_count
+            store.add_document(
+                title=str(doc.get("title") or url or doc.get("file") or ""),
+                content=text,
+                path=str(doc.get("file") or ""),
+                metadata={"source": "imozuru", "source_url": url,
+                          "imozuru_file": str(doc.get("file") or "")},
+            )
+            added += max(0, store.document_count - before)
+        self.imozuru_store = store if added else None
+        self._imozuru_served = set()
+        self.imozuru_summary = summary
+        if summary.get("skipped"):
+            ResearchWarnings.get_instance().add(
+                ResearchWarnings.LOW, "Imozuru", str(summary["skipped"]))
+        print(f"[Imozuru] {added} saved original(s) registered for the sections "
+              f"(stop: {summary.get('stop_reason', '')})")
+        self._report_progress(
+            f"芋づる式: 原文 {added} 件を章の資料に加えました", 10)
+
+    def _imozuru_has_documents(self) -> bool:
+        store = self.imozuru_store
+        return store is not None and not store.is_empty()
+
+    def _imozuru_chunks(self, section: TableOfContentsItem, query_text: str,
+                        keywords: List[str]) -> list:
+        """At most ``imozuru_chunks_per_section`` chunks of the saved
+        originals, ONCE per section (the first retrieval): a gap-fill
+        round gets none, so the extra extraction calls per section never
+        exceed that number."""
+        if not self._imozuru_has_documents() or section.section in self._imozuru_served:
+            return []
+        self._imozuru_served.add(section.section)
+        return self.imozuru_store.search(
+            query=query_text,
+            top_k=max(1, int(self.imozuru_chunks_per_section or 1)),
+            keywords=keywords,
+        )
 
     def _extra_source_documents(self) -> List[Dict[str, Any]]:
         """Documents beyond the user's files: the 指定 URL pages (fetched
@@ -716,6 +905,10 @@ class Researcher:
                 except Exception as e:
                     print(f"[PlanReview] Review step failed ({e}); "
                           f"continuing with the generated plan")
+
+            # Phase 1.7: 芋づる式 (imozuru) pre-pass — off unless attached
+            if self._imozuru_enabled():
+                self._run_imozuru()
 
             # Phase 2: Research Loop
             self.session.state = ResearchState.RESEARCHING
@@ -939,7 +1132,8 @@ class Researcher:
         # Local document retrieval (local / hybrid / 指定 URL source modes,
         # and reference research registered for a revision)
         local_parts: List[ExtractedContent] = []
-        if self.source_mode.uses_local_store or not self.local_store.is_empty():
+        if self.source_mode.uses_local_store or not self.local_store.is_empty() \
+                or self._imozuru_has_documents():
             local_parts = self._collect_local_parts(section, section_queries)
 
         if not self.source_mode.uses_web_search:
@@ -1640,7 +1834,7 @@ class Researcher:
         Chunks are keyword-retrieved, then LLM-extracted like web pages so
         they flow through the same relevance/importance pipeline.
         """
-        if self.local_store.is_empty():
+        if self.local_store.is_empty() and not self._imozuru_has_documents():
             return []
 
         queries = queries_override or available_queries[:self.max_queries_per_iteration]
@@ -1651,16 +1845,26 @@ class Researcher:
             f"{section.title} {section.description}"
         )
 
-        chunks = self.local_store.search(
-            query=query_text,
-            top_k=max(self.max_pages_per_query * 2, 4),
-            keywords=keywords,
-        )
-        if not chunks:
-            print(f"[LocalStore] No relevant chunks for section {section.section}")
+        chunks = []
+        if not self.local_store.is_empty():
+            chunks = self.local_store.search(
+                query=query_text,
+                top_k=max(self.max_pages_per_query * 2, 4),
+                keywords=keywords,
+            )
+            if not chunks:
+                print(f"[LocalStore] No relevant chunks for section {section.section}")
+        # 芋づる式: the saved originals come AFTER the user's documents and
+        # from their own store — they never take a user chunk's place
+        imozuru_chunks = self._imozuru_chunks(section, query_text, keywords)
+        if imozuru_chunks:
+            print(f"[Imozuru] Section {section.section}: "
+                  f"{len(imozuru_chunks)} chunk(s) of saved originals")
+        if not chunks and not imozuru_chunks:
             return []
-
-        print(f"[LocalStore] Section {section.section}: {len(chunks)} candidate chunks")
+        if chunks:
+            print(f"[LocalStore] Section {section.section}: {len(chunks)} candidate chunks")
+        chunks = list(chunks) + list(imozuru_chunks)
 
         parts: List[ExtractedContent] = []
 
@@ -1691,6 +1895,9 @@ class Researcher:
                 from_url = origin == "url"
                 from_ref = origin == "reference"
                 from_ext = origin == "external"
+                # an original saved by the 芋づる式 pre-pass: a Web page,
+                # cited by its own URL and title
+                from_imo = origin == "imozuru"
                 if from_url or from_ref or from_ext:
                     # a page the user named (ranked ahead of search results,
                     # see _score_importance), one an earlier research read
@@ -1704,15 +1911,17 @@ class Researcher:
                     title=chunk.doc_title,
                     content_excerpt=extracted.processed_content[:500],
                     extracted_text=chunk.content,
-                    evidence_type=(EvidenceType.WEB_PAGE if (from_url or from_ref)
+                    evidence_type=(EvidenceType.WEB_PAGE if (from_url or from_ref or from_imo)
                                    else EvidenceType.USER_PROVIDED),
                     search_query=("source_urls" if from_url else
                                   "reference_research" if from_ref else
-                                  "external_report" if from_ext else "local_documents"),
+                                  "external_report" if from_ext else
+                                  "imozuru" if from_imo else "local_documents"),
                     section_reference=section.section,
                     relevance_score=extracted.relevance_score,
                     access_method=("url" if from_url else "reference" if from_ref else
-                                   "external" if from_ext else "local"),
+                                   "external" if from_ext else
+                                   "imozuru" if from_imo else "local"),
                     metadata={**chunk_meta,
                               'source_spans': extracted.metadata.get('source_spans', []),
                               'document_path': chunk.doc_path,
@@ -2314,6 +2523,13 @@ Return as JSON:
                     self.local_store.add_document(
                         title=doc.get("title", ""), content=doc.get("content", ""),
                         path=str(doc.get("path", "")), metadata=doc.get("metadata", {}))
+                # 芋づる式: a finished pre-pass is reloaded from its folder
+                # (no network / LLM), an unfinished one runs again; a
+                # feedback revision (a session with a parent) never runs it
+                if self._imozuru_enabled() and self.session.research_plan is not None \
+                        and "parent_session_id" not in (self.session.run_config or {}):
+                    self._run_imozuru(
+                        resume=True, allow_run=bool(self.resume_plan["to_process"]))
                 self._conduct_research_loop()
                 self._synthesize_findings()
                 self.session.state = ResearchState.COMPLETED
@@ -2342,6 +2558,10 @@ Return as JSON:
                 "reused": [s.section for s in sections],
                 "to_process": [],
             }
+            # 芋づる式: only its summary is restored (nothing to research)
+            if self._imozuru_enabled() \
+                    and "parent_session_id" not in (self.session.run_config or {}):
+                self._run_imozuru(resume=True, allow_run=False)
 
         return self.session
 
