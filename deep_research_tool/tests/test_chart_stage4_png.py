@@ -988,7 +988,7 @@ class TestRefusal:
 
     def test_the_form_tuples(self):
         assert RP._STAGE4_FORMS == ("bubble", "rank")
-        assert RP._NEW_FORMS == RP._STAGE1_FORMS + RP._STAGE2_FORMS + RP._STAGE3_FORMS + RP._STAGE4_FORMS
+        assert RP._NEW_FORMS[:9] == RP._STAGE1_FORMS + RP._STAGE2_FORMS + RP._STAGE3_FORMS + RP._STAGE4_FORMS   # (stage 4b adds its own)
         assert RP._DRAWN_FORMS == ("bar", "hbar", "stacked_bar", "stacked_hbar", "line_xy")
 
     @pytest.mark.parametrize("form,change", [
@@ -1076,7 +1076,7 @@ class TestOtherFormsUntouched:
         for name in ("_draw_bubble", "_draw_rank", "_bubble_radius_px", "_bubble_floor", "_amount", "_text_tone"):
             monkeypatch.setattr(RP, name, boom)
         old, new = _other_panels()
-        assert {p["form"] for p in old + new} == set(RP._DRAWN_FORMS + RP._NEW_FORMS) - set(RP._STAGE4_FORMS)
+        assert {p["form"] for p in old + new} == set(RP._DRAWN_FORMS + RP._NEW_FORMS[:9]) - set(RP._STAGE4_FORMS)
         for panel in old + new:
             for style in (("classic", "enhanced") if panel in old else ("enhanced",)):
                 qa = {}

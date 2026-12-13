@@ -126,7 +126,9 @@ def census_stage1(data: Dict[str, Any]) -> Dict[str, int]:
     of one year; heatmap: sets of 4-12 series; flow: published
     breakdowns of one metric by region or segment; bubble: scatter pairs
     that have a third series for the circle's area; rank: sets of 3-8
-    series whose order changes). Needs a catalog written
+    series whose order changes; area: one entity's breakdowns over
+    time; spread: series with a value that several sources state for
+    the same item). Needs a catalog written
     with the new forms on (it carries the metric keys); the chart step
     writes the same counts to chart_yield.json as ``candidates``. The
     loose 'scatter' / 'heatmap' shapes of ``census_chapter`` are the

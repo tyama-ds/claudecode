@@ -304,7 +304,7 @@ class TestPage:
 
     def test_the_form_lists(self):
         assert RH._STAGE4_FORMS == ("bubble", "rank")
-        assert RH._NEW_FORMS == RH._STAGE1_FORMS + RH._STAGE2_FORMS + RH._STAGE3_FORMS + RH._STAGE4_FORMS
+        assert RH._NEW_FORMS[:9] == RH._STAGE1_FORMS + RH._STAGE2_FORMS + RH._STAGE3_FORMS + RH._STAGE4_FORMS   # (stage 5 adds its own after them)
         assert RH._STAGE1_FORMS == ("donut", "slope", "ridge", "line_period")
         assert RH._STAGE2_FORMS == ("scatter", "heatmap") and RH._STAGE3_FORMS == ("flow",)
 

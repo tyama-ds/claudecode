@@ -354,10 +354,12 @@ class TestHints:
     def test_candidate_counts(self):
         d = self._d()
         assert forms.candidate_counts(d) == {"donut": 1, "slope": 0, "line_period": 0, "ridge": 1,
-                                             "scatter": 3, "heatmap": 1, "flow": 0, "bubble": 2, "rank": 0}
+                                             "scatter": 3, "heatmap": 1, "flow": 0, "bubble": 2, "rank": 0,
+                                             "area": 0, "spread": 0}
         assert chart_census.census_stage1(d) == forms.candidate_counts(d)
         assert list(forms.candidate_counts({})) == list(NEW_FORMS[:2]) + ["line_period", "ridge", "scatter",
-                                                                         "heatmap", "flow", "bubble", "rank"]
+                                                                         "heatmap", "flow", "bubble", "rank",
+                                                                         "area", "spread"]
         # the older, loose census is as it was
         assert set(chart_census.census_chapter(d)) == set(chart_census.SHAPES)
         assert chart_census.SHAPES == ("donut", "donut_part", "ridge", "slope", "quarterly", "scatter", "heatmap")
@@ -829,7 +831,7 @@ class TestPrompt:
     def test_forms_per_style(self):
         assert STAGE2_FORMS == ("scatter", "heatmap") == forms.STAGE2_FORMS
         assert STAGE1_FORMS == ("donut", "slope", "ridge", "line_period")
-        assert NEW_FORMS == forms.NEW_FORMS == STAGE1_FORMS + STAGE2_FORMS + forms.STAGE3_FORMS + forms.STAGE4_FORMS
+        assert NEW_FORMS == forms.NEW_FORMS == STAGE1_FORMS + STAGE2_FORMS + forms.STAGE3_FORMS + forms.STAGE4_FORMS + forms.STAGE5_FORMS
         assert spec.FORMS == FIVE == spec.FORMS_BY_STYLE["classic"]
         assert spec.FORMS_BY_STYLE == {"classic": FIVE, "enhanced": FIVE + NEW_FORMS}
         assert spec.forms_for("enhanced", new_forms=True) == FIVE + NEW_FORMS
@@ -1005,7 +1007,7 @@ class TestPipeline:
         ch = y["chapters"]["1"]
         assert ch["candidates"] == chart_census.census_stage1(data) == forms.candidate_counts(data) == \
             {"donut": 0, "slope": 0, "line_period": 0, "ridge": 1, "scatter": 1, "heatmap": 1, "flow": 0,
-             "bubble": 0, "rank": 0}
+             "bubble": 0, "rank": 0, "area": 0, "spread": 0}
         assert ch["proposed"] == 5 and ch["valid"] == 4
         got = {p["id"]: (p["form"], p["form_requested"], p["form_reason"]) for p in ch["panels"]}
         assert got == {"s1_sc": ("scatter", "bar", "two_measures"), "s1_hm": ("heatmap", "line_xy", "many_series"),
