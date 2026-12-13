@@ -821,6 +821,25 @@ const areaLabels = { id: 'area', afterDatasetsDraw(c) {
   c.$area = out;
   fullNames(c, short);
 }};
+// the period ticks the axis has room for at its real width: the first and the
+// last period always, between them every k-th from the first (k as small as
+// the widths of the texts allow, at most 8 or so); a tick that would touch the
+// last one is left out. Texts never touch: AREA_TICK_GAP px stay between them.
+const AREA_TICK_GAP = 6;
+function areaTicks(axis, xs, text) {
+  const n = xs.length, g = axis.ctx, w = axis.width, span = axis.max - axis.min;
+  if (n < 2 || !g || !g.measureText || !(w > 0) || !(span > 0)) return;
+  g.save(); g.font = Chart.defaults.font.size + 'px ' + Chart.defaults.font.family;
+  const half = xs.map(v => g.measureText(String(text(v))).width / 2); g.restore();
+  const at = (j) => (xs[j] - axis.min) / span * w, free = (i, j) => at(j) - half[j] - at(i) - half[i] >= AREA_TICK_GAP;
+  for (let k = Math.ceil(n / 8); k < n; k++) {
+    const idx = []; for (let j = 0; j < n - 1; j += k) idx.push(j);
+    while (idx.length > 1 && !free(idx[idx.length - 1], n - 1)) idx.pop();
+    idx.push(n - 1);
+    if (idx.every((j, m) => !m || free(idx[m - 1], j))) { axis.ticks = idx.map(j => ({ value: xs[j] })); return; }
+  }
+  axis.ticks = [{ value: xs[0] }];                         // (not even two fit: the first period)
+}
 // the same numbers as text for a screen reader: every value and every total
 function areaTable(p) {
   const text = (v) => fixedText(v, p.decimals), head = (p.part_of == null ? '' : String(p.part_of)) + (p.unit ? '（' + p.unit + '）' : '');
@@ -839,8 +858,30 @@ function areaTable(p) {
 // only joins the row's lowest and highest dot. The dot of the value the report
 // uses has a ring; a value that is not 公表, or a forecast, is hollow. Dots
 // that would sit on each other are set apart vertically inside the row (never
-// sideways: x is the value).
-const SPREAD_R = 5, SPREAD_RING = 3.5, SPREAD_NEAR = 8;
+// sideways: x is the value), by the lane rule of the PNG; the row is as tall
+// as its lanes need, and the canvas as tall as its rows.
+const SPREAD_R = 5, SPREAD_RING = 3.5, SPREAD_GAP = 1.5, SPREAD_ROW = 54, SPREAD_HEAD = 18, SPREAD_TEXT = 13;
+// the px around a dot's centre that it covers (the ring, for the chosen one)
+const spreadRad = (q) => SPREAD_R + 1 + (q.chosen ? SPREAD_RING : 0);
+// one row: how far each dot is moved up (+) or down (-) from the row's line,
+// in px, so that no two dots overlap. The chosen dot (first) stays on the
+// line; the others take the nearest free height, above before below, in the
+// order of the sources — the lowest and the highest dot last, so that they
+// end up on the outside of a pile, where their numbers have room.
+function spreadLanes(xs, radii, first) {
+  const lo = Math.min(...xs), hi = Math.max(...xs), rest = xs.map((_, i) => i).filter(i => i !== first);
+  const ends = rest.filter(i => xs[i] === lo || xs[i] === hi);
+  const order = (first == null ? [] : [first]).concat(rest.filter(i => !ends.includes(i)), ends), out = xs.map(() => 0), done = [];
+  order.forEach(i => {
+    const free = (off) => done.every(j => Math.hypot(xs[i] - xs[j], off - out[j]) >= radii[i] + radii[j] + SPREAD_GAP);
+    for (let step = 0; step < 400; step++) {
+      const off = step === 0 || free(step) ? step : -step;
+      if (free(off)) { out[i] = off; break; }
+    }
+    done.push(i);
+  });
+  return out;
+}
 // the room beside the plot: the row names at the left (above the rows on a
 // narrow chart), and on both sides a value label's width
 function spreadSide(c) {
@@ -852,44 +893,84 @@ function spreadSide(c) {
   x.restore();
   return { above, vw, nameW, left: (above ? 0 : nameW + 10) + vw + 16, right: vw + 16 };
 }
+// the rows at the plot's width: every dot's lane, every row's band (a narrow
+// chart: the name's line on top of it) and the height the canvas needs
+function spreadRows(c) {
+  const sx = c.scales.x, sy = c.scales.y, d = c.data.$spread, head = spreadSide(c).above ? SPREAD_HEAD : 0;
+  const rows = d.names.map((_, i) => {
+    const dots = []; c.data.datasets.forEach(ds => ds.data.forEach(q => { if (q.row === i) dots.push(q); }));
+    dots.sort((p, q) => p.k - q.k);
+    const rad = dots.map(spreadRad), first = dots.findIndex(q => q.chosen);
+    const offs = spreadLanes(dots.map(q => sx.getPixelForValue(q.x)), rad, first < 0 ? null : first);
+    // (a number has room above and below the outermost dot)
+    const reach = Math.max(0, ...offs.map((off, j) => Math.abs(off) + rad[j]));
+    return { dots, offs, h: head + 2 * Math.max(SPREAD_ROW / 2, reach + SPREAD_TEXT + 4) };
+  });
+  const total = rows.reduce((t, r) => t + r.h, 0), plot = sy.bottom - sy.top, f = plot > 0 ? plot / total : 1;
+  let top = sy.top;
+  rows.forEach(r => { const h = r.h * f;
+    Object.assign(r, { top, bottom: top + h, cy: top + head + (h - head) / 2 }); top += h;
+    // (the y scale only carries the pixel: the dot stands on its lane, the lane's px from the row's line)
+    r.dots.forEach((q, j) => { q.dy = -r.offs[j]; q.y = sy.getValueForPixel(r.cy + q.dy); }); });
+  return { head, rows: rows.map(r => ({ top: r.top, bottom: r.bottom, cy: r.cy })), need: Math.ceil(total + c.height - plot) };
+}
 function spreadLayout(c) {
-  const x = c.ctx, a = c.chartArea, d = c.data.$spread, side = spreadSide(c), sy = c.scales.y;
-  const rowH = (sy.bottom - sy.top) / d.names.length, out = { above: side.above, names: [], labels: [], dots: [], lines: [], short: false };
+  const x = c.ctx, a = c.chartArea, d = c.data.$spread, side = spreadSide(c), R = c.$rows;
+  const out = { above: side.above, rows: R.rows, names: [], labels: [], dots: [], lines: [], short: false };
   c.data.datasets.forEach((ds, k) => c.getDatasetMeta(k).data.forEach((el, j) => { const q = ds.data[j], pt = el.getProps(['x', 'y'], true);
     out.dots.push({ row: q.row, k, v: q.x, x: pt.x, y: pt.y, dy: q.dy, chosen: q.chosen, open: q.open, text: q.text, color: ds.borderColor,
-      rad: SPREAD_R + 1 + (q.chosen ? SPREAD_RING : 0) }); }));
+      rad: spreadRad(q) }); }));
   const hit = (b, o) => b.l < o.r + 2 && o.l < b.r + 2 && b.t < o.b + 1 && o.t < b.b + 1;
+  // (how far a box is from a dot's centre)
+  const far = (b, q) => Math.hypot(Math.max(b.l - q.x, 0, q.x - b.r), Math.max(b.t - q.y, 0, q.y - b.b));
+  const least = a.left - side.vw - 14, most = c.width - 2, th = SPREAD_TEXT;
   x.save();
   d.names.forEach((name, i) => {
-    const cy = sy.getPixelForValue(i), row = out.dots.filter(q => q.row === i).sort((p, q) => (p.v - q.v) || (p.k - q.k));
+    const r = R.rows[i], cy = r.cy, row = out.dots.filter(q => q.row === i).sort((p, q) => (p.v - q.v) || (p.k - q.k));
     x.font = '12px sans-serif';
-    const t = cut(x, name, '', side.above ? c.width - 4 : side.nameW), nw = x.measureText(t).width, ny = side.above ? cy - 23 : cy;
+    const t = cut(x, name, '', side.above ? c.width - 4 : side.nameW), nw = x.measureText(t).width, ny = side.above ? r.top + 9 : cy;
     if (t !== name) out.short = true;
     out.names.push({ i, name, text: t, box: { l: 2, r: 2 + nw, t: ny - 7, b: ny + 7 } });
     if (!row.length) return;
-    const lo = row[0], hi = row[row.length - 1];
+    const lo = row[0], hi = row[row.length - 1], band = [r.top + (side.above ? R.head : 1), r.bottom - 1];
     if (row.length > 1) out.lines.push({ row: i, x0: lo.x, x1: hi.x, y: cy });
-    const taken = row.map(q => ({ l: q.x - q.rad, r: q.x + q.rad, t: q.y - q.rad, b: q.y + q.rad })).concat([out.names[i].box]);
+    const taken = [out.names[i].box].concat(lo.v !== hi.v ? [{ l: lo.x, r: hi.x, t: cy - 1, b: cy + 1 }] : []);
     x.font = '11px sans-serif';
-    const put = (q, kind, l, y) => { const box = { l, r: l + x.measureText(q.text).width, t: y - 6.5, b: y + 6.5 };
-      out.labels.push({ row: i, k: q.k, kind, text: q.text, box }); taken.push(box); };
-    // (a label starts beyond every dot that stands at its height)
-    const beside = (y, right) => row.filter(q => Math.abs(q.y - y) < q.rad + 7.5).map(q => right ? q.x + q.rad : q.x - q.rad);
-    // (sources that say the same share one label, at the middle of their dots)
-    const mean = (q) => { const ys = row.filter(o => o.v === q.v).map(o => o.y); return ys.reduce((t, y) => t + y, 0) / ys.length; };
-    if (row.length > 1 && lo.v === hi.v) put(hi, 'all', Math.max(...row.map(q => q.x + q.rad)) + 3, cy);   // (every source says the same: once)
-    else {
-      put(hi, 'hi', Math.max(...beside(mean(hi), true)) + 3, mean(hi));
-      if (row.length > 1) put(lo, 'lo', Math.min(...beside(mean(lo), false)) - 3 - x.measureText(lo.text).width, mean(lo));
-      // three dots with three values: the one between them too, above or below it, when it fits
-      if (row.length === 3 && row[1].v !== lo.v && row[1].v !== hi.v) { const q = row[1], w = x.measureText(q.text).width;
-        for (const y of [q.y - q.rad - 8.5, q.y + q.rad + 8.5]) {
-          const box = { l: q.x - w / 2, r: q.x + w / 2, t: y - 6.5, b: y + 6.5 };
-          if (box.t < cy - rowH / 2 + 1 || box.b > cy + rowH / 2 - 1 || box.l < a.left - side.vw - 10 || box.r > c.width - 2) continue;
-          if (taken.some(o => hit(box, o))) continue;
-          put(q, 'mid', box.l, y); break;
-        }
+    // one number for the dots of one value (sources that say the same share it): beside them, above or below
+    // them (or one of them, where other dots stand between them) — where it is free, inside the row, and
+    // nearer to its own dots than to any other dot of the row
+    const put = (v, kind, sides) => {
+      const own = row.filter(q => q.v === v).sort((p, q) => p.y - q.y), rest = row.filter(q => q.v !== v), w = x.measureText(own[0].text).width;
+      const spots = (set) => {
+        const l0 = Math.min(...set.map(q => q.x - q.rad)), r0 = Math.max(...set.map(q => q.x + q.rad));
+        const t0 = Math.min(...set.map(q => q.y - q.rad)), b0 = Math.max(...set.map(q => q.y + q.rad)), my = (t0 + b0) / 2, mx = (l0 + r0) / 2;
+        // (… beyond every dot that stands at its height)
+        const level = row.filter(q => Math.abs(q.y - my) < q.rad + th / 2 + 1);
+        return { right: [r0 + 3, my - th / 2], left: [l0 - 3 - w, my - th / 2],
+          right2: [Math.max(r0, ...level.map(q => q.x + q.rad)) + 3, my - th / 2], left2: [Math.min(l0, ...level.map(q => q.x - q.rad)) - 3 - w, my - th / 2],
+          above: [mx - w / 2, t0 - 2 - th], below: [mx - w / 2, b0 + 2], above_r: [l0, t0 - 2 - th], below_r: [l0, b0 + 2],
+          above_l: [r0 - w, t0 - 2 - th], below_l: [r0 - w, b0 + 2] };
+      };
+      const sets = [own].concat(own.length > 1 ? own.map(q => [q]) : []).map(spots);
+      const box = (at) => ({ l: at[0], r: at[0] + w, t: at[1], b: at[1] + th });
+      const own1 = (b) => Math.min(...own.map(q => far(b, q))) < Math.min(Infinity, ...rest.map(q => far(b, q)));
+      const clear = (b) => b.l >= least && b.r <= most && b.t >= band[0] && b.b <= band[1]
+        && row.every(q => far(b, q) >= q.rad + 1) && !taken.some(o => hit(b, o)) && own1(b);
+      let b = [].concat(...sides.map(name => sets.map(set => box(set[name])))).find(clear);
+      if (!b) {
+        if (kind === 'mid') return;                       // (a middle value is printed only where it is free)
+        b = box(sets[sets.length - 1][sides[1]]);         // (never the case while the plot keeps its side room)
+        const dx = Math.max(least - b.l, 0) - Math.max(b.r - most, 0); b.l += dx; b.r += dx;
       }
+      out.labels.push({ row: i, k: own[0].k, kind, text: own[0].text, box: b }); taken.push(b);
+    };
+    const toRight = ['right', 'right2', 'above', 'below', 'above_r', 'below_r', 'left', 'left2', 'above_l', 'below_l'];
+    const toLeft = ['left', 'left2', 'above', 'below', 'above_l', 'below_l', 'right', 'right2', 'above_r', 'below_r'];
+    if (lo.v === hi.v) put(hi.v, row.length > 1 ? 'all' : 'hi', toRight);                 // (every source says the same: once)
+    else {
+      put(hi.v, 'hi', toRight); put(lo.v, 'lo', toLeft);
+      // three dots with three values: the one between them too, above or below it, when it fits
+      if (row.length === 3 && row[1].v !== lo.v && row[1].v !== hi.v) put(row[1].v, 'mid', ['above', 'below']);
     }
   });
   x.restore();
@@ -897,27 +978,24 @@ function spreadLayout(c) {
 }
 const spreadMarks = { id: 'spread',
   // (after the layout, before the points are placed: the plot's width is known)
-  afterLayout(c) {
-    const sx = c.scales.x, sy = c.scales.y, d = c.data.$spread, rowH = (sy.bottom - sy.top) / d.names.length;
-    const half = c.width < 520 ? 9 : Math.max(0, rowH / 2 - SPREAD_R - SPREAD_RING - 4);
-    d.names.forEach((_, i) => {
-      const dots = []; c.data.datasets.forEach(ds => ds.data.forEach(q => { if (q.row === i) dots.push(q); }));
-      dots.sort((p, q) => (p.x - q.x) || (p.k - q.k));
-      for (let s = 0; s < dots.length;) {
-        const x0 = sx.getPixelForValue(dots[s].x); let e = s + 1;
-        while (e < dots.length && sx.getPixelForValue(dots[e].x) - x0 < SPREAD_NEAR) e++;
-        const g = dots.slice(s, e).sort((p, q) => p.k - q.k), m = g.length, step = m > 1 ? Math.min(2 * SPREAD_R + 1, 2 * half / (m - 1)) : 0;
-        g.forEach((q, j) => { q.dy = (j - (m - 1) / 2) * step; q.y = q.row + q.dy / rowH; });
-        s = e;
-      }
-    });
+  afterLayout(c) { c.$rows = spreadRows(c); },
+  // the canvas is as tall as its rows need at this width (never lower than the height the page gave it)
+  afterUpdate(c) {
+    const box = c.canvas && c.canvas.parentNode, R = c.$rows; if (!box || !box.style || !R || c.$fitting) return;
+    if (c.$least == null) c.$least = parseFloat(box.style.height) || 0;
+    const need = Math.max(c.$least, R.need);
+    // (the rows depend on the width alone: a second pass at the same width changes nothing)
+    if (Math.abs(need - c.height) < 1 || (c.$fit && c.$fit.w === c.width && c.$fit.n >= 3)) return;
+    c.$fit = { w: c.width, n: c.$fit && c.$fit.w === c.width ? c.$fit.n + 1 : 1 };
+    c.$fitting = true;
+    try { box.style.height = need + 'px'; c.resize(); } finally { c.$fitting = false; }
   },
   beforeDatasetsDraw(c) {
     const x = c.ctx, a = c.chartArea, key = [c.width, c.height, a.left, a.right, a.bottom].join(' ');
     if (!c.$layout || c.$layout.key !== key) c.$layout = Object.assign(spreadLayout(c), { key });
     const L = c.$layout, side = spreadSide(c);
     x.save(); x.lineWidth = 1; x.strokeStyle = grid;
-    L.names.forEach(o => { const y = Math.round(c.scales.y.getPixelForValue(o.i)) + 0.5; x.beginPath();
+    L.rows.forEach(o => { const y = Math.round(o.cy) + 0.5; x.beginPath();
       x.moveTo(a.left - side.vw - 16, y); x.lineTo(a.right, y); x.stroke(); });
     x.lineWidth = 1.5; x.strokeStyle = ROLE.context;
     L.lines.forEach(o => { x.beginPath(); x.moveTo(o.x0, o.y); x.lineTo(o.x1, o.y); x.stroke(); });
@@ -931,8 +1009,9 @@ const spreadMarks = { id: 'spread',
     x.textAlign = 'left'; x.textBaseline = 'middle';
     x.font = '12px sans-serif'; x.fillStyle = label2;
     L.names.forEach(o => x.fillText(o.text, o.box.l, (o.box.t + o.box.b) / 2));
-    x.font = '11px sans-serif';
-    L.labels.forEach(o => x.fillText(o.text, o.box.l, (o.box.t + o.box.b) / 2));
+    // (a number reads on the row's line: the panel's colour around it)
+    x.font = '11px sans-serif'; x.strokeStyle = hollow; x.lineWidth = 3; x.lineJoin = 'round';
+    L.labels.forEach(o => { const y = (o.box.t + o.box.b) / 2; x.strokeText(o.text, o.box.l, y); x.fillText(o.text, o.box.l, y); });
     x.restore();
     c.$spread = L;
     fullNames(c, L.short);
@@ -1108,6 +1187,10 @@ function renderPanel1(p) {
     // (a period's text that is far too long is cut on the axis: the plot keeps its width; the tooltip and the table have it whole)
     const whole = xs.ticks.callback;
     xs.ticks.callback = v => { const t = String(whole(v)); return t.length > 14 ? t.slice(0, 13) + '…' : t; };
+    // (… and the periods are thinned by what the plot's width holds, at every layout)
+    const every = xs.afterBuildTicks;
+    xs.afterBuildTicks = axis => { every(axis); areaTicks(axis, p.x, xs.ticks.callback); };
+    xs.ticks.autoSkip = false;
     options.scales = { x: xs, y: { type: 'linear', stacked: true, min: 0, max: p.y_max, grid: { color: grid }, border: { display: false },
       ticks: { includeBounds: false }, title: { display: false },
       // (the numbers of the axis are never cut, however much room the labels at the right take)

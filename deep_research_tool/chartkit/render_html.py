@@ -127,6 +127,8 @@ def panel_html(p: Dict[str, Any]) -> str:
     if form == "spread":
         # one row per item; the value axis' title (the unit) is text below the
         # plot at the right, as for a scatter; the hidden table as above
+        # (the height is the least one: the script makes the canvas as tall as
+        # the rows need at the page's width — dots that meet stand in lanes)
         base = max(_SPREAD_LEAST, _SPREAD_ROW * len(p.get("labels") or []) + 64)
         h = max(_px(p.get("height"), base), base)
         style = "font-size:12px;line-height:1.4;color:var(--text-secondary);overflow-wrap:anywhere;margin:2px 0 0;text-align:right"

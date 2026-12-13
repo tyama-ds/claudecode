@@ -484,11 +484,23 @@ def _resolve_spread(q: Dict[str, Any], data: Dict[str, Any]) -> None:
                    for row in lay["rows"]]
     dots = [v for s in q["series"] for v in s["values"] if v is not None]
     lo, hi = _scatter_range(dots)
-    q["x_range"] = [min(lo, min(dots)), max(hi, max(dots))]     # (rounded to 6 digits: never inside the dots)
+    lo, hi = min(lo, min(dots)), max(hi, max(dots))             # (rounded to 6 digits: never inside the dots)
     q["decimals"] = stage1.donut_decimals(dots)
+    if not lo < hi:
+        # every dot on one value and no room around it (all 0, or the
+        # padding lost in rounding): an axis around that value
+        pad = max(0.08 * abs(lo), 10.0 ** -q["decimals"]) if lo else 1.0
+        lo, hi = lo - pad, hi + pad
+        if not lo < hi:                             # (a value too large for the pad to count)
+            lo, hi = math.nextafter(lo, -math.inf), math.nextafter(hi, math.inf)
+    q["x_range"] = [lo, hi]
     q["notes"] = [stage1.SPREAD_NOTE]
     if any(k is not None for k in q["chosen"]):
         q["notes"].append(stage1.SPREAD_CHOSEN_NOTE)
+    if min(dots) == max(dots):
+        q["notes"].append(stage1.SPREAD_SAME_NOTE)
+    if lay.get("fiscal_mixed"):
+        q["notes"].append(stage1.SPREAD_FISCAL_NOTE)
     if lay["more_rows"]:
         q["notes"].append(stage1.SPREAD_MORE_ROWS_NOTE.format(kept=len(q["labels"]), n=lay["more_rows"]))
     if lay["single_rows"]:

@@ -2773,6 +2773,9 @@ _SPREAD_RING_MS = 11.5                               # the ring around the chose
 _SPREAD_RING_EDGE = 1.0
 _SPREAD_ROW_IN = 0.5                                 # a row's height (inches) when no dot is moved
 _SPREAD_GAP = 1.5                                    # px kept between two dots of a row
+_SPREAD_LEADER_GID = "spread-leader"                 # ('spread-leader:<row>:<source>': the gid of its number)
+_SPREAD_OWN_GAP = 2.0                                # px a number is nearer to its own dot than to any other
+_SPREAD_LEADER_MIN = 8.0                             # px a thin line from a number to its dot is at least long
 
 
 def _spread_lanes(xs: List[float], radii: List[float], first: Optional[int]) -> List[float]:
@@ -2799,6 +2802,44 @@ def _spread_lanes(xs: List[float], radii: List[float], first: Optional[int]) -> 
             break
         done.append(i)
     return out
+
+
+def _dot_gap(box, dot) -> float:
+    """px between a box (x0, y0, x1, y1) and the edge of a dot (x, y, radius)."""
+    return _box_dist((dot[0], dot[1]), box) - dot[2]
+
+
+def _spread_misattached(rows) -> int:
+    """How many printed numbers of a spread chart read as ANOTHER dot's
+    value. ``rows``: per row (dots, labels); a dot is (x, y, radius) in px, a
+    label (box, own, tied) — its box (x0, y0, x1, y1), the indices of the
+    dots whose value it prints, and whether a thin line ties it to its dot.
+    A number is attached when it is tied, or when one of its own dots is
+    nearer to its box than every other dot of the row (a tie counts as not
+    attached)."""
+    count = 0
+    for dots, labels in rows:
+        for box, own, tied in labels:
+            if tied:
+                continue
+            rest = [_dot_gap(box, d) for i, d in enumerate(dots) if i not in own]
+            if rest and min(rest) <= min(_dot_gap(box, dots[i]) for i in own):
+                count += 1
+    return count
+
+
+def _seg_dist(p, a, b) -> float:
+    """Distance from a point to the segment a-b."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    span = dx * dx + dy * dy
+    t = 0.0 if span <= 0 else min(1.0, max(0.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / span))
+    return math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy)
+
+
+def _seg_points(a, b, step: float = 2.0) -> List[Any]:
+    """Points along the segment a-b, both ends included."""
+    count = max(1, int(math.ceil(math.hypot(b[0] - a[0], b[1] - a[1]) / step)))
+    return [(a[0] + (b[0] - a[0]) * i / count, a[1] + (b[1] - a[1]) * i / count) for i in range(count + 1)]
 
 
 def _draw_spread(fig, panel, L, forecast):
@@ -2918,7 +2959,8 @@ def _draw_spread(fig, panel, L, forecast):
     facts: Dict[str, Any] = {"spread_rows": n, "spread_sources": m, "spread_dots": len(dots),
                              "spread_hollow": sum(1 for d in dots if d[3]), "spread_rings": len(rings),
                              "spread_ranges": len(spans), "spread_nudged": 0, "spread_value_labels": 0,
-                             "spread_labels_forced": 0, "x_lim": (lo, hi)}
+                             "spread_labels_forced": 0, "spread_value_leaders": 0,
+                             "value_labels_misattached": 0, "x_lim": (lo, hi)}
 
     def plot_h(overhead: float) -> float:
         # (the image height is a whole number of pixels)
@@ -2943,6 +2985,8 @@ def _draw_spread(fig, panel, L, forecast):
         scale = box.height / total                   # px per unit of the row axis
         moved = lanes(box.width)
         placed: List[Any] = []                       # boxes of the numbers printed so far
+        ties: List[Any] = []                         # the thin lines drawn so far: (from, to) in px
+        shown: List[Any] = []                        # per row: (its dots, [(the number, own dots, tied)])
         printed = forced = 0
         for j in range(n):
             mine = [d for d in dots if d[0] == j]
@@ -2959,6 +3003,7 @@ def _draw_spread(fig, panel, L, forecast):
             marks = [(cx - r, cy - r, cx + r, cy + r) for cx, cy, r in at]
             band = (centre - row_px / 2 + 1, centre + row_px / 2 - 1)
             values = sorted({d[2] for d in mine})
+            shown.append((at, []))
             # the lowest and the highest value; every value of a row of at most three dots
             wanted = values if len(mine) <= 3 else [values[0], values[-1]]
             order = [values[0], values[-1]] + [v for v in wanted if v not in (values[0], values[-1])]
@@ -2989,55 +3034,135 @@ def _draw_spread(fig, panel, L, forecast):
                 up = cy >= centre                    # (the nearer side of the pile first)
                 piles = [("over" if up else "under") + e for e in ("", "_l", "_r")] \
                     + [("under" if up else "over") + e for e in ("", "_l", "_r")]
-                if len(values) == 1 or v == values[-1]:
-                    names = ["right", "above", "below", "above_r", "below_r", "left", "above_l", "below_l"] + piles
-                elif v == values[0]:
-                    names = ["left", "above", "below", "above_l", "below_l", "right", "above_r", "below_r"] + piles
-                else:
+                end = len(values) == 1 or v in (values[0], values[-1])
+                side = -1 if v == values[0] and len(values) > 1 else 1
+                if not end:
                     names = ["above", "below"]
+                elif side > 0:
+                    names = ["right", "above", "below", "above_r", "below_r", "left", "above_l", "below_l"]
+                else:
+                    names = ["left", "above", "below", "above_l", "below_l", "right", "above_r", "below_r"]
+                rest = [i for i in range(len(mine)) if i not in own]
                 others = [q for i, q in enumerate(marks) if i not in own] + placed
                 if j in spans and len(values) > 1:
                     # (the line between the lowest and the highest dot)
                     ends = [at[i][0] for i, d in enumerate(mine) if d[2] in (values[0], values[-1])]
                     others.append((min(ends), centre - 1, max(ends), centre + 1))
 
-                def clear(b) -> bool:
+                def clear(b, gap: float = 1.0) -> bool:
                     return (box.x0 + 1 <= b[0] and b[2] <= box.x1 - 1 and band[0] <= b[1] and b[3] <= band[1]
-                            and not any(_box_hit(b, q, 1.0) for q in others))
-                spot = None
-                for name in names:
-                    sx, sy = spots[name]
-                    b = (sx, sy, sx + w, sy + h)
-                    if clear(b):
-                        spot = b
-                        break
+                            and not any(_box_hit(b, q, gap) for q in others)
+                            and not any(_box_dist(p, b) < 1.0 for a, e in ties for p in _seg_points(a, e)))
+
+                def own_gap(b) -> float:
+                    return min(_dot_gap(b, at[i]) for i in own)
+
+                def attached(b) -> bool:
+                    """Its own dot is the nearest one, by a clear margin."""
+                    near = own_gap(b) + _SPREAD_OWN_GAP
+                    return all(_dot_gap(b, at[i]) >= near for i in rest)
+
+                def around(i: int, ux: float, uy: float, gap: float):
+                    """The box whose nearest point is ``gap`` px off dot i's edge, in the direction (ux, uy)."""
+                    x, y = at[i][0] + ux * (at[i][2] + gap), at[i][1] + uy * (at[i][2] + gap)
+                    sx = x if ux > 0.3 else x - w if ux < -0.3 else x - w / 2
+                    sy = y if uy > 0.3 else y - h if uy < -0.3 else y - h / 2
+                    return (sx, sy, sx + w, sy + h)
+                # beside its own dot(s): the usual places first, then all around each of the dots
+                tries = [(spots[name][0], spots[name][1], spots[name][0] + w, spots[name][1] + h) for name in names]
+                if end:
+                    d = 0.7071
+                    turn = [(side, 0.0), (0.0, 1.0), (0.0, -1.0), (side * d, d), (side * d, -d),
+                            (-side, 0.0), (-side * d, d), (-side * d, -d)]
+                    tries += [around(i, ux, uy, 3.0) for ux, uy in turn for i in own]
+                spot = next((b for b in tries if clear(b) and attached(b)), None)
+                tie = None
+                if spot is None and not end:
+                    continue                         # a middle value is printed only beside its own dot
+
+                def leader(b):
+                    """The thin line from the number at ``b`` to the nearest of its dots: (from, to, dot)."""
+                    i = min(own, key=lambda i: _dot_gap(b, at[i]))
+                    x, y, r = at[i]
+                    to = (min(max(x, b[0]), b[2]), min(max(y, b[1]), b[3]))
+                    far = math.hypot(to[0] - x, to[1] - y) or 1.0
+                    return (x + (to[0] - x) * (r + 1) / far, y + (to[1] - y) * (r + 1) / far), to, i
+
+                def free(a, e) -> bool:
+                    """The line a-e crosses no other dot, no number and no other line."""
+                    pts = _seg_points(a, e)
+                    return (all(_seg_dist(at[i][:2], a, e) >= at[i][2] + 1.0 for i in rest)
+                            and not any(q[0] - 1 < p[0] < q[2] + 1 and q[1] - 1 < p[1] < q[3] + 1
+                                        for q in placed for p in pts)
+                            and not any(_seg_dist(p, a2, e2) < 2.0 for a2, e2 in ties for p in pts))
                 if spot is None:
-                    if v not in (values[0], values[-1]):
-                        continue                     # a middle value is printed only when it fits
-                    # no free place: the one inside the plot that covers the least
-                    def covered(b) -> float:
-                        return sum(max(0.0, min(b[2], q[2]) - max(b[0], q[0]))
-                                   * max(0.0, min(b[3], q[3]) - max(b[1], q[1])) for q in others)
+                    # no free place beside its dot: further out (over or under the pile, or in
+                    # the margin beside it), tied to its dot by a thin line — the shortest one
                     best = None
-                    for name in names:
-                        sx, sy = spots[name]
-                        sx = min(max(sx, box.x0 + 1), box.x1 - 1 - w)
-                        sy = min(max(sy, band[0]), band[1] - h)
-                        b = (sx, sy, sx + w, sy + h)
-                        if best is None or covered(b) < covered(best) - 1e-9:
-                            best = b
+                    for name in piles:
+                        tries.append((spots[name][0], spots[name][1], spots[name][0] + w, spots[name][1] + h))
+                    for step in range(40):
+                        for turn_i in range(16):
+                            ux, uy = math.cos(turn_i * math.pi / 8), math.sin(turn_i * math.pi / 8)
+                            for i in own:
+                                b = around(i, ux, uy, _SPREAD_LEADER_MIN + 4.0 * step)
+                                sx = min(max(b[0], box.x0 + 1), box.x1 - 1 - w)
+                                sy = min(max(b[1], band[0]), band[1] - h)
+                                tries.append((sx, sy, sx + w, sy + h))
+                    rank = None
+                    for b in tries:
+                        if not clear(b) or own_gap(b) < _SPREAD_LEADER_MIN \
+                                or any(_dot_gap(b, at[i]) < 3.0 for i in rest):
+                            continue
+                        # (its own dot still the nearest one first, then well off the other
+                        # dots, then the shortest line)
+                        key = (not attached(b), any(_dot_gap(b, at[i]) < _SPREAD_LEADER_MIN for i in rest),
+                               round(own_gap(b), 6))
+                        if rank is not None and key >= rank:
+                            continue
+                        a, e, _i = leader(b)
+                        if free(a, e):
+                            best, rank = b, key
                     spot = best
-                    forced += 1
+                    if spot is None:
+                        # no free place at all: the one inside the plot that covers the least
+                        def covered(b) -> float:
+                            return sum(max(0.0, min(b[2], q[2]) - max(b[0], q[0]))
+                                       * max(0.0, min(b[3], q[3]) - max(b[1], q[1])) for q in others)
+                        for name in names + piles:
+                            sx, sy = spots[name]
+                            sx = min(max(sx, box.x0 + 1), box.x1 - 1 - w)
+                            sy = min(max(sy, band[0]), band[1] - h)
+                            b = (sx, sy, sx + w, sy + h)
+                            if best is None or covered(b) < covered(best) - 1e-9:
+                                best = b
+                        spot = best
+                        forced += 1
+                    if own_gap(spot) > 0:
+                        tie = leader(spot)
                 placed.append(spot)
                 printed += 1
                 k = mine[own[0]][1]
                 dx, dy = (spot[0] + spot[2]) / 2 - at[own[0]][0], (spot[1] + spot[3]) / 2 - at[own[0]][1]
-                ax.annotate(text, (v, centres[j] - offs[own[0]] / scale), textcoords="offset points",
-                            xytext=(dx / px, dy / px), ha="center", va="center", fontsize=L["value"], color=INK,
-                            annotation_clip=False, zorder=5, gid=f"{_SPREAD_VALUE_GID}:{j}:{k}",
-                            path_effects=[withStroke(linewidth=1.6, foreground="white", alpha=0.8)])
+                t = ax.annotate(text, (v, centres[j] - offs[own[0]] / scale), textcoords="offset points",
+                                xytext=(dx / px, dy / px), ha="center", va="center", fontsize=L["value"], color=INK,
+                                annotation_clip=False, zorder=5, gid=f"{_SPREAD_VALUE_GID}:{j}:{k}",
+                                path_effects=[withStroke(linewidth=1.6, foreground="white", alpha=0.8)])
+                shown[-1][1].append((t, own, tie is not None))
+                if tie is not None:
+                    a, e, i = tie
+                    ties.append((a, e))
+                    ax.annotate("", (v, centres[j] - offs[i] / scale), textcoords="offset points",
+                                xytext=((e[0] - at[i][0]) / px, (e[1] - at[i][1]) / px), annotation_clip=False,
+                                arrowprops=dict(arrowstyle="-", color="#898781", linewidth=0.6, shrinkA=0,
+                                                shrinkB=(at[i][2] + 1) / px),
+                                zorder=4.5, gid=f"{_SPREAD_LEADER_GID}:{j}:{k}")
+        # (measured on the numbers as they are drawn, not on the boxes planned above)
+        drawn = [(at, [(tuple(t.get_window_extent(renderer=renderer).extents), own, tied) for t, own, tied in row])
+                 for at, row in shown]
         facts.update(spread_nudged=sum(1 for j in range(n) for off in moved[j] if off),
-                     spread_value_labels=printed, spread_labels_forced=forced)
+                     spread_value_labels=printed, spread_labels_forced=forced, spread_value_leaders=len(ties),
+                     value_labels_misattached=_spread_misattached(drawn))
     # the sources: colour and name (the dots' fill and outline are explained by the notes that follow)
     handles = [Line2D([0], [0], linestyle="none", marker="o", markersize=_SPREAD_MS + 1, color=CAT[k % len(CAT)],
                       label=str(s.get("name", ""))) for k, s in enumerate(series)]

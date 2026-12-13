@@ -17,6 +17,11 @@ by hand from the renderer contract.
   thick as its value and the stack ends at the total, a dot stands at
   (value, row), no label box on another, the hidden tables are the data, the
   page never scrolls sideways (also with one long word)
+- spread, sources that nearly agree: the dots stand in lanes by the PNG's
+  rule (none on another, each inside its row's band, the chosen one on the
+  row's line), the row and the canvas grow with the lanes, every number is
+  nearest its own dot; area: the period texts never touch at 390 / 520 /
+  900 px, the first and the last period are kept (boxes measured in the page)
 No paid API, no network.
 """
 
@@ -53,6 +58,9 @@ GREY = "#888780"
 SURFACE = {"light": "#fcfcfb", "dark": "#1a1a19"}
 ALPHA = 0.45                          # (the fill of a band)
 DOT, RING = 5, 3.5                    # (a dot's radius; the ring stands 3.5 px outside it)
+LANE_GAP = 1.5                        # (the px kept between two dots of a row)
+ROW, HEAD = 54, 18                    # (a row's least height; the line of its name above it on a narrow chart)
+AREA_TICK_GAP = 6                     # (the px kept between two period texts under an area)
 EVIL = '</script><img src=x onerror="window.__x=1">\'"&<b>'
 LONG_WORD = "Supercalifragilisticexpialidocious_International_Holdings_Corporation_Limited"
 
@@ -906,6 +914,12 @@ AREA_JS = """id => { const c = Chart.getChart('cv_' + id), cv = c.canvas, k = cv
       if (b - t >= 14 && q.x - p0.x >= 40) spots.push({ i, j: f < 0.5 ? j - 1 : j, x, y: (t + b) / 2, px: patch(x, (t + b) / 2) }); }); }));
   return { type: c.config.type, w: c.width, h: c.height, area: [a.left, a.top, a.right, a.bottom], y: [sy.min, sy.max], y0, top: sy.getPixelForValue(sy.max),
     yaxis: [sy.left, sy.right], yticks: sy.ticks.map(t => t.label), xticks: sx.ticks.map(t => sx.options.ticks.callback(t.value)),
+    // (the period texts under the plot: where each one stands, measured in the axis' font)
+    ticks: (() => { g.save(); g.font = Chart.defaults.font.size + 'px ' + Chart.defaults.font.family;
+      const box = v => { const text = String(sx.options.ticks.callback(v)), w = g.measureText(text).width, at = sx.getPixelForValue(v);
+        return { value: v, text, l: at - w / 2, r: at + w / 2 }; };
+      const out = { drawn: sx.ticks.map(t => box(t.value)), all: c.data.datasets[0].data.map(q => box(q.x)) }; g.restore(); return out; })(),
+    skip: sx.options.ticks.autoSkip,
     sets: c.data.datasets.map((ds, i) => ({ label: ds.label, color: ds.borderColor, pts: c.getDatasetMeta(i).data.map((e, j) => {
       const q = e.getProps(['x', 'y'], true); return { x: q.x, y: q.y, v: sy.getValueForPixel(q.y), at: sx.getPixelForValue(ds.data[j].x), r: e.options.radius,
         fill: e.options.backgroundColor }; }) })),
@@ -922,7 +936,8 @@ SPREAD_JS = """id => { const c = Chart.getChart('cv_' + id), cv = c.canvas, k = 
       edge: e.options.borderColor, chosen: d.chosen, open: d.open, dy: d.dy, centre: at(q.x, q.y), ring: at(q.x + 6, q.y - 6) }); }));
   const L = c.$spread;
   return { type: c.config.type, w: c.width, h: c.height, area: [a.left, a.top, a.right, a.bottom], x: [sx.min, sx.max],
-    rows: c.data.$spread.names.map((_, i) => sy.getPixelForValue(i)), dots, above: L.above, names: L.names, labels: L.labels, lines: L.lines,
+    rows: L.rows.map(r => r.cy), bands: L.rows, least: c.$least, box: parseFloat(cv.parentNode.style.height), dots, above: L.above,
+    names: L.names, labels: L.labels, lines: L.lines,
     legend: lg.innerText, xt: xt ? xt.innerText : null,
     kinds: Array.from(lg.children).map(e => e.querySelector('.sw') ? 'source' : 'text'),
     swatches: Array.from(lg.querySelectorAll('.sw')).map(e => [getComputedStyle(e).backgroundColor, getComputedStyle(e).borderRadius]),
@@ -1011,6 +1026,7 @@ def _check_area(p, f, width, scheme="light"):
     assert n == 1 or _overlap(totals[0]["box"], totals[n - 1]["box"]) == 0
     # the numbers of the axis are whole (never cut at the canvas' edge)
     assert f["yaxis"][0] >= 0 and all(t for t in f["yticks"])
+    _check_area_ticks(p, f)
     # the header, the legend box (the spec's notes first; the full names while one is cut)
     head = (p.get("part_of") or "") + (f"（{p['unit']}）" if p.get("unit") else "")
     assert (f["head"] or "") == head.strip()
@@ -1036,14 +1052,73 @@ def _check_area(p, f, width, scheme="light"):
             assert 0.15 <= marked <= 0.7 and plain >= 0.15, (spot["i"], spot["j"], plain, marked)
 
 
+def _check_area_ticks(p, f):
+    """The period texts under an area: the first and the last period, between
+    them every k-th from the first, k as small as the texts' widths allow; a
+    text that would touch the last one is left out. No text touches its
+    neighbour (whatever the font: the boxes are measured in the page)."""
+    n, ticks, boxes = len(p["labels"]), f["ticks"]["drawn"], f["ticks"]["all"]
+    assert f["skip"] is False and ticks and len(boxes) == n               # (the thinning is the page's own, from the width)
+    idx = [p["x"].index(t["value"]) for t in ticks]
+    assert idx == sorted(set(idx))
+    for a, b in zip(ticks, ticks[1:]):
+        assert b["l"] - a["r"] >= AREA_TICK_GAP - 0.01, (a, b)
+
+    def free(i, j):
+        return boxes[j]["l"] - boxes[i]["r"] >= AREA_TICK_GAP
+    want = [0]
+    for k in range(-(-n // 8), n):
+        some = list(range(0, n - 1, k))
+        while len(some) > 1 and not free(some[-1], n - 1):
+            some.pop()
+        some.append(n - 1)
+        if all(free(a, b) for a, b in zip(some, some[1:])):
+            want = some
+            break
+    # (a width at the very edge of the rule may fall on either side of it: then only what must hold is asked)
+    edge = any(abs(boxes[j]["l"] - boxes[i]["r"] - AREA_TICK_GAP) < 0.05 for i in range(n) for j in range(i + 1, n))
+    if not edge:
+        assert idx == want, (idx, want)
+    assert idx[0] == 0 and (idx[-1] == n - 1 or (len(idx) == 1 and not free(0, n - 1)))
+    if len(idx) > 2:
+        steps = {b - a for a, b in zip(idx[:-1], idx[1:-1])}
+        assert len(steps) <= 1                                            # (an even step from the first)
+    return idx
+
+
+def lanes(xs, radii, first):
+    """The lane rule of the PNG renderer (render_png._spread_lanes), written
+    again: the px each dot of a row is moved up (+) or down (-)."""
+    rest = [i for i in range(len(xs)) if i != first]
+    ends = [i for i in rest if xs[i] in (min(xs), max(xs))]
+    order = ([first] if first is not None else []) + [i for i in rest if i not in ends] + ends
+    out, done = [0.0] * len(xs), []
+    for i in order:
+        for off in [0.0] + [sign * float(step) for step in range(1, 400) for sign in (1, -1)]:
+            if all(((xs[i] - xs[j]) ** 2 + (off - out[j]) ** 2) ** 0.5 >= radii[i] + radii[j] + LANE_GAP for j in done):
+                out[i] = off
+                break
+        done.append(i)
+    return out
+
+
+def _rad(q):
+    """The px around a dot's centre that it covers (the ring, for the chosen one)."""
+    return DOT + 1 + (RING if q["chosen"] else 0)
+
+
 def _check_spread(p, f, width, scheme="light"):
     n, m, d = len(p["labels"]), len(p["series"]), p["decimals"]
     left, top, right, bottom = f["area"]
     assert f["type"] == "scatter" and f["w"] <= width and f["styles"] == 1 and f["above"] == (f["w"] < 520)
     assert f["x"] == p["x_range"] and right - left > 60
-    row_h = (bottom - top) / n
-    # one row per label, top to bottom
-    assert f["rows"] == pytest.approx([top + (i + 0.5) * row_h for i in range(n)], abs=0.01)
+    # one row per label, top to bottom: the bands fill the plot, one after the other; a narrow chart keeps a
+    # line for the name on top of each band, and the row's line is the middle of what is left
+    bands, head = f["bands"], (HEAD if f["above"] else 0)
+    assert len(bands) == n and bands[0]["top"] == pytest.approx(top, abs=0.01) and bands[-1]["bottom"] == pytest.approx(bottom, abs=0.01)
+    for i, r in enumerate(bands):
+        assert i == 0 or r["top"] == pytest.approx(bands[i - 1]["bottom"], abs=0.01)
+        assert r["cy"] == pytest.approx((r["top"] + head + r["bottom"]) / 2, abs=0.01) and f["rows"][i] == r["cy"]
     want = {(k, i): v for k, s in enumerate(p["series"]) for i, v in enumerate(s["values"]) if v is not None}
     dots = {(q["k"], q["row"]): q for q in f["dots"]}
     assert set(dots) == set(want) and len(f["dots"]) == len(want)
@@ -1053,19 +1128,38 @@ def _check_spread(p, f, width, scheme="light"):
         # x is the value, exactly; y is the row (set apart inside the row only where dots meet)
         assert q["v"] == want[(k, i)] and q["x"] == pytest.approx(q["px"], abs=0.01)
         assert q["x"] == pytest.approx(left + (q["v"] - lo) / (hi - lo) * (right - left), abs=0.05)
-        assert q["y"] == pytest.approx(f["rows"][i] + q["dy"], abs=0.01) and abs(q["dy"]) <= row_h / 2 - DOT
+        assert q["y"] == pytest.approx(f["rows"][i] + q["dy"], abs=0.01)
+        # every dot (with its ring) inside its row's band, below the name's line
+        assert bands[i]["top"] + head <= q["y"] - _rad(q) and q["y"] + _rad(q) <= bands[i]["bottom"], (q, bands[i])
+        # the dot of the value the report uses stands on the row's line
+        assert not q["chosen"] or q["dy"] == 0
         assert q["r"] == DOT and q["edge"] == CAT[k % 8] and q["chosen"] == (p["chosen"][i] == k)
         is_open = s["basis"][i] not in (None, "公表") or bool((s["sources"][i] or {}).get("forecast"))
         assert q["open"] == is_open and q["fill"] == (SURFACE[scheme] if is_open else CAT[k % 8])
+    need = 0
     for i in range(n):
-        row = [q for q in f["dots"] if q["row"] == i]
+        row = sorted((q for q in f["dots"] if q["row"] == i), key=lambda q: q["k"])
         for a in row:
-            near = [b for b in row if b is not a and abs(b["x"] - a["x"]) < 8]
-            if not near:
+            for b in row:
+                if b is a:
+                    continue
+                # no two dots of a row overlap (rings included): LANE_GAP px stay between them
+                assert ((a["x"] - b["x"]) ** 2 + (a["y"] - b["y"]) ** 2) ** 0.5 >= _rad(a) + _rad(b) + LANE_GAP - 0.01, (a, b)
+            if all(abs(b["x"] - a["x"]) >= _rad(a) + _rad(b) + LANE_GAP for b in row if b is not a):
                 assert a["dy"] == 0                                    # (a dot that meets no other stays on its row's line)
-            for b in near:
-                if abs(b["x"] - a["x"]) < 0.5:
-                    assert abs(a["y"] - b["y"]) >= 3.5, (a, b)         # (two dots are never one)
+        # the lanes are the PNG's rule: the chosen dot first, the lowest and the highest last, the nearest free
+        # height above before below (dy is measured downwards)
+        first = next((j for j, q in enumerate(row) if q["chosen"]), None)
+        want_dy = lanes([q["px"] for q in row], [_rad(q) for q in row], first)
+        assert [-q["dy"] for q in row] == pytest.approx(want_dy, abs=0.01), (i, row)
+        # the row is as tall as its lanes need (a number has room above and below the outermost dot)
+        reach = max(abs(q["dy"]) + _rad(q) for q in row)
+        least = head + 2 * max(ROW / 2, reach + 17)
+        assert bands[i]["bottom"] - bands[i]["top"] >= least - 0.01
+        need += least
+    # the canvas is as tall as its rows need at this width (never lower than the height the page gave it)
+    given = max(150, ROW * n + 64)
+    assert f["least"] == given and f["h"] == f["box"] == max(given, -(-(need + f["h"] - (bottom - top)) // 1))
     # the thin line: from the row's lowest to its highest dot, nothing else
     lines = {q["row"]: q for q in f["lines"]}
     for i in range(n):
@@ -1082,24 +1176,34 @@ def _check_spread(p, f, width, scheme="light"):
         got = {q["kind"]: q for q in f["labels"] if q["row"] == i}
         assert len(got) == len([q for q in f["labels"] if q["row"] == i])
         row = [q for q in f["dots"] if q["row"] == i]
+        value = {"all": vals[0], "hi": vals[-1], "lo": vals[0], "mid": vals[1] if len(vals) == 3 else None}
         if vals[0] == vals[-1]:
             assert set(got) == ({"all"} if len(vals) > 1 else {"hi"})
-            only = got.get("all") or got["hi"]
-            assert only["text"] == fixed(vals[0], d) and only["box"]["l"] >= max(q["x"] for q in row) + DOT
         else:
             assert {"lo", "hi"} <= set(got) <= {"lo", "hi", "mid"}
-            assert got["lo"]["text"] == fixed(vals[0], d) and got["hi"]["text"] == fixed(vals[-1], d)
-            assert got["hi"]["box"]["l"] >= max(q["x"] for q in row) + DOT
-            assert got["lo"]["box"]["r"] <= min(q["x"] for q in row) - DOT
-            if "mid" in got:
-                assert len(vals) == 3 and got["mid"]["text"] == fixed(vals[1], d)
-                assert got["mid"]["box"]["l"] <= dots[(got["mid"]["k"], i)]["x"] <= got["mid"]["box"]["r"]
+            assert "mid" not in got or (len(vals) == 3 and vals[0] < vals[1] < vals[2])
+        for kind, q in got.items():
+            b = q["box"]
+            own = [o for o in row if o["v"] == value[kind]]
+            rest = [o for o in row if o["v"] != value[kind]]
+            assert q["text"] == fixed(value[kind], d) and q["k"] in [o["k"] for o in own]
+            # every number stands nearest its own dot: nearer than to any other dot of the row
+            assert min(_gap(b, o) for o in own) < min([_gap(b, o) for o in rest] or [float("inf")]), (q, row)
+            # ... right beside, above or below it (the dots of one value share one number)
+            assert min(_gap(b, o) - _rad(o) for o in own) <= 5, (q, own)
+            # the lowest stands at the left of its dot and the highest at the right, wherever the plot keeps its side room
+            if kind in ("hi", "all"):
+                assert b["l"] >= max(o["x"] for o in own) + DOT
+            elif kind == "lo":
+                assert b["r"] <= min(o["x"] for o in own) - DOT
+            else:
+                assert b["l"] <= own[0]["x"] <= b["r"]
+            # inside the canvas and inside its row's band (below the name's line)
+            assert b["l"] >= 0 and b["r"] <= f["w"] and b["t"] >= bands[i]["top"] + head and b["b"] <= bands[i]["bottom"]
     for q in f["labels"]:
         b = q["box"]
-        assert b["l"] >= 0 and b["r"] <= f["w"] and b["t"] >= 0 and b["b"] <= f["h"]
-        assert abs((b["t"] + b["b"]) / 2 - f["rows"][q["row"]]) <= row_h / 2            # (inside its row)
         for o in f["dots"]:
-            assert _gap(b, o) >= DOT + (RING if o["chosen"] else 0) - 0.01, (q, o)
+            assert _gap(b, o) >= _rad(o) + 1 - 0.01, (q, o)
         boxes.append(b)
     # the names of the rows: beside the plot, or above each row on a narrow chart
     cut = False
@@ -1112,11 +1216,12 @@ def _check_spread(p, f, width, scheme="light"):
         assert b["l"] >= 0 and b["r"] <= f["w"] and b["t"] >= -3
         mid = (b["t"] + b["b"]) / 2
         if f["above"]:
-            assert mid == pytest.approx(f["rows"][q["i"]] - 23, abs=0.01)
+            # (on the line kept for it at the top of its row's band: no dot and no number reaches it)
+            assert b["t"] >= bands[q["i"]]["top"] and b["b"] <= bands[q["i"]]["top"] + HEAD
         else:
             assert mid == pytest.approx(f["rows"][q["i"]], abs=0.01) and b["r"] <= left
         for o in f["dots"]:
-            assert _gap(b, o) >= DOT + (RING if o["chosen"] else 0) - 0.01, (q, o)
+            assert _gap(b, o) >= _rad(o) - 0.01, (q, o)
         boxes.append(b)
     for a in range(len(boxes)):
         for b in range(a + 1, len(boxes)):
@@ -1265,15 +1370,19 @@ class TestSpreadBrowser:
         got = {p["id"]: page.evaluate(SPREAD_JS, p["id"]) for p in panels}
         for p in panels:
             _check_spread(p, got[p["id"]], width, scheme)
-        # dots on each other: two, three and six sources with one value stand apart vertically, at the same x
+        # dots on each other: two, three and six sources with one value stand apart vertically, at the same x —
+        # the chosen one on the row's line, the others in lanes above and below it (above first), none on another
         co = got["spco"]
-        for i, count in ((0, 2), (1, 3), (2, 6)):
+        for i, count, offs in ((0, 2, [0, 17]), (1, 3, [17, 0, -17]), (2, 6, [17, -17, 31, 0, -31, 45])):
             same = sorted((q for q in co["dots"] if q["row"] == i and q["v"] in (120, 200, 150)), key=lambda q: q["k"])
             assert len(same) == count and len({round(q["x"], 2) for q in same}) == 1
-            ys = [q["y"] for q in same]
-            assert ys == sorted(ys) and all(b - a >= 3.5 for a, b in zip(ys, ys[1:]))                # (the first source on top)
-            assert sum(ys) / count == pytest.approx(co["rows"][i], abs=0.01)                          # (around the row's line)
+            assert [co["rows"][i] - q["y"] for q in same] == pytest.approx(offs, abs=0.01)
+            ys = sorted(q["y"] for q in same)
+            assert all(b - a >= 2 * DOT + 2 + LANE_GAP for a, b in zip(ys, ys[1:]))
         assert [q["kind"] for q in co["labels"] if q["row"] == 2] == ["all"]
+        # (the row of six is taller than the row of two: its lanes need the room)
+        tall = [r["bottom"] - r["top"] for r in co["bands"]]
+        assert tall[2] > tall[0] + 40 and tall[2] == max(tall)
         # a single source in a row: its dot, its number, no line
         single = got["spsingle"]
         assert [q["text"] for q in single["labels"] if q["row"] == 0] == ["310"] and 0 not in [q["row"] for q in single["lines"]]
@@ -1393,4 +1502,215 @@ class TestALongWordNeverWidensThePage:
         _check_area(area_long(), page.evaluate(AREA_JS, "arlong"), width, scheme)
         _check_spread(spread_long(), page.evaluate(SPREAD_JS, "splong"), width, scheme)
         _check_area(area_large(), page.evaluate(AREA_JS, "arbig"), width, scheme)
+        page.close()
+
+
+# --------------------------------------------------------------------------
+# spread: sources that say nearly the same (a pile of dots); area: many periods
+# --------------------------------------------------------------------------
+
+PILE_NAMES = ["白書", "調査会社Aの年次レポート（a.example.com）", "調査会社B", "業界団体統計（stat.example.org）", "四季報", "example.org"]
+
+
+def spread_pile():
+    """Five sources within about 1 % of each other and one far away (the
+    chosen one is in the pile); a pile with the outlier inside the group's
+    reach; a row where every source says the same."""
+    return spread("pile", ["世界市場 2030", "国内市場 2030", "全出典が同じ値"],
+                  [(PILE_NAMES[0], [5010, 300, 150]), (PILE_NAMES[1], [5000, 300, 150]), (PILE_NAMES[2], [5030, 304, 150]),
+                   (PILE_NAMES[3], [4990, 620, 150]), (PILE_NAMES[4], [5020, None, 150]), (PILE_NAMES[5], [7400, 298, None])],
+                  [1, 0, 2], unit="億ドル", title="世界市場規模の予測（億ドル）")
+
+
+def spread_agree():
+    """Every source of the panel says the same: the spec widens the range
+    (lo < hi), the dots stand in lanes and the number is printed once."""
+    p = spread("agree", ["2030"], [(PILE_NAMES[1], [1200.0]), (PILE_NAMES[3], [1200.0]), (PILE_NAMES[0], [1200.0]),
+                                   (PILE_NAMES[5], [1200.0])], [0], row_kind="period", decimals=1)
+    assert p["x_range"][0] < 1200.0 < p["x_range"][1]
+    return p
+
+
+def random_pile(rnd, k):
+    """Rows whose sources mostly agree to within a percent or so (some
+    exactly), now and then with one far away; any of them may be the chosen one."""
+    n, m, d = rnd.randint(1, 6), rnd.randint(2, 6), rnd.choice([0, 1, 2])
+    cols = [[None] * n for _ in range(m)]
+    for i in range(n):
+        base = rnd.choice([1, 1, -1]) * rnd.uniform(20, 9000)
+        ks = rnd.sample(range(m), rnd.randint(2, m))
+        tight = rnd.choice([0.0, 0.002, 0.01, 0.03])
+        for k2 in ks:
+            cols[k2][i] = round(base * (1 + rnd.uniform(-tight, tight)), rnd.choice([0, 1, 2]))
+        if rnd.random() < 0.5:
+            cols[rnd.choice(ks)][i] = round(base * rnd.choice([0.4, 0.7, 1.5, 2.2]), 1)
+    chosen = [rnd.choice([None] + [k2 for k2 in range(m) if cols[k2][i] is not None] * 2) for i in range(n)]
+    basis = {name: [rnd.choice(["公表"] * 4 + ["推定"]) for _ in range(n)] for name in PILE_NAMES[:m]}
+    return spread(f"rp{k}", [f"項目{i + 1}" for i in range(n)], list(zip(PILE_NAMES[:m], cols)), chosen, decimals=d, basis=basis)
+
+
+class TestSpreadPiles:
+
+    @pytest.mark.parametrize("width,scheme", [(390, "light"), (390, "dark"), (520, "light"), (900, "light"), (900, "dark")])
+    def test_close_values_stand_in_lanes(self, browser, tmp_path, width, scheme):
+        panels = [spread_pile(), spread_agree()]
+        page, errors, _ = _open(browser, tmp_path, panels, width, scheme)
+        assert errors == [] and page.evaluate(FITS) and page.evaluate(INSIDE)
+        got = {p["id"]: page.evaluate(SPREAD_JS, p["id"]) for p in panels}
+        for p in panels:
+            # (no two dots overlap, every dot inside its band, the chosen one on the line, every number nearest its own dot)
+            _check_spread(p, got[p["id"]], width, scheme)
+        f = got["pile"]
+        row = sorted((q for q in f["dots"] if q["row"] == 0), key=lambda q: q["k"])
+        pile, far = row[:5], row[5]
+        # the five that nearly agree would stand on each other: five heights, the chosen one on the row's line
+        assert max(q["x"] for q in pile) - min(q["x"] for q in pile) < 2 * DOT
+        assert len({round(q["y"], 1) for q in pile}) == 5 and pile[1]["chosen"] and pile[1]["y"] == pytest.approx(f["rows"][0], abs=0.01)
+        assert far["dy"] == 0
+        # the lowest of the pile: its number beside its own dot, at that dot's height — not beside the ringed one
+        lo = next(q for q in f["labels"] if q["row"] == 0 and q["kind"] == "lo")
+        assert lo["text"] == "4,990" and lo["k"] == 3
+        assert (lo["box"]["t"] + lo["box"]["b"]) / 2 == pytest.approx(pile[3]["y"], abs=0.01)
+        assert 0 < pile[3]["x"] - lo["box"]["r"] <= DOT + 1 + RING + 3.01
+        assert _gap(lo["box"], pile[3]) < min(_gap(lo["box"], q) for q in row if q is not pile[3])
+        hi = next(q for q in f["labels"] if q["row"] == 0 and q["kind"] == "hi")
+        assert hi["text"] == "7,400" and (hi["box"]["t"] + hi["box"]["b"]) / 2 == pytest.approx(far["y"], abs=0.01)
+        # four or five dots: the lowest and the highest only
+        assert sorted(q["kind"] for q in f["labels"] if q["row"] == 1) == ["hi", "lo"]
+        # the rows are as tall as their lanes need: the canvas grew with them
+        tall = [r["bottom"] - r["top"] for r in f["bands"]]
+        assert min(tall) > ROW + 20 and f["h"] > max(150, ROW * 3 + 64) and f["h"] == f["box"]
+        # every source says the same: the dots in lanes at one x, one number at the right of them
+        for g, i, count in ((f, 2, 5), (got["agree"], 0, 4)):
+            same = [q for q in g["dots"] if q["row"] == i]
+            assert len(same) == count and len({round(q["x"], 2) for q in same}) == 1 and len({round(q["y"], 1) for q in same}) == count
+            only = [q for q in g["labels"] if q["row"] == i]
+            assert [q["kind"] for q in only] == ["all"] and only[0]["box"]["l"] >= same[0]["x"] + DOT
+            assert g["lines"] and all(q["x0"] == q["x1"] for q in g["lines"] if q["row"] == i)
+        assert got["agree"]["labels"][0]["text"] == "1,200.0"
+        # (long source names 「title（host）」 are whole in the legend box)
+        assert PILE_NAMES[1] in f["legend"].split("\n") and PILE_NAMES[3] in f["legend"].split("\n")
+        page.close()
+
+    @pytest.mark.parametrize("width", [390, 520, 900])
+    def test_a_sweep_of_piles(self, browser, tmp_path, width):
+        rnd = random.Random(7700 + width)
+        panels = [random_pile(rnd, k) for k in range(24)]
+        moved = rings = numbers = 0
+        for part in (panels[:12], panels[12:]):
+            page, errors, _ = _open(browser, tmp_path, part, width)
+            assert errors == [] and page.evaluate(FITS) and page.evaluate(INSIDE)
+            for p in part:
+                f = page.evaluate(SPREAD_JS, p["id"])
+                _check_spread(p, f, width)
+                moved += sum(1 for q in f["dots"] if q["dy"])
+                rings += sum(1 for q in f["dots"] if q["chosen"])
+                numbers += len(f["labels"])
+            page.close()
+        # (the sweep did look at piles, at chosen dots and at numbers)
+        assert moved >= 40 and rings >= 20 and numbers >= 60
+
+    def test_a_resize_lays_the_lanes_out_again(self, browser, tmp_path):
+        p = spread_pile()
+        page, errors, _ = _open(browser, tmp_path, [p], 900)
+        first = page.evaluate(SPREAD_JS, "pile")
+        _check_spread(p, first, 900)
+        page.set_viewport_size({"width": 390, "height": 900})
+        page.wait_for_timeout(1500)
+        narrow = page.evaluate(SPREAD_JS, "pile")
+        _check_spread(p, narrow, 390)
+        # (a narrow chart keeps a line for each name above its row: the canvas is taller)
+        assert narrow["above"] and narrow["h"] >= first["h"] + 3 * HEAD - 1
+        page.set_viewport_size({"width": 900, "height": 900})
+        page.wait_for_timeout(1500)
+        again = page.evaluate(SPREAD_JS, "pile")
+        _check_spread(p, again, 900)
+        assert again["h"] == first["h"] and [q["dy"] for q in again["dots"]] == [q["dy"] for q in first["dots"]]
+        assert errors == [] and page.evaluate(FITS)
+        page.close()
+
+    def test_a_height_written_by_hand_is_the_least(self, browser, tmp_path):
+        # (a panel height larger than the rows need is kept: the rows share it)
+        p = dict(spread_example(), height=520)
+        page, errors, _ = _open(browser, tmp_path, [p], 900)
+        f = page.evaluate("""id => { const c = Chart.getChart('cv_' + id); return { h: c.height, least: c.$least,
+          rows: c.$spread.rows.map(r => r.bottom - r.top), dy: c.$spread.dots.map(q => q.dy) }; }""", "s5_sp")
+        assert errors == [] and f["h"] == f["least"] == 520 and min(f["rows"]) > 140 and max(f["rows"]) - min(f["rows"]) < 0.01
+        assert f["dy"] == [0] * 7
+        page.close()
+
+
+def area_periods(pid, labels, x):
+    n = len(labels)
+    return area(pid, labels, x, [("国内", [100 + 5 * j for j in range(n)]), ("海外", [60 + 3 * j for j in range(n)]),
+                                 ("その他", [20 + j for j in range(n)])])
+
+
+def area_tick_gallery():
+    months = [f"{2019 + k // 12}年{k % 12 + 1}月" for k in range(36)]
+    return [area_periods("tk12", *quarters(12)), area_periods("tk24", *quarters(24)), area_periods("tk16", *quarters(16)),
+            area_periods("tk8", *years(8)), area_periods("tk36", months, [2019 + k / 12 for k in range(36)]),
+            area_periods("tk2", *years(2)), area_periods("tk1", *years(1)),
+            area_periods("tklong", [f"{2015 + k}年度（第{k + 1}期）" for k in range(10)], [float(2015 + k) for k in range(10)])]
+
+
+class TestAreaTicks:
+
+    @pytest.mark.parametrize("width,scheme", [(390, "light"), (390, "dark"), (520, "light"), (900, "light")])
+    def test_the_period_texts_never_touch(self, browser, tmp_path, width, scheme):
+        panels = area_tick_gallery() + [area6x24("tk6")]
+        page, errors, _ = _open(browser, tmp_path, panels, width, scheme)
+        assert errors == [] and page.evaluate(FITS) and page.evaluate(INSIDE)
+        shown = {}
+        for p in panels:
+            f = page.evaluate(AREA_JS, p["id"])
+            _check_area(p, f, width, scheme)
+            # (measured boxes: no two texts closer than the gap; the first and the last period are there)
+            idx = shown[p["id"]] = _check_area_ticks(p, f)
+            boxes = f["ticks"]["drawn"]
+            assert all(b["l"] - a["r"] >= AREA_TICK_GAP - 0.01 for a, b in zip(boxes, boxes[1:]))
+            assert idx[0] == 0 and idx[-1] == len(p["labels"]) - 1
+            assert boxes[0]["text"] == p["labels"][0] and boxes[-1]["text"] == p["labels"][-1]
+            # (the texts stay on the canvas)
+            assert boxes[0]["l"] >= 0 and boxes[-1]["r"] <= f["w"]
+        assert shown["tk2"] == [0, 1] and shown["tk1"] == [0]
+        # never more than the periods allow, and not thinned to nothing on a wide page
+        assert all(len(v) <= 9 for v in shown.values())
+        if width == 900:
+            assert len(shown["tk12"]) >= 5 and len(shown["tk24"]) >= 5 and shown["tk8"] == list(range(8))
+        page.close()
+
+    @pytest.mark.parametrize("width", [390, 520, 900])
+    def test_a_seeded_random_set(self, browser, tmp_path, width):
+        rnd = random.Random(31300 + width)
+        panels = []
+        for k in range(10):
+            n = rnd.choice([5, 9, 12, 13, 16, 20, 24, 30])
+            kind = rnd.choice(["q", "y", "m"])
+            if kind == "q":
+                labels, x = quarters(n, rnd.randint(1998, 2020))
+            elif kind == "y":
+                labels, x = years(n, rnd.randint(1990, 2010))
+            else:
+                labels, x = [f"{2020 + j // 12}-{j % 12 + 1:02d}" for j in range(n)], [2020 + j / 12 for j in range(n)]
+            panels.append(area_periods(f"tr{k}", labels, x))
+        page, errors, _ = _open(browser, tmp_path, panels, width)
+        assert errors == [] and page.evaluate(FITS)
+        for p in panels:
+            idx = _check_area_ticks(p, page.evaluate(AREA_JS, p["id"]))
+            assert idx[0] == 0 and idx[-1] == len(p["labels"]) - 1
+        page.close()
+
+    def test_a_resize_thins_the_texts_again(self, browser, tmp_path):
+        p = area_periods("tk24", *quarters(24))
+        page, errors, _ = _open(browser, tmp_path, [p], 900)
+        wide = _check_area_ticks(p, page.evaluate(AREA_JS, "tk24"))
+        page.set_viewport_size({"width": 390, "height": 900})
+        page.wait_for_timeout(1500)
+        narrow = _check_area_ticks(p, page.evaluate(AREA_JS, "tk24"))
+        assert len(narrow) < len(wide) and narrow[0] == 0 and narrow[-1] == 23
+        page.set_viewport_size({"width": 900, "height": 900})
+        page.wait_for_timeout(1500)
+        assert _check_area_ticks(p, page.evaluate(AREA_JS, "tk24")) == wide
+        assert errors == [] and page.evaluate(FITS)
         page.close()

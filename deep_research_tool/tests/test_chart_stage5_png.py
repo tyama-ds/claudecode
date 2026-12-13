@@ -48,7 +48,8 @@ QA_KEYS = {"size_px", "spill", "label_overlaps", "tick_overlaps", "label_on_titl
 AREA_FACTS = {"area_bands", "area_periods", "area_markers", "area_hatched", "area_labels", "area_totals",
               "area_label_leaders"}
 SPREAD_FACTS = {"spread_rows", "spread_sources", "spread_dots", "spread_hollow", "spread_rings", "spread_ranges",
-                "spread_nudged", "spread_value_labels", "spread_labels_forced"}
+                "spread_nudged", "spread_value_labels", "spread_labels_forced", "spread_value_leaders",
+                "value_labels_misattached"}
 AREA_NOTE = "積み上げた高さは、図に描いた内訳の合計です（出典に内訳のある項目のみ）"
 HATCH_NOTE = "斜線＝換算・二次の値"
 PARTIAL_NOTE = "内訳の合計は、全体の値より小さい期があります"
@@ -229,6 +230,16 @@ def spread_rounding():
                      decimals=2, row_kind="entity")
 
 
+def spread_equal():
+    """What the spec hands over when every dot of the chart has one value:
+    an x range widened around it, and sources named 「title（host）」."""
+    panel = spread_of("s5_spe", ["A社", "B社", "C社"],
+                      ["EV 市場の見通し 2024（example.com）", "自動車販売統計（stats.example.org）", "年次報告（example.net）"],
+                      [[250, 250, 250], [250, None, 250], [250, None, None]], [1, 0, None], row_kind="entity")
+    panel["x_range"] = [230.0, 270.0]
+    return panel
+
+
 def spread_random(seed):
     r = random.Random(seed)
     n, m = r.randint(1, 8), r.randint(2, 6)
@@ -262,7 +273,7 @@ LIMITS = {"area_min": area_min, "area_max": area_max, "area_dominant": area_domi
           "area_big": area_big, "area_2x24": lambda: area_max(parts=2, pid="s5_ar224"),
           "area_6x3": lambda: area_max(periods=3, pid="s5_ar63"),
           "spread_min": spread_min, "spread_max": spread_max, "spread_wide": spread_wide,
-          "spread_same": spread_same}
+          "spread_same": spread_same, "spread_equal": spread_equal}
 
 
 @pytest.fixture
@@ -442,6 +453,32 @@ def _spread_dots(fig, panel):
     return out
 
 
+def _dot_gap(box, dot):
+    """px between a number's box and the edge of a dot (as _spread_dots gives it)."""
+    _ln, px, py, r = dot
+    return math.hypot(max(box.x0 - px, 0, px - box.x1), max(box.y0 - py, 0, py - box.y1)) - r
+
+
+def _spread_numbers(fig, panel, dots=None):
+    """Every printed number, measured on the figure: (text artist, row, the
+    px to the nearest dot with ITS value, the px to the nearest other dot of
+    the row (inf: none), the thin line that ties it to its dot or None)."""
+    ax = fig.axes[0]
+    dots = dots or _spread_dots(fig, panel)
+    out = []
+    for t in _gids(ax, RP._SPREAD_VALUE_GID, "texts"):
+        j, k = (int(v) for v in t.get_gid().split(":")[1:])
+        box = _box(fig, t)
+        value = panel["series"][k]["values"][j]
+        row = {kk: d for (jj, kk), d in dots.items() if jj == j}
+        own = [_dot_gap(box, d) for kk, d in row.items() if panel["series"][kk]["values"][j] == value]
+        rest = [_dot_gap(box, d) for kk, d in row.items() if panel["series"][kk]["values"][j] != value]
+        lines = [a for a in ax.texts if a.get_gid() == f"{RP._SPREAD_LEADER_GID}:{j}:{k}"]
+        assert len(lines) <= 1
+        out.append((t, j, min(own), min(rest, default=math.inf), lines[0] if lines else None))
+    return out
+
+
 def _check_spread(fig, qa, panel):
     """The geometry every spread chart keeps, measured on the figure."""
     ax = fig.axes[0]
@@ -514,13 +551,35 @@ def _check_spread(fig, qa, panel):
     for t, b in zip(texts, boxes):
         j, k = (int(v) for v in t.get_gid().split(":")[1:])
         assert plot.x0 <= b.x0 and b.x1 <= plot.x1 and plot.y0 - 1 <= b.y0 and b.y1 <= plot.y1 + 1
-        for (jj, _k), (_ln, px, py, r) in dots.items():
+        assert bands[j][0] <= b.y0 and b.y1 <= bands[j][1]               # in its own row
+        for _key, (_ln, px, py, r) in dots.items():
             assert math.hypot(max(b.x0 - px, 0, px - b.x1), max(b.y0 - py, 0, py - b.y1)) >= r - 0.5
-            # (in its own row, at its dot or at the pile of dots its dot is part of)
-            assert bands[j][0] <= b.y0 and b.y1 <= bands[j][1]
-            _ln, px, py, _r = dots[(j, k)]
-            widest = max(d[3] for (jj, _k), d in dots.items() if jj == j)
-            assert max(b.x0 - px, 0, px - b.x1) <= widest + 4
+    # each number reads as its own dot's: that dot is nearer to it than any other dot of the
+    # row — or a thin line ties the number to its dot
+    numbers = _spread_numbers(fig, panel, dots)
+    assert [t for t, *_r in numbers] == texts
+    tied = 0
+    for t, j, own, rest, line in numbers:
+        if line is None:
+            assert own < rest, (t.get_text(), own, rest)
+            continue
+        tied += 1
+        k = int(t.get_gid().split(":")[2])
+        same = [d for (jj, kk), d in dots.items() if jj == j and series[kk]["values"][j] == series[k]["values"][j]]
+        # the line: thin, from the number's box to one of the dots with that value
+        assert line.get_text() == "" and line.arrow_patch is not None and line.arrow_patch.get_linewidth() < 1
+        assert any((line.xy[0], line.xy[1]) == (d[0].get_xdata()[0], d[0].get_ydata()[0]) for d in same)
+        at = ax.transData.transform(line.xy)
+        x, y = (at[i] + line.xyann[i] * fig.dpi / 72.0 for i in (0, 1))
+        b = _box(fig, t)
+        assert b.x0 - 1 <= x <= b.x1 + 1 and b.y0 - 1 <= y <= b.y1 + 1
+        # (it crosses no other dot of the row)
+        for (jj, kk), (_ln, px, py, r) in dots.items():
+            if jj == j and series[kk]["values"][j] != series[k]["values"][j]:
+                assert RP._seg_dist((px, py), tuple(at), (x, y)) >= r
+    leaders = _gids(ax, RP._SPREAD_LEADER_GID, "texts")
+    assert qa["spread_value_leaders"] == len(leaders) == tied
+    assert qa["value_labels_misattached"] == 0
     assert not any(_crossing(boxes[a], boxes[b]) for a in range(len(boxes)) for b in range(a + 1, len(boxes)))
     return dots, texts
 
@@ -955,6 +1014,96 @@ class TestSpread:
             assert got <= (len(values) if count <= 3 else 2)
 
 
+class TestNumbersBelongToTheirDots:
+    """A printed number must read as ITS dot's value: nearer to that dot than
+    to any other dot of the row, or tied to it by a thin line."""
+
+    # (seed, how the row is found): the two panels of the review
+    @pytest.mark.parametrize("seed,row", [(68, 7), (112, "世界")])
+    def test_the_reviewed_panels(self, draw, seed, row):
+        panel = spread_random(seed)
+        j = row if isinstance(row, int) else panel["labels"].index(row)
+        fig, qa, _path = draw(panel)
+        _clean(qa)
+        dots, texts = _check_spread(fig, qa, panel)
+        assert qa["value_labels_misattached"] == 0 and qa["spread_labels_forced"] == 0
+        mine = [(t, own, rest, line) for t, jj, own, rest, line in _spread_numbers(fig, panel, dots) if jj == j]
+        assert all(line is not None or own < rest for _t, own, rest, line in mine)
+        # the row's lowest and highest value are still printed
+        values = sorted(float(s["values"][j]) for s in panel["series"] if s["values"][j] is not None)
+        decimals = panel["decimals"]
+        printed = {t.get_text() for t, *_r in mine}
+        assert {RP._heat_text(values[0], decimals, True), RP._heat_text(values[-1], decimals, True)} <= printed
+
+    @pytest.mark.parametrize("seed", range(32, 192))
+    def test_random_panels_never_print_a_number_at_another_dot(self, draw, seed):
+        panel = spread_random(seed)
+        fig, qa, _path = draw(panel)
+        _clean(qa)
+        assert qa["value_labels_misattached"] == 0 and qa["spread_labels_forced"] == 0
+        _dots, texts = _check_spread(fig, qa, panel)
+        for j in range(len(panel["labels"])):
+            values = {float(s["values"][j]) for s in panel["series"] if s["values"][j] is not None}
+            assert len(_row_values(texts, j)) >= min(2, len(values))      # the two ends are never left out
+
+    def test_a_pile_of_nearly_equal_values_keeps_each_number_at_its_own_dot(self, draw):
+        # six dots piled on nearly one value at the right edge of the plot
+        panel = spread_of("s5_spt", ["A社", "B社"], ["出典X", "出典Y", "出典Z", "出典W", "出典V", "出典U"],
+                          [[100000.0, 10.0], [100001.0, 20.0], [100002.0, None], [100003.0, None],
+                           [100004.0, None], [100005.0, None]], [2, None], row_kind="entity")
+        fig, qa, _path = draw(panel)
+        _clean(qa)
+        dots, texts = _check_spread(fig, qa, panel)
+        assert _row_values(texts, 0) == ["100,000", "100,005"]
+        assert qa["value_labels_misattached"] == 0
+        for _t, _j, own, rest, line in _spread_numbers(fig, panel, dots):
+            assert line is not None or own < rest
+
+    def test_one_value_in_every_row_with_a_widened_range(self, draw):
+        panel = spread_equal()
+        fig, qa, _path = draw(panel)
+        _clean(qa)
+        dots, texts = _check_spread(fig, qa, panel)
+        assert [_row_values(texts, j) for j in range(3)] == [["250"], ["250"], ["250"]]
+        assert qa["value_labels_misattached"] == 0 and qa["spread_value_leaders"] == 0
+        assert {ln.get_xdata()[0] for ln, *_r in dots.values()} == {250.0}
+        assert [_squeeze(v) for v in _legends(fig)[1][0]] == [_squeeze(s["name"]) for s in panel["series"]]
+
+    def test_the_fact_counts_a_number_placed_at_another_dot(self):
+        # two dots of one row, 40 px apart, radius 5; a number 30 x 10 px
+        dots = [(100.0, 50.0, 5.0), (140.0, 50.0, 5.0)]
+
+        def right_of(i, gap=3.0):
+            x = dots[i][0] + dots[i][2] + gap
+            return (x, 45.0, x + 30.0, 55.0)
+
+        def left_of(i, gap=3.0):
+            x = dots[i][0] - dots[i][2] - gap
+            return (x - 30.0, 45.0, x, 55.0)
+        count = RP._spread_misattached
+        assert count([(dots, [(left_of(0), [0], False), (right_of(1), [1], False)])]) == 0
+        # the first dot's number printed right of the SECOND dot: wrong dot
+        assert count([(dots, [(right_of(1), [0], False)])]) == 1
+        # ... unless a thin line ties it to its own dot
+        assert count([(dots, [(right_of(1), [0], True)])]) == 0
+        # between the two, nearer to the other one; exactly halfway (a tie) is not attached either
+        assert count([(dots, [((116.0, 45.0, 133.0, 55.0), [0], False)])]) == 1
+        assert count([(dots, [((110.0, 45.0, 130.0, 55.0), [0], False)])]) == 1
+        assert count([(dots, [((108.0, 45.0, 126.0, 55.0), [0], False)])]) == 0
+        # one number for two dots with the same value: either of them may be the nearest
+        assert count([(dots, [(right_of(1), [0, 1], False)])]) == 0
+        # a row with one dot; rows are counted separately and summed
+        assert count([(dots[:1], [(right_of(0), [0], False)])]) == 0
+        assert count([(dots, [(right_of(1), [0], False), (left_of(0), [1], False)]),
+                      (dots, [(right_of(1), [0], False)]), (dots, [])]) == 3
+        assert count([]) == 0
+
+    def test_the_gap_is_measured_from_the_box_to_the_dots_edge(self):
+        assert RP._dot_gap((10.0, 0.0, 20.0, 10.0), (0.0, 5.0, 4.0)) == pytest.approx(6.0)
+        assert RP._dot_gap((10.0, 0.0, 20.0, 10.0), (15.0, 5.0, 4.0)) == pytest.approx(-4.0)     # the dot is under it
+        assert RP._dot_gap((3.0, 4.0, 20.0, 10.0), (0.0, 0.0, 1.0)) == pytest.approx(4.0)        # (a corner)
+
+
 class TestLanes:
     def test_far_dots_stay_where_they_are(self):
         assert RP._spread_lanes([0.0, 40.0, 90.0], [5.0, 5.0, 5.0], None) == [0.0, 0.0, 0.0]
@@ -1085,7 +1234,7 @@ class TestOtherFormsUntouched:
     def test_they_never_take_the_stage_4b_code(self, tmp_path, monkeypatch):
         def boom(*args, **kwargs):
             raise AssertionError("another form went through the stage-4b code")
-        for name in ("_draw_area", "_draw_spread", "_spread_lanes"):
+        for name in ("_draw_area", "_draw_spread", "_spread_lanes", "_spread_misattached"):
             monkeypatch.setattr(RP, name, boom)
         old, new = _other_panels()
         assert {p["form"] for p in old + new} == set(RP._DRAWN_FORMS + RP._NEW_FORMS) - set(RP._STAGE5_FORMS)

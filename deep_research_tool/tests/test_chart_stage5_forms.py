@@ -34,6 +34,8 @@ AREA_PARTIAL = "内訳の合計は、全体の値より小さい期がありま�
 FISCAL = "会計年度ベースの期（暦年とずれる場合あり）"
 SPREAD = "点は出典ごとの値です。平均や中央値などは計算していません（出典によって定義や範囲が異なる場合があります）"
 CHOSEN = "二重丸＝本文と他の図で使っている値"
+SAME = "どの出典も同じ値です"
+FISCAL_MIXED = "年度の値と暦年の値が混ざっています（出典によって対象の期間が異なります）"
 STACKED = ["stacked_bar", "stacked_hbar"]
 ZERO = dict.fromkeys(("donut", "slope", "line_period", "ridge", "scatter", "heatmap", "flow", "bubble", "rank",
                       "area", "spread"), 0)
@@ -92,6 +94,11 @@ ROWS = ["A社", "B社", "C社"]
 
 def _alt(value, eid, basis="二次", **src):
     return {"value": value, "basis": basis, "source": dict(_src(eid), **src)}
+
+
+def _u(eid):
+    """Who ``_src(eid)`` is in a layout: its page."""
+    return f"https://{eid}.example/x"
 
 
 def _said(values, others, labels=ROWS, kind="comparison", **kw):
@@ -311,10 +318,11 @@ class TestSpreadGate:
         assert forms._GATES["spread"] is forms.gate_spread
         code, lay = forms.spread_layout(d, "s")
         assert code is None and lay["row_kind"] == "entity" and lay["labels"] == ROWS
-        assert lay["sources"] == ["e1", "e2", "e3"]                  # the source of most rows first
+        assert lay["sources"] == [_u("e1"), _u("e2"), _u("e3")]      # the source of most rows first
         assert [{sid: (dot["value"], dot["chosen"]) for sid, dot in row.items()} for row in lay["rows"]] == [
-            {"e1": (120.0, True), "e2": (110.0, False), "e3": (131.0, False)},
-            {"e1": (80.0, True), "e2": (85.0, False)}, {"e1": (45.0, True)}]
+            {_u("e1"): (120.0, True), _u("e2"): (110.0, False), _u("e3"): (131.0, False)},
+            {_u("e1"): (80.0, True), _u("e2"): (85.0, False)}, {_u("e1"): (45.0, True)}]
+        assert lay["fiscal_mixed"] is False
         assert (lay["more_rows"], lay["single_rows"], lay["left_values"]) == (0, 0, 0)
 
     def test_rows_of_a_time_series_are_periods(self):
@@ -322,8 +330,8 @@ class TestSpreadGate:
                      labels=["2035", "2025", "2030"], kind="time", unit="万台", metric="EV販売台数")
         code, lay = forms.spread_layout(_data(s=late), "s")
         assert code is None and lay["row_kind"] == "period" and lay["labels"] == ["2025", "2030", "2035"]
-        assert [row["e1"]["value"] for row in lay["rows"]] == [1500.0, 3600.0, 6000.0]
-        assert lay["sources"] == ["e1", "e2", "e3"]                  # e2 and e3 cover two rows: first seen first
+        assert [row[_u("e1")]["value"] for row in lay["rows"]] == [1500.0, 3600.0, 6000.0]
+        assert lay["sources"] == [_u("e1"), _u("e2"), _u("e3")]      # e2 and e3 cover two rows: first seen first
         bad = dict(late, _labels=["2035", "later", "2030"])
         assert _spread(bad) == "not_time"
         assert _spread(dict(late, _labels=["2035", "2025Q1", "2030"])) == "mixed_gran"
@@ -372,21 +380,22 @@ class TestSpreadGate:
     def test_one_dot_per_source_and_row(self):
         twice = _said([120, 80, 45], [[(110, "e2"), (111, "e2"), (131, "e3")], [(85, "e2")], []])
         _code, lay = forms.spread_layout(_data(s=twice), "s")
-        assert {sid: dot["value"] for sid, dot in lay["rows"][0].items()} == {"e1": 120.0, "e2": 110.0, "e3": 131.0}
+        assert {sid: dot["value"] for sid, dot in lay["rows"][0].items()} == {
+            _u("e1"): 120.0, _u("e2"): 110.0, _u("e3"): 131.0}
 
     def test_a_value_that_is_no_number_is_left_out_and_counted(self):
         odd = _said([120, 80, 45], [[(float("nan"), "e2"), (131, "e3")], [("85", "e2")], [(float("inf"), "e4")]])
         code, lay = forms.spread_layout(_data(s=odd), "s")
-        assert code is None and lay["left_values"] == 3 and lay["sources"] == ["e1", "e3"]
+        assert code is None and lay["left_values"] == 3 and lay["sources"] == [_u("e1"), _u("e3")]
         assert lay["labels"] == ROWS and [len(row) for row in lay["rows"]] == [2, 1, 1]
 
     def test_the_chosen_value_may_be_no_dot(self):
         # the catalog chose a value the program worked out: the other sources' dots stay, unmarked
         s = _said([120, 80, 45], [[(110, "e2"), (131, "e3")], [(85, "e2")], []], basis=["導出", "公表", "公表"])
         code, lay = forms.spread_layout(_data(s=s), "s")
-        assert code is None and set(lay["rows"][0]) == {"e2", "e3"}
+        assert code is None and set(lay["rows"][0]) == {_u("e2"), _u("e3")}
         assert not any(dot["chosen"] for dot in lay["rows"][0].values())
-        assert lay["sources"] == ["e2", "e1", "e3"]
+        assert lay["sources"] == [_u("e2"), _u("e1"), _u("e3")]
 
     def test_more_than_eight_rows(self):
         labels = [f"{c}社" for c in "ABCDEFGHJKL"]
@@ -423,14 +432,68 @@ class TestSpreadGate:
         code, lay = forms.spread_layout(_data(s=s), "s")
         assert code is None and lay["labels"] == ROWS + ["合計"]
 
+    def test_a_fiscal_year_beside_a_calendar_year_is_flagged(self):
+        def lay(others, **kw):
+            code, out = forms.spread_layout(_data(s=_said([120, 80, 45], others, unit="万台", **kw)), "s")
+            assert code is None
+            return out
+        fy = dict(_alt(110, "e2"), fiscal_differs=True)
+        assert lay([[fy, (131, "e3")], [(85, "e2")], []])["fiscal_mixed"] is True
+        assert lay([[(110, "e2"), (131, "e3")], [(85, "e2")], []])["fiscal_mixed"] is False
+        # only what is drawn counts: the chosen value is no dot, the two others agree with each other
+        both = [[fy, dict(_alt(131, "e3"), fiscal_differs=True)], [(85, "e2")], []]
+        assert lay(both, basis=["導出", "公表", "公表"])["fiscal_mixed"] is False
+        assert lay(both)["fiscal_mixed"] is True
+        # anything but True is no flag
+        assert lay([[dict(_alt(110, "e2"), fiscal_differs="yes"), (131, "e3")], [], []])["fiscal_mixed"] is False
+
     def test_who_a_source_is(self):
         sid = forms.spread_source_id
-        assert sid({"evidence_id": "ev1", "url": "https://a.example/x", "title": "T"}) == "ev1"
-        assert sid({"url": "https://www.a.example/x", "title": " T "}) == "a.example|T"
-        assert sid({"url": "https://a.example/y", "title": "T"}) == "a.example|T"      # one document, two pages
-        assert sid({"url": "https://a.example/y", "title": "U"}) == "a.example|U"
+        # the page first: two pieces of evidence from one page are one source
+        page = "https://a.example/x"
+        assert sid({"evidence_id": "ev1", "url": page, "title": "T"}) == page
+        assert sid({"evidence_id": "ev2", "url": page, "title": "another reading"}) == page
+        for spelled in ("HTTPS://A.Example/x", page + "/", page + "#table-3", " " + page + " ",
+                        page + "?utm_source=mail"):
+            assert sid({"evidence_id": "ev9", "url": spelled}) == page, spelled
+        # another page, another host, another query: another source
+        others = {sid({"url": u, "evidence_id": "ev1", "title": "T"}) for u in (
+            "https://a.example/y", "https://www.a.example/x", "https://a.example/x?year=2024",
+            "http://a.example/x")}
+        assert len(others) == 4 and page not in others
+        assert sid({"url": "https://a.example/x?b=2&a=1"}) == sid({"url": "https://a.example/x?a=1&b=2"})
+        # no URL: the evidence, then the title
+        assert sid({"evidence_id": "ev1", "url": "", "title": "T"}) == sid({"evidence_id": "ev1"}) == "ev1"
+        assert sid({"url": "", "title": " T "}) == "|T"
         assert sid({"url": "", "title": ""}) == sid(None) == sid("x") == sid({}) == ""
         assert sid({"url": "not a url"}) == "not a url"
+        assert forms.canonical_url(None) == forms.canonical_url("") == forms.canonical_url(" ") == ""
+        assert forms.canonical_url("https://A.example") == forms.canonical_url("https://a.example/") == \
+            "https://a.example"
+        assert forms.canonical_url(5) == "5" and forms.canonical_url("http://[bad") == "http://[bad"
+
+    def test_one_page_is_one_source(self):
+        # (review) two evidence ids of ONE page were two sources: a spread of a page against itself
+        page = {"url": "https://research.example.com/report", "title": "調査レポート"}
+        s = _said([120, 80, 45], [[], [], []], unit="万台")
+        s["sources"] = [dict(page, evidence_id=f"ev{i}") for i in range(3)]
+        s["alternatives"] = [[_alt(110, "ev8", url=page["url"] + "#p2"), _alt(131, "ev9", url=page["url"] + "/")],
+                             [_alt(85, "ev8", url="HTTPS://Research.Example.com/report")], []]
+        assert forms.spread_layout(_data(s=s), "s") == ("no_spread_rows", {})
+        assert _spread(s) == "no_spread_rows" and forms.spread_series(_data(s=s)) == []
+        assert "spread の条件を満たしません（no_spread_rows）" in _reason(_spread_panel(), _data(s=s))
+        # the same evidence id on two pages (a crawl that numbers per site) is two sources
+        s["alternatives"] = [[_alt(110, "ev0", url="https://other.example.com/a")],
+                             [_alt(85, "ev0", url="https://other.example.com/a")], []]
+        code, lay = forms.spread_layout(_data(s=s), "s")
+        assert code is None and lay["sources"] == [page["url"], "https://other.example.com/a"]
+        assert [len(row) for row in lay["rows"]] == [2, 2, 1]
+        # without a URL the evidence id tells sources apart, as before
+        s["sources"] = [{"evidence_id": "e1", "url": "", "title": "t"}] * 3
+        s["alternatives"] = [[{"value": 110, "basis": "二次", "source": {"evidence_id": "e2", "title": "t"}}],
+                             [{"value": 85, "basis": "二次", "source": {"evidence_id": "e1", "title": "u"}}], []]
+        code, lay = forms.spread_layout(_data(s=s), "s")
+        assert code is None and lay["sources"] == ["e1", "e2"] and [len(row) for row in lay["rows"]] == [2, 1, 1]
 
     @pytest.mark.parametrize("data, key", [(None, "a"), ({}, "a"), ({"a": 1}, "a"), ({"a": {}}, ["a"]),
                                            ({"a": {"values": [1], "labels_ref": "L", "kind": "comparison",
@@ -570,6 +633,44 @@ class TestChooseForm:
     ])
     def test_choose(self, requested, keys, expected):
         assert forms.choose_form(requested, keys, self._d()) == expected
+
+    def test_rates_in_percent_are_never_stacked_instead(self):
+        # (review) an area over % rates fell back to stacked bars: the bars added up margins
+        def pct(metric, labels=YEARS, a="｜国内", b="｜北米"):
+            kw = dict(unit="%", base="%", metric=metric, labels=labels)
+            return _data(a=_part(a, [12, 13, 11, 14][:len(labels)], **kw),
+                         b=_part(b, [8, 9, 10, 9][:len(labels)], **kw))
+        for metric in ("営業利益率", "成長率", "普及率", "売上高"):
+            d = pct(metric)
+            assert forms.gate_area(d, ["a", "b"]) == "unit_percent", metric
+            assert forms.choose_form("area", ["a", "b"], d) == ("area", None, "not_additive"), metric
+            assert "area の条件を満たしません（not_additive）" in _reason(_panel("area", "a", "b"), d)
+        # shares of one whole can still be stacked (never drawn as an area: the gate's code stays)
+        for metric in ("売上構成比", "市場シェア", "revenue share"):
+            d = pct(metric)
+            assert forms.choose_form("area", ["a", "b"], d) == ("stacked_bar", "area_unfit:unit_percent", None), metric
+        p = _one(_panel("area", "a", "b"), pct("売上構成比"))
+        assert (p["form"], p["form_reason"]) == ("stacked_bar", "area_unfit:unit_percent")
+        # one part that names a rate is enough
+        d = pct("売上構成比")
+        d["b"]["metric_key"] = "営業利益率｜北米"
+        assert forms.choose_form("area", ["a", "b"], d)[0] == "area"
+        # what stops the stack for another reason keeps that reason
+        assert forms.choose_form("area", ["a", "b"], pct("営業利益率", a="｜北米", b="｜海外")) == \
+            ("area", None, "overlapping_parts")
+        # an amount is not touched by the rule
+        assert forms.choose_form("area", ["jp", "est"], self._d()) == ("stacked_bar", "area_unfit:derived_values", None)
+
+    def test_a_flow_over_rates_in_percent_is_not_stacked_either(self):
+        def table(metric):
+            kw = dict(unit="%", base="%", metric=metric + "｜国内")
+            return _data(a=_cmp(ROWS, [12, 8, 15], **kw),
+                         b=_cmp(ROWS, [10, 9, 11], **dict(kw, metric=metric + "｜北米")))
+        d = table("営業利益率")
+        assert forms.gate_flow(d, ["a", "b"]) == "unit_percent"
+        assert forms.choose_form("flow", ["a", "b"], d) == ("flow", None, "not_additive")
+        assert forms.choose_form("flow", ["a", "b"], table("売上構成比")) == \
+            ("stacked_hbar", "flow_unfit:unit_percent", None)
 
     def test_a_fallback_never_stacks_what_fails_later_checks(self):
         # the first failing code is a forecast, but the parts also exceed the total: no bars either
@@ -861,13 +962,81 @@ class TestResolveSpread:
         # no two alike: two documents of one host, two with one title
         assert named(src("a", long, "https://a.example/1"), src("b", long + "2", "https://a.example/2"),
                      src("c", "年報", "https://c.example/z"), src("d", "年報", "https://d.example/z")) == \
-            ["a.example", "a.example (2)", "年報", "年報 (2)"]
+            ["a.example", "a.example (2)", "年報（c.example）", "年報（d.example）"]
         # neither a short title nor a host: the title cut, or a number
         assert named(src("a", long, ""), src("b", "", ""), src("c", " 短い\n題名 ", "")) == \
             [long[:23] + "…", "出典2", "短い 題名"]
         exact = "x" * 24
         assert named(src("a", exact, "https://a.example/1"), src("b", exact + "x", "https://b.example/1"),
                      src("c", "c", "")) == [exact, "b.example", "c"]
+
+    def test_sources_with_one_title_are_named_by_their_host(self):
+        # (review) 「年報」「年報 (2)」 did not say whose report is which
+        def named(*sources):
+            s = _cmp(["A社"], [100], sources=[sources[0]], unit="万台")
+            s["alternatives"] = [[{"value": 100 + i, "basis": "二次", "source": src}
+                                  for i, src in enumerate(sources[1:], 1)]]
+            return [x["name"] for x in _one(_spread_panel(), _data(s=s))["series"]]
+
+        def src(eid, title, url):
+            return {"evidence_id": eid, "title": title, "url": url}
+        assert named(src("a", "年報", "https://www.a-corp.example/ir"), src("b", "年報", "https://b-corp.example/ir"),
+                     src("c", "統計", "https://c.example/z")) == ["年報（a-corp.example）", "年報（b-corp.example）", "統計"]
+        # the same host too (two pages of one site), or no URL: the counter
+        other = src("z", "統計", "https://z.example/z")
+        assert named(src("a", "年報", "https://a.example/2023"), src("b", "年報", "https://a.example/2024"), other) == \
+            ["年報", "年報 (2)", "統計"]
+        assert named(src("a", "年報", ""), src("b", "年報", ""), other) == ["年報", "年報 (2)", "統計"]
+        # mixed: the host where it tells the source apart, the counter for the rest
+        assert named(src("a", "年報", "https://a.example/2023"), src("b", "年報", "https://a.example/2024"),
+                     src("c", "年報", "https://c.example/z"), src("d", "年報", "")) == \
+            ["年報", "年報 (2)", "年報（c.example）", "年報 (3)"]
+        # a title that is the host is not repeated; a made-up name never clashes with a real title
+        assert named(src("a", "a.example", "https://a.example/1"), src("b", "a.example", "https://b.example/1"),
+                     other) == ["a.example", "a.example（b.example）", "統計"]
+        assert named(src("a", "年報 (2)", "https://z.example/1"), src("b", "年報", "https://a.example/1"),
+                     src("c", "年報", "https://a.example/2")) == ["年報 (2)", "年報", "年報 (3)"]
+        long = "x" * 25
+        assert named(src("a", long, "https://a.example/1"), src("b", long, "https://a.example/2"),
+                     src("c", "a.example", "https://c.example/1")) == \
+            ["a.example", "a.example (2)", "a.example（c.example）"]
+
+    def test_every_source_says_the_same(self):
+        # (review) all dots on 0: x_range was [0.0, 0.0] and the panel the catalog offered was rejected
+        zero = _data(s=_said([0, 0], [[(0, "e2")], [(0, "e2")]], labels=ROWS[:2], unit="件"))
+        assert forms.spread_series(zero) == ["s"]
+        p = _one(_spread_panel(), zero)
+        assert p["x_range"] == [-1.0, 1.0] and p["notes"] == [SPREAD, CHOSEN, SAME] and p["decimals"] == 0
+        validate([p], style="enhanced", new_forms=True)
+        p = _one(_spread_panel(), _data(s=_said([0.0], [[(0.0, "e2"), (0, "e3")]], labels=["A社"], unit="%")))
+        assert p["x_range"] == [-1.0, 1.0] and SAME in p["notes"]
+        # any other single value had room already; the note says what the picture shows
+        for v, want in ((5, [4.6, 5.4]), (-5, [-5.4, -4.6]), (0.25, [0.23, 0.27]), (1234567.8, [1135800.0, 1333330.0])):
+            p = _one(_spread_panel(), _data(s=_said([v, v], [[(v, "e2")], [(v, "e2")]], labels=ROWS[:2], unit="万台")))
+            assert p["x_range"] == want and p["x_range"][0] < v < p["x_range"][1], v
+            assert p["notes"] == [SPREAD, CHOSEN, SAME]
+        # huge and tiny values: still an axis with the value inside
+        for v in (1e300, -1e300, 1e-300, 5e-324):
+            p = _one(_spread_panel(), _data(s=_said([v], [[(v, "e2"), (v, "e3")]], labels=["A社"], unit="台")))
+            lo, hi = p["x_range"]
+            assert lo < hi and lo <= v <= hi and math.isfinite(lo) and math.isfinite(hi), v
+        # one row agreeing is not all of them agreeing
+        assert SAME not in _one(_spread_panel(), _shares())["notes"]
+        part = _data(s=_said([5, 7], [[(5, "e2")], [(7, "e2")]], labels=ROWS[:2], unit="万台"))
+        assert SAME not in _one(_spread_panel(), part)["notes"]
+
+    def test_fiscal_and_calendar_years_are_said_to_be_mixed(self):
+        s = _said([120, 80, 45], [[dict(_alt(110, "e2"), fiscal_differs=True), (131, "e3")], [(85, "e2")], []],
+                  unit="万台")
+        p = _one(_spread_panel(), _data(s=s))
+        assert p["notes"] == [SPREAD, CHOSEN, FISCAL_MIXED] and set(p) == SPREAD_KEYS | PIPELINE_KEYS
+        assert FISCAL_MIXED == forms.SPREAD_FISCAL_NOTE and SAME == forms.SPREAD_SAME_NOTE
+        assert FISCAL_MIXED not in _one(_spread_panel(), _shares())["notes"]
+        # before the notes of what is left out
+        labels = [f"{c}社" for c in "ABCDEFGHJKL"]
+        others = [[dict(_alt(100 + 5 * i, "e2"), fiscal_differs=True)] for i in range(9)] + [[], []]
+        p = _one(_spread_panel(), _data(s=_said([100] * 11, others, labels=labels, unit="万台")))
+        assert p["notes"][:3] == [SPREAD, CHOSEN, FISCAL_MIXED] and len(p["notes"]) == 5
 
     def test_counts_of_what_is_left_out(self):
         labels = [f"{c}社" for c in "ABCDEFGHJKL"]
@@ -1212,6 +1381,73 @@ class TestDataLayer:
         # an actual value wins over a forecast (enhanced); the forecast is kept as what its source says
         assert kept(_said_by("https://www.stat.go.jp/x", "ev_gov", "統計", 2030, 4200, is_forecast=False)) == \
             [[], [(4000.0, "二次", "ev_iea")]]
+
+    def test_two_readings_of_one_page_are_one_source(self):
+        # (review) the evidence id came before the URL: one page read twice was two sources
+        def kept(*more):
+            pts = [_said_by(IEA, "ev_iea", "IEA", y, v, extraction_confidence=0.95)
+                   for y, v in ((2025, 1700), (2030, 4000))]
+            return _others(next(iter(_build(pts + list(more), new_forms=True).series.values())))
+        for url in (IEA, IEA + "#fig2", IEA + "/", "HTTPS://WWW.IEA.ORG/reports/ev", IEA + "?utm_source=x"):
+            assert kept(_said_by(url, "ev_iea_2", "IEA", 2030, 4100)) == [[], []], url
+        # two evidence ids of another page: one value of it
+        assert kept(_said_by(ORG, "ev_org", "o", 2030, 3900),
+                    _said_by(ORG + "#s3", "ev_org_2", "o", 2030, 3950, extraction_confidence=0.9)) == \
+            [[], [(3950.0, "二次", "ev_org_2")]]
+        # another page of the same site is another source; so is one evidence id on two pages
+        assert kept(_said_by(IEA + "-2023", "ev_iea", "IEA", 2030, 4100)) == [[], [(4100.0, "二次", "ev_iea")]]
+        # no URL: the evidence id
+        a, b = _said_by(ORG, "ev_x", "o", 2030, 3900), _said_by(ORG, "ev_x", "o", 2030, 3950)
+        c = _said_by(ORG, "ev_y", "o", 2030, 3800)
+        for dp in (a, b, c):
+            dp.source_url = ""
+        assert sorted(x[2] for x in kept(a, b, c)[1]) == ["ev_x", "ev_y"]
+        # through the gate: the page against itself is no spread
+        pts = [_said_by(IEA, f"ev{i}", "IEA", y, v) for i, (y, v) in enumerate(
+            ((2025, 1700), (2030, 4000), (2025, 1750), (2030, 4100), (2035, 6000)))]
+        cat = _build(pts, new_forms=True)
+        assert forms.spread_series(cat.to_data(extended=True)) == []
+
+    def test_a_fiscal_quarter_is_not_the_calendar_quarter(self):
+        # (review) FY2024 Q1 (April-June for many) was a dot beside the calendar Q1
+        def q(url, eid, n, value, **kw):
+            return _said_by(url, eid, eid, 2024, value, quarter=str(n), is_forecast=False, **kw)
+        pts = [q(IEA, "ev_iea", n, v, extraction_confidence=0.95) for n, v in ((1, 100), (2, 110), (3, 120))]
+        pts += [q(ORG, "ev_org", 1, 90), q(FIRM_A, "ev_a", 1, 70, date_context="FY2024 Q1"),
+                q(BANK, "ev_bank", 2, 75, date_context="2024年度 第2四半期")]
+        ts = next(iter(_build(pts, new_forms=True).series.values()))
+        assert ts.fiscal == [False] * 3 and _others(ts) == [[(90.0, "二次", "ev_org")], [], []]
+        assert not any("fiscal_differs" in a for alts in ts.alternatives for a in alts)
+        # the chosen value is the fiscal one: the calendar ones are left out instead
+        for dp in pts[:3]:
+            dp.date_context = "FY2024"
+        ts = next(iter(_build(pts, new_forms=True).series.values()))
+        assert ts.fiscal == [True] * 3
+        assert _others(ts) == [[(70.0, "二次", "ev_a")], [(75.0, "二次", "ev_bank")], []]
+
+    def test_a_fiscal_year_beside_a_calendar_year_is_kept_and_marked(self):
+        pts = [_said_by(IEA, "ev_iea", "IEA", y, v, is_forecast=False, extraction_confidence=0.95)
+               for y, v in ((2023, 100), (2024, 110))]
+        pts += [_said_by(ORG, "ev_org", "o", 2024, 105, is_forecast=False, date_context="2024年度"),
+                _said_by(BANK, "ev_bank", "b", 2024, 108, is_forecast=False),
+                _said_by(BANK, "ev_bank", "b", 2023, 99, is_forecast=False)]
+        cat = _build(pts, new_forms=True)
+        ts = next(iter(cat.series.values()))
+        assert _others(ts) == [[(99.0, "二次", "ev_bank")], [(108.0, "二次", "ev_bank"), (105.0, "二次", "ev_org")]]
+        assert [[a.get("fiscal_differs") for a in alts] for alts in ts.alternatives] == [[None], [None, True]]
+        data = cat.to_data(extended=True)
+        assert data[ts.key]["alternatives"] == ts.alternatives
+        assert all("fiscal_differs" not in s for s in data.values() if isinstance(s, dict))    # per alternative only
+        p = _one(_spread_panel(ts.key, labels_ref=ts.labels_ref), data)
+        assert p["labels"] == ["2023", "2024"] and p["notes"] == [SPREAD, CHOSEN, FISCAL_MIXED]
+        # all sources on the fiscal year: nothing is mixed
+        for dp in pts:
+            dp.date_context = "2024年度" if dp.year == 2024 else "2023年度"
+        cat = _build(pts, new_forms=True)
+        ts = next(iter(cat.series.values()))
+        assert not any("fiscal_differs" in a for alts in ts.alternatives for a in alts)
+        assert _one(_spread_panel(ts.key, labels_ref=ts.labels_ref), cat.to_data(extended=True))["notes"] == \
+            [SPREAD, CHOSEN]
 
     def test_rows_of_a_comparison(self):
         pts = [_dp(e, "出荷台数", 2024, v, "万台", url=f"https://{e[0].lower()}-corp.example.com/ir",

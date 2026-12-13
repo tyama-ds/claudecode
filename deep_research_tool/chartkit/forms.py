@@ -22,6 +22,7 @@ import unicodedata
 from functools import reduce, wraps
 from math import gcd, isfinite
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 STAGE1_FORMS = ("donut", "slope", "ridge", "line_period")
 STAGE2_FORMS = ("scatter", "heatmap")
@@ -84,6 +85,8 @@ SPREAD_CHOSEN_NOTE = "二重丸＝本文と他の図で使っている値"
 SPREAD_MORE_ROWS_NOTE = "出典が複数ある行のうち、出典の多い {kept} 行を描いています（ほか {n} 行）"
 SPREAD_SINGLE_NOTE = "出典が 1 つだけの {n} 行は描いていません"
 SPREAD_VALUES_NOTE = "数値として読めない値 {n} 件は描いていません"
+SPREAD_SAME_NOTE = "どの出典も同じ値です"
+SPREAD_FISCAL_NOTE = "年度の値と暦年の値が混ざっています（出典によって対象の期間が異なります）"
 
 _PERIOD = re.compile(r"^((?:19|20)\d{2})(?:Q([1-4])|H([12])|-(0[1-9]|1[0-2]))?$")
 _PER_YEAR = {"annual": 1, "half": 2, "quarter": 4, "month": 12}
@@ -735,12 +738,21 @@ def _not_additive(rows) -> bool:
                    or _FLOW_RATE_METRIC.search(_bare_name(d)) for _k, d, _l in rows))
 
 
+def _percent_rates(rows) -> bool:
+    """Values in % that are not the shares of one whole (growth, margin,
+    penetration by region): a stack would add up rates. Only a metric
+    that names a composition may be stacked in %."""
+    return (any(_norm(d.get("unit")) in ("%", "％") or d.get("base_unit") == "%" for _k, d, _l in rows)
+            and not all(is_composition_metric(d.get("metric_key")) for _k, d, _l in rows))
+
+
 def _flow_no_stack(rows) -> Optional[str]:
     """Why these series must not be stacked either, whatever else is
     wrong with them: the total among its parts, overlapping parts,
-    regions mixed with segments, or values that do not add up."""
+    regions mixed with segments, or values that do not add up (rates
+    in % that are no composition among them)."""
     try:
-        return _flow_split(rows)[0] or ("not_additive" if _not_additive(rows) else None)
+        return _flow_split(rows)[0] or ("not_additive" if _not_additive(rows) or _percent_rates(rows) else None)
     except Exception:
         return "unresolved"
 
@@ -1310,15 +1322,39 @@ def _host(url: Any) -> str:
     return m.group(1).lower().removeprefix("www.") if m else ""
 
 
+def canonical_url(url: Any) -> str:
+    """One spelling per page, to tell sources apart: scheme and host in
+    lower case, no fragment, no trailing slash, no tracking parameters,
+    the query sorted (as the researcher's duplicate detection does).
+    '' for no URL; a text that is no URL comes back stripped."""
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    try:
+        parts = urlsplit(text)
+        if not parts.netloc:
+            return text.split("#", 1)[0].rstrip("/")
+        query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+                 if not k.lower().startswith(("utm_", "fbclid", "gclid"))]
+        return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip("/"),
+                           urlencode(sorted(query)), ""))
+    except Exception:
+        return text
+
+
 def spread_source_id(src: Any) -> str:
-    """Who says it: the evidence (one document), else the host and the
-    title of the page ('' when the value has no source)."""
+    """Who says it: the page (its canonical URL — two pieces of evidence
+    from one page are one source), else the evidence, else the title
+    ('' when the value has no source)."""
     if not isinstance(src, dict):
         return ""
+    url = canonical_url(src.get("url"))
+    if url:
+        return url
     if src.get("evidence_id"):
         return str(src["evidence_id"])
-    host, title = _host(src.get("url")), str(src.get("title") or "").strip()
-    return f"{host}|{title}" if host or title else str(src.get("url") or "")
+    title = str(src.get("title") or "").strip()
+    return f"|{title}" if title else ""
 
 
 def _relative_range(values: List[float]) -> float:
@@ -1336,8 +1372,11 @@ def spread_layout(data: Any, key: Any) -> Tuple[Optional[str], Dict[str, Any]]:
 
     layout: {row_kind, labels, sources (ids, the source of most rows
     first), rows ([{source id: dot}] per label; dot = {value, basis,
-    src, chosen}), more_rows / single_rows (rows with a value that are
-    not drawn), left_values (values that are no number)}."""
+    src, chosen, fiscal_differs}), more_rows / single_rows (rows with a
+    value that are not drawn), left_values (values that are no number),
+    fiscal_mixed (a row drawn sets a fiscal-year value beside a
+    calendar-year one: the data layer marks such an alternative
+    ``fiscal_differs``)}."""
     rows = _rows(data, [key]) if isinstance(key, str) else None
     if rows is None:
         return "unresolved", {}
@@ -1365,18 +1404,19 @@ def spread_layout(data: Any, key: Any) -> Tuple[Optional[str], Dict[str, Any]]:
     table: List[Tuple[Any, Dict[str, Dict[str, Any]]]] = []
     left_values = 0
     for i in order:
-        stated = [(d["values"][i], basis[i], sources[i], True)]
-        stated += [(a.get("value"), a.get("basis"), a.get("source"), False)
+        stated = [(d["values"][i], basis[i], sources[i], True, False)]
+        stated += [(a.get("value"), a.get("basis"), a.get("source"), False, a.get("fiscal_differs") is True)
                    for a in (others[i] if isinstance(others[i], list) else []) if isinstance(a, dict)]
         dots: Dict[str, Dict[str, Any]] = {}
-        for v, tag, src, chosen in stated:
+        for v, tag, src, chosen, differs in stated:
             sid = spread_source_id(src)
             if not sid or sid in dots or tag in _FLOW_NOT_REPORTED:
                 continue
             if not _num(v):
                 left_values += v is not None
                 continue
-            dots[sid] = {"value": float(v), "basis": tag, "src": src, "chosen": chosen}
+            dots[sid] = {"value": float(v), "basis": tag, "src": src, "chosen": chosen,
+                         "fiscal_differs": differs}
         if dots:
             table.append((labels[i], dots))
     multi = [r for r, (_lab, dots) in enumerate(table) if len(dots) >= 2]
@@ -1406,21 +1446,32 @@ def spread_layout(data: Any, key: Any) -> Tuple[Optional[str], Dict[str, Any]]:
                   "rows": [table[r][1] for r in drawn],
                   "more_rows": len(multi) - len(keep.intersection(multi)),
                   "single_rows": len(single) - len(keep.intersection(single)),
-                  "left_values": left_values}
+                  "left_values": left_values,
+                  "fiscal_mixed": any(len({dot["fiscal_differs"] for dot in table[r][1].values()}) > 1
+                                      for r in drawn)}
 
 
 def spread_source_names(layout: Dict[str, Any]) -> List[str]:
     """A short name per source of a layout, in its order: the title of
-    the page when it is short, else its host; no two alike."""
-    names: List[str] = []
+    the page when it is short, else its host; no two alike. Sources
+    that share a title are told apart by their host — 「年報（a.example）」;
+    a counter — 「年報 (2)」 — only where the host is the same or unknown."""
+    named: List[Tuple[str, str]] = []
     for k, sid in enumerate(layout["sources"], 1):
         src = next(dots[sid]["src"] for dots in layout["rows"] if sid in dots)
         title, host = " ".join(str(src.get("title") or "").split()), _host(src.get("url"))
         if not 0 < len(title) <= SPREAD_NAME_MAX:
             title = host or (title[:SPREAD_NAME_MAX - 1] + "…" if title else f"出典{k}")
-        name, n = title, 2
+        named.append((title, host))
+    names: List[str] = []
+    for title, host in named:
+        base = title
+        # (a title that is the host already says so)
+        if host and host != title and [t for t, _h in named].count(title) > 1 and named.count((title, host)) == 1:
+            base = f"{title}（{host}）"
+        name, n = base, 2
         while name in names:
-            name = f"{title} ({n})"
+            name = f"{base} ({n})"
             n += 1
         names.append(name)
     return names
@@ -1429,9 +1480,9 @@ def spread_source_names(layout: Dict[str, Any]) -> List[str]:
 @_total
 def gate_spread(data: Any, keys: Any) -> Optional[str]:
     """ONE series (a comparison: rows = entities; a time series: rows =
-    periods) with a unit, where 2-6 sources state a value for the same
-    item in at least one row, 3 values or more in all: None, else the
-    first failing condition. Nothing is asked of the values' sign or
+    periods) with a unit, where 2-6 sources (pages: see spread_source_id)
+    state a value for the same item in at least one row, 3 values or
+    more in all: None, else the first failing condition. Nothing is asked of the values' sign or
     size, and a total is a row like any other (a market total is what
     forecasts are about)."""
     rows = _rows(data, keys)
@@ -1779,9 +1830,13 @@ def _choose(requested: Any, keys: Any, data: Any, has_highlight: bool,
             rows = _rows(data, keys)
             # a stack of parts that are not the parts of one whole, or
             # with a hole in it, would mislead as bars just the same
-            if (_stackable(data, keys) and code not in _AREA_NO_STACK and _flow_no_stack(rows) is None
+            if (_stackable(data, keys) and code not in _AREA_NO_STACK
                     and _area_total_code(data, rows) is None):
-                return "stacked_bar", f"area_unfit:{code}", None
+                stop = _flow_no_stack(rows)
+                if stop is None:
+                    return "stacked_bar", f"area_unfit:{code}", None
+                if stop == "not_additive" and code == "unit_percent":
+                    return requested, None, stop    # rates in %: bars would add them up just the same
             return requested, None, code
         if requested == "spread":
             return requested, None, code            # no other form shows the sources apart

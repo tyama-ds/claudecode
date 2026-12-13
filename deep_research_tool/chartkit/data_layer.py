@@ -1369,7 +1369,10 @@ def _fiscal_marked(dp) -> bool:
 
 
 def _point_source_id(dp) -> str:
-    return str(getattr(dp, "evidence_id", "") or getattr(dp, "source_url", "") or "")
+    """Who says it: the page (its canonical URL), else the evidence —
+    two pieces of evidence from one page are one source."""
+    return (_forms.canonical_url(getattr(dp, "source_url", ""))
+            or str(getattr(dp, "evidence_id", "") or ""))
 
 
 def _single_source_composition(by_entity: Dict[str, List[Any]], parent_chosen: Dict[str, Any],
@@ -1479,13 +1482,19 @@ def _alternatives(points: List[Any], chosen: Any, series: Series, scale_label: s
     one value per source (its best point), best source first. Only
     values a source states: nothing the program worked out (導出 / 推定),
     nothing over another year range than the chosen value's, nothing
-    without a source."""
+    without a source. A quarter, half or month of a fiscal year is not
+    the calendar one of the same name: such a value is left out. A
+    fiscal year beside a calendar year is kept and marked
+    (``fiscal_differs``: the chart says the two are mixed)."""
     pol = _policy(primary_domains)
+    subyear = _period_of(chosen)[0] != GRAN_ANNUAL
+    fiscal = _fiscal_marked(chosen)
     by_source: Dict[str, List[Any]] = {}
     for dp in points:
         sid = _point_source_id(dp)
         if (dp is chosen or not sid or _point_basis(dp, pol) in (BASIS_DERIVED, BASIS_ESTIMATED)
-                or _period_span(dp) != _period_span(chosen)):
+                or _period_span(dp) != _period_span(chosen)
+                or (subyear and _fiscal_marked(dp) != fiscal)):
             continue
         by_source.setdefault(sid, []).append(dp)
     by_source.pop(_point_source_id(chosen), None)
@@ -1501,6 +1510,8 @@ def _alternatives(points: List[Any], chosen: Any, series: Series, scale_label: s
             if lab != scale_label and tag in (BASIS_PUBLISHED, BASIS_SECONDARY):
                 tag = BASIS_CONVERTED
         out.append({"value": round(value, 4), "basis": tag, "source": record})
+        if _fiscal_marked(dp) != fiscal:            # (annual: the sub-year ones were left out above)
+            out[-1]["fiscal_differs"] = True
     return out
 
 
