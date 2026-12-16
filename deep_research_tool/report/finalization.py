@@ -299,7 +299,7 @@ class LoopBudget:
     prev_score: Optional[float] = None
     seen_queries: set = field(default_factory=set)
     seen_urls: set = field(default_factory=set)
-    # report scale "timesaver": returns True once the run's time budget is
+    # report scale "saving": returns True once the run's time budget is
     # exceeded — no further research / revision round starts after that
     # (asked between rounds; None = no time budget)
     stop_fn: Optional[Callable[[], bool]] = None
@@ -601,7 +601,7 @@ class FinalizationController:
         fit_ceiling_chars: Optional[int] = None,
     ):
         self.verify_fn = verify_fn
-        # report scale (neutral / timesaver): an LLM edit may keep or
+        # report scale (neutral / saving): an LLM edit may keep or
         # shorten a section, never lengthen it — a longer result is
         # rejected like an edit with broken citations
         self.no_expand = bool(no_expand)

@@ -198,7 +198,7 @@ class ScaleSettings:
 def apply_report_scale(config) -> ScaleSettings:
     """Bring the settings a scaled run depends on in line with the scale.
 
-    ``full`` (and any external engine) changes nothing. Otherwise the
+    ``pro`` (and any external engine) changes nothing. Otherwise the
     existing knobs are only ever TIGHTENED (a smaller value the user set
     is kept). The values it replaces are remembered on the config and put
     back by the next call (unless the setting was changed in between), so

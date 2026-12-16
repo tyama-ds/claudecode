@@ -10,6 +10,8 @@ from typing import Any, Optional, List, Dict
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .report_scale import normalize_scale
+
 
 # Locale (country/region) map for region-first "local information" search.
 # Keys are lowercase ISO-3166-ish region codes the user selects; each entry

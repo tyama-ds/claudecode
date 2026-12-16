@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from .evidence.locker import EvidenceLocker
 from .research.query_generator import (ResearchPlan, TableOfContents,
                                        TableOfContentsItem)
+from .report_scale import scale_or_default
 from .research.researcher import ResearchSession, ResearchState
 from .utils.helpers import ResearchWarnings, extract_json_from_response
 
@@ -461,27 +462,26 @@ def inherit_report_scale(config, parent_run_config: Optional[Dict[str, Any]],
 
     add / revise (and a resumed run, a verify-only run: anything that
     keeps chapters as they are): the original's scale and its body / time
-    budgets ALWAYS apply — a snapshot without a scale = full, because a
+    budgets ALWAYS apply — a snapshot without a scale = pro, because a
     body budget must never compress the chapters of a report that was not
     made under one, and a 60,000-character neutral report must not be
     revised against the default 30,000.
-    full (research from scratch): the settings win when they choose
-    neutral / timesaver, otherwise the original's scale and budgets are
-    taken over.
+    full (the revision mode: research from scratch): the settings win
+    when they choose saving / neutral, otherwise the original's scale and
+    budgets are taken over.
+    Scale names recorded under their old names are read as the new ones.
     Returns True when the config was changed."""
     rc = getattr(config, "research", None)
     if rc is None:
         return False
     snapshot = parent_run_config or {}
-    scale = str(snapshot.get("report_scale") or "").strip().lower()
-    if scale not in ("neutral", "timesaver"):
-        scale = "full"
-    current = str(getattr(rc, "report_scale", "full") or "full")
-    if mode == "full" and current != "full":
+    scale = scale_or_default(snapshot.get("report_scale"), "pro")
+    current = scale_or_default(getattr(rc, "report_scale", None), "pro")
+    if mode == "full" and current != "pro":
         return False
     changed = current != scale
     rc.report_scale = scale
-    if scale != "full":
+    if scale != "pro":
         for name in ("scale_body_chars", "scale_time_budget_minutes"):
             value = snapshot.get(name)
             if isinstance(value, int) and not isinstance(value, bool) and value > 0 \

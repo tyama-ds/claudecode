@@ -353,7 +353,7 @@ class Researcher:
                 loop starts. revise_fn(current_plan, instructions) returns an
                 LLM-revised plan. The callback returns the plan to use, or
                 None to keep the generated one.
-            scale: report_scale.ScaleBudget of a neutral / timesaver run
+            scale: report_scale.ScaleBudget of a neutral / saving run
                 (None = full: the classic loop, unchanged)
         """
         self.llm = llm_client
@@ -550,7 +550,7 @@ class Researcher:
         self.min_high_importance_sources = min_high_importance_sources
         self.max_gap_fill_rounds = max_gap_fill_rounds
 
-        # Report scale (neutral / timesaver): a body budget split over a
+        # Report scale (neutral / saving): a body budget split over a
         # flat plan, an evidence quota per section, a writing target that
         # follows the evidence. None = full (nothing below applies).
         self.scale = scale
@@ -1408,7 +1408,7 @@ class Researcher:
 
         if self.scale is not None:
             # report scale: go on crawling until the evidence quota is
-            # reached or a step adds nothing new (one pass in timesaver)
+            # reached or a step adds nothing new (one pass in saving)
             self._scale_crawl_until_stop(section, section_content_parts)
 
         # Generate and save section content
@@ -2074,7 +2074,7 @@ class Researcher:
                                      section, section_content_parts, single_pass)
 
     # ------------------------------------------------------------------
-    # report scale (neutral / timesaver)
+    # report scale (neutral / saving)
     # ------------------------------------------------------------------
 
     def _scale_crawl_until_stop(self, section: TableOfContentsItem,

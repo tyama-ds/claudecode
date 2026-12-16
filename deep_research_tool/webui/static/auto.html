@@ -191,7 +191,9 @@ function connection() {
   // provider's recommended scale)
   let scale = '';
   try { scale = localStorage.getItem('drt_report_scale') || ''; } catch (e) {}
-  if (['timesaver', 'neutral', 'full'].includes(scale)) conn.report_scale = scale;
+  // (the names the scales had before are read as the current ones)
+  scale = ({timesaver: 'saving', full: 'pro'})[scale] || scale;
+  if (['saving', 'neutral', 'pro'].includes(scale)) conn.report_scale = scale;
   return {...conn, ...persisted, ...secrets};
 }
 

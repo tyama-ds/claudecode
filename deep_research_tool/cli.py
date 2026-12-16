@@ -18,9 +18,22 @@ from .config import (
     Config, LLMProvider, SearchMethod, ReportFormat, create_config,
 )
 from .main import DeepResearchTool
+from .report_scale import SCALE_ALIASES, scale_or_default
 
 
 console = Console()
+
+
+class ReportScaleChoice(click.Choice):
+    """--report-scale: saving | neutral | pro. The names the scales had
+    before (timesaver / full) are still accepted and mapped."""
+
+    def __init__(self):
+        super().__init__(["saving", "neutral", "pro"])
+
+    def convert(self, value, param, ctx):
+        name = str(value).strip().lower()
+        return super().convert(SCALE_ALIASES.get(name, name), param, ctx)
 
 
 def print_banner():
@@ -71,11 +84,11 @@ def print_config_summary(config: Config):
             f"on (max {rc.imozuru_max_rounds} rounds, {rc.imozuru_max_sources} sources, "
             f"{rc.imozuru_chunks_per_section} chunks/section, {rc.imozuru_max_seconds}s)")
 
-    # report scale: listed only when not full
-    scale = getattr(rc, "report_scale", "full")
-    if scale != "full":
+    # report scale: listed only when not pro (the classic run)
+    scale = scale_or_default(getattr(rc, "report_scale", "pro"))
+    if scale != "pro":
         detail = f"{scale} (body about {rc.scale_body_chars:,} chars"
-        if scale == "timesaver":
+        if scale == "saving":
             detail += f", time budget {rc.scale_time_budget_minutes} min"
         if getattr(rc, "research_engine", "builtin") != "builtin":
             detail += "; ignored: built-in research engine only"
@@ -442,24 +455,24 @@ def cli():
 )
 @click.option(
     "--report-scale",
-    type=click.Choice(["full", "neutral", "timesaver"]),
-    default="full",
-    help="Report scale: full (default; the classic long run), neutral (body "
-         "about --scale-body-chars, research until the evidence runs out) or "
-         "timesaver (neutral plus the --scale-time-budget). Built-in research "
-         "engine only"
+    type=ReportScaleChoice(),
+    default="pro",
+    help="Report scale: saving (body about --scale-body-chars plus the "
+         "--scale-time-budget), neutral (body about --scale-body-chars, "
+         "research until the evidence runs out) or pro (default; the classic "
+         "long run). Built-in research engine only"
 )
 @click.option(
     "--scale-body-chars",
     type=click.IntRange(1000, 200000),
     default=30000,
-    help="report scale neutral / timesaver: body budget in characters (default: 30000)"
+    help="report scale saving / neutral: body budget in characters (default: 30000)"
 )
 @click.option(
     "--scale-time-budget",
     type=click.IntRange(5, 1440),
     default=40,
-    help="report scale timesaver: time budget in minutes, measured from the "
+    help="report scale saving: time budget in minutes, measured from the "
          "start and checked between steps (default: 40)"
 )
 @click.option(

@@ -200,7 +200,7 @@ class QueryGenerator:
         # total body characters the report is written to (None = free);
         # set by the Researcher. A small budget gets a small plan.
         self.body_budget_chars: Optional[int] = None
-        # report scale (neutral / timesaver): the plan shape under a body
+        # report scale (neutral / saving): the plan shape under a body
         # budget, set by the Researcher — {"min_sections", "max_sections",
         # "queries_per_section", "body_chars"}. None = the classic plan.
         self.scale_plan: Optional[Dict[str, int]] = None

@@ -93,7 +93,7 @@ TABLE = {
                   "report_scale": "neutral"},
     "local": {"deliverable": "standard", "research_preset": "quick",
               "extraction_max_chunks": 3, "extraction_max_tokens": 3000, "plan_review": False,
-              "report_scale": "timesaver"},
+              "report_scale": "saving"},
 }
 
 

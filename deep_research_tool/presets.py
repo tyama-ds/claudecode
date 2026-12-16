@@ -21,6 +21,8 @@ other setting from ``recommended_params``. A setting sent next to
 import os
 from typing import Any, Dict, Iterable, List, Optional
 
+from .report_scale import SCALE_ALIASES
+
 # 仕上がり: what each card changes (shown under the cards and in history)
 DELIVERABLE_PRESETS: Dict[str, Dict[str, Any]] = {
     "summary": {
@@ -90,17 +92,19 @@ RECOMMENDED: Dict[str, Dict[str, Any]] = {
               "plan_review": False, "report_scale": "neutral"},
     "local": {"deliverable": "standard", "research_preset": "quick",
               "extraction_max_chunks": 3, "extraction_max_tokens": 3000,
-              "plan_review": False, "report_scale": "timesaver"},
+              "plan_review": False, "report_scale": "saving"},
 }
 
 # レポートの規模: the three choices of the selector (shown in both modes)
 REPORT_SCALES: Dict[str, Dict[str, str]] = {
-    "timesaver": {"label": "時間節約", "desc": "約3万字・約40分を目安に打ち切り"},
-    "neutral": {"label": "ニュートラル", "desc": "約3万字・証拠が尽きるまで"},
-    "full": {"label": "フル", "desc": "これまでどおり・長時間"},
+    "saving": {"label": "saving", "desc": "約3万字・約40分で打ち切る"},
+    "neutral": {"label": "neutral", "desc": "約3万字・根拠が出尽くすまで調べる"},
+    "pro": {"label": "pro", "desc": "長文・長時間（従来どおり）"},
 }
+# the names the scales had before (accepted in requests and records)
+REPORT_SCALE_ALIASES: Dict[str, str] = dict(SCALE_ALIASES)
 # the プロモード default (the config default): today's behaviour
-PRO_REPORT_SCALE = "full"
+PRO_REPORT_SCALE = "pro"
 
 PROVIDER_KINDS: Dict[str, str] = {"openai": "cloud", "anthropic": "cloud", "local": "local"}
 
@@ -215,6 +219,7 @@ def apply_recommended(params: Dict[str, Any],
     # レポートの規模: the one recommended setting the simple mode lets the
     # user choose (a valid value wins; anything else = the recommended one)
     chosen_scale = str(out.pop("report_scale", "") or "").strip().lower()
+    chosen_scale = REPORT_SCALE_ALIASES.get(chosen_scale, chosen_scale)
     out.update(recommended_params(provider, out.get("source_mode")))
     out.pop("report_scale_chosen", None)
     if chosen_scale in REPORT_SCALES:
@@ -279,4 +284,5 @@ def presets_payload() -> Dict[str, Any]:
         "simple_keys": sorted(SIMPLE_KEYS),
         "report_scales": REPORT_SCALES,
         "pro_report_scale": PRO_REPORT_SCALE,
+        "report_scale_aliases": REPORT_SCALE_ALIASES,
     }

@@ -42,6 +42,7 @@ from .finalization import (
     LoopBudget,
 )
 from .length_planner import LengthPlanner, _jaccard_bigram
+from ..report_scale import scale_or_default
 from ..verification.claim_verifier import ClaimVerifier
 
 # Character budget for evidence blocks inside one edit prompt
@@ -165,10 +166,10 @@ class FinalizationRunner:
             progress=self.verification_progress)
         self.section_evidence: Dict[str, List[Dict]] = {}
         self._url_to_id: Dict[str, str] = {}
-        # report scale (neutral / timesaver, built-in engine): verification
+        # report scale (neutral / saving, built-in engine): verification
         # edits may keep or shorten the text, never expand it
         self.no_expand = False
-        if self.rc is not None and self._rc("report_scale", "full") != "full" \
+        if self.rc is not None and scale_or_default(self._rc("report_scale", "pro")) != "pro" \
                 and str(self._rc("research_engine", "builtin") or "builtin") == "builtin":
             self.no_expand = True
         # Sections that are VERIFIED but never LLM-edited (rendered
@@ -527,7 +528,7 @@ class FinalizationRunner:
             progress=self.verification_progress,
             edit_workers=self.edit_workers,
             on_body_change=self._persist_draft,
-            # report scale (neutral / timesaver): edits never lengthen a
+            # report scale (neutral / saving): edits never lengthen a
             # section and the scale's hard maximum is fitted like a
             # fixed-mode target
             no_expand=self.no_expand,

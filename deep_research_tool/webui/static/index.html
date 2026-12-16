@@ -1106,9 +1106,9 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
       <label class="mode-card sel"><input type="radio" name="run_mode" value="research_verify" checked>
         <span class="t">検証入り調査</span><span class="d">　調査→執筆→根拠との照合と修正（既定）</span></label>
       <label class="mode-card"><input type="radio" name="run_mode" value="research_only">
-        <span class="t">調査のみ</span><span class="d">　検証を行わず、未検証のまま出力（速い）</span></label>
+        <span class="t">調査のみ</span><span class="d">　検証せずに出力（速い）</span></label>
       <label class="mode-card"><input type="radio" name="run_mode" value="verify_only">
-        <span class="t">検証のみ</span><span class="d">　既存のレポートを根拠と照合・修正（調査は行わない）</span></label>
+        <span class="t">検証のみ</span><span class="d">　既存のレポートを根拠と照合して修正</span></label>
     </div>
     <div id="verifyOnlyBox" data-pro style="display:none;margin-top:8px;border:1px solid var(--border);border-radius:10px;padding:10px 12px">
       <label for="verifyHistorySelect">検証する調査（履歴から選ぶ）</label>
@@ -1150,15 +1150,15 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
     <label id="sourceLabel">使用する資料</label>
     <div class="mode-cards mode-cards-auto" id="sourceModes" role="radiogroup" aria-labelledby="sourceLabel">
       <label class="mode-card sel"><input type="radio" name="source_mode" value="web" checked>
-        <span class="t">Web</span><span class="d">　Web検索・クロールで情報収集</span></label>
+        <span class="t">Web only</span><span class="d">　Web を検索して集める</span></label>
       <label class="mode-card"><input type="radio" name="source_mode" value="local">
-        <span class="t">手元の資料のみ</span><span class="d">　アップロード／サーバー上の文書だけを使用（Webアクセスなし）</span></label>
+        <span class="t">Your files only</span><span class="d">　手元の資料だけを使う（Web にはアクセスしない）</span></label>
       <label class="mode-card"><input type="radio" name="source_mode" value="hybrid">
-        <span class="t">両方</span><span class="d">　手元の資料＋Webの両方を使用</span></label>
+        <span class="t">Web + your files</span><span class="d">　手元の資料と Web の両方を使う</span></label>
       <label class="mode-card"><input type="radio" name="source_mode" value="urls">
-        <span class="t">指定 URL のみ</span><span class="d">　入力した URL のページだけを根拠にする（Web 検索なし）</span></label>
+        <span class="t">Listed URLs only</span><span class="d">　入力した URL のページだけを根拠にする（Web 検索なし）</span></label>
       <label class="mode-card"><input type="radio" name="source_mode" value="urls_web">
-        <span class="t">指定 URL を重視＋Web</span><span class="d">　URL のページを先に読み込んで優先し、足りない分だけ Web を検索</span></label>
+        <span class="t">Listed URLs + Web</span><span class="d">　入力した URL を優先し、足りない分だけ Web を検索する</span></label>
     </div>
     <div id="urlBox" style="display:none">
       <label for="source_urls">指定 URL（1 行 1 つ。ページ・PDF・Word など）</label>
@@ -1203,14 +1203,14 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
     <div id="reportScale" style="margin-top:10px">
       <label id="reportScaleLabel">レポートの規模</label>
       <div class="mode-cards mode-cards-auto" id="reportScaleCards" role="radiogroup" aria-labelledby="reportScaleLabel" aria-describedby="reportScaleHint">
-        <label class="mode-card"><input type="radio" name="report_scale" value="timesaver">
-          <span class="t">時間節約</span><span class="d">　約3万字・約40分を目安に打ち切り</span></label>
+        <label class="mode-card"><input type="radio" name="report_scale" value="saving">
+          <span class="t">saving</span><span class="d">　約3万字・約40分で打ち切る</span></label>
         <label class="mode-card"><input type="radio" name="report_scale" value="neutral">
-          <span class="t">ニュートラル</span><span class="d">　約3万字・証拠が尽きるまで</span></label>
-        <label class="mode-card sel"><input type="radio" name="report_scale" value="full" checked>
-          <span class="t">フル</span><span class="d">　これまでどおり・長時間</span></label>
+          <span class="t">neutral</span><span class="d">　約3万字・根拠が出尽くすまで調べる</span></label>
+        <label class="mode-card sel"><input type="radio" name="report_scale" value="pro" checked>
+          <span class="t">pro</span><span class="d">　長文・長時間（従来どおり）</span></label>
       </div>
-      <p class="hint" id="reportScaleHint">本文の量と調査の止めどきを決めます。時間節約とニュートラルは、章ごとに必要な根拠の数を決め、根拠が足りない章は水増しせず短くまとめます（要旨・参考文献・付録は約3万字に含みません）。内蔵の調査エンジンにだけ効きます。<span id="reportScaleEngineNote"></span></p>
+      <p class="hint" id="reportScaleHint">saving と neutral は、章ごとに集める根拠の数を決め、根拠が少ない章は水増しせず短く書きます（要旨・参考文献・付録は約3万字に含みません）。内蔵の調査エンジンにだけ効きます。<span id="reportScaleEngineNote"></span></p>
     </div>
 
     <!-- シンプル: 出力形式と言語だけ（ほかは推奨設定） -->
@@ -1301,17 +1301,17 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
         <details>
               <summary>🌐 情報収集の設定（Web検索を使う場合）</summary>
               <div class="body" id="webCollectBody">
-                <p class="hint" id="webCollectHidden" style="display:none">「手元の資料のみ」ではWebアクセスを行わないため、この設定は使われません。</p>
+                <p class="hint" id="webCollectHidden" style="display:none">「Your files only」では Web にアクセスしないため、この設定は使われません。</p>
                 <label id="crawlLabel">クロールモード</label>
                 <div class="mode-cards" id="crawlModes" role="radiogroup" aria-labelledby="crawlLabel">
                   <label class="mode-card sel"><input type="radio" name="crawl_mode" value="standard" checked>
                     <span class="t">標準</span><span class="d">　検索結果を順番に取得（軽量・確実）</span></label>
                   <label class="mode-card"><input type="radio" name="crawl_mode" value="fast_batch">
-                    <span class="t">高速</span><span class="d">　並列取得＋バッチ評価（速い）</span></label>
+                    <span class="t">高速</span><span class="d">　複数のページを同時に取得（速い）</span></label>
                   <label class="mode-card"><input type="radio" name="crawl_mode" value="aicrawl">
                     <span class="t">AIクロール</span><span class="d">　AIがページを読み、辿るべきリンクを判断</span></label>
                   <label class="mode-card"><input type="radio" name="crawl_mode" value="ai_crawl_selenium">
-                    <span class="t">AIクロール（ブラウザ）</span><span class="d">　Seleniumで取得。JS描画サイト対応</span></label>
+                    <span class="t">AIクロール（ブラウザ）</span><span class="d">　ブラウザで開いて取得（JavaScript で表示するサイト向け）</span></label>
                 </div>
                 <label>⚙ 全体の並列ワーカー数（1〜16。LLM・通信の同時実行数の上限。DeepThink・図表などの個別ワーカー数はこの範囲内で機能タブから調整）</label>
                 <input type="number" id="parallel_max_workers" value="8" min="1" max="16" step="1" style="width:100px">
@@ -2753,7 +2753,7 @@ function collectParams() {
     params.imozuru = true;
   // レポートの規模: the built-in research engine's (not sent for another engine)
   if (reportScaleAvailable(params.research_engine, params.run_mode))
-    params.report_scale = radioValue('report_scale') || 'full';
+    params.report_scale = radioValue('report_scale') || 'pro';
   // an external engine makes its own plan and reads the Web (or the named URLs) only
   if (params.research_engine !== 'builtin') {
     params.plan_review = false;
@@ -2822,8 +2822,8 @@ async function startResearch() {
   if (params.source_mode === 'local' && !params.local_documents) {
     $('formError').className = 'banner error';
     $('formError').textContent = simple
-      ? '「手元の資料のみ」では、読み取れるファイルを 1 つ以上追加してください'
-      : '「手元の資料のみ」では、読み取り可能なファイルのアップロードまたはサーバー側パスの指定が必要です';
+      ? '「Your files only」では、読み取れるファイルを 1 つ以上追加してください'
+      : '「Your files only」では、読み取り可能なファイルのアップロードまたはサーバー側パスの指定が必要です';
     return;
   }
   if (uploadedDocs.some(d => !d.readable) && params.source_mode !== 'web') {
@@ -3835,12 +3835,12 @@ function scaleCutText(sc) {
   if (thin) parts.push(`根拠が少ない ${thin}章`);
   return parts.join('・');
 }
-// レポートの規模 (neutral / timesaver): the budget, what the body came to
-// and why each section's research stopped (a full run has no such block)
+// レポートの規模 (saving / neutral): the budget, what the body came to
+// and why each section's research stopped (a pro run has no such block)
 function renderScale(sc) {
-  if (!sc || typeof sc !== 'object' || !sc.scale || sc.scale === 'full') return '';
+  if (!sc || typeof sc !== 'object' || !sc.scale || scaleKey(sc.scale) === 'pro') return '';
   const num = v => (v === null || v === undefined || v === '' || !isFinite(Number(v))) ? null : Number(v);
-  const rows = [`<span>規模: <b>${escapeHtml(REPORT_SCALE_LABELS[sc.scale] || String(sc.scale))}</b></span>`];
+  const rows = [`<span>規模: <b>${escapeHtml(REPORT_SCALE_LABELS[scaleKey(sc.scale)] || String(sc.scale))}</b></span>`];
   if (num(sc.body_budget_chars) !== null)
     rows.push(`<span>本文: <b>${(num(sc.body_chars) || 0).toLocaleString()}字</b> ／ 目安 ${num(sc.body_budget_chars).toLocaleString()}字</span>`);
   if (num(sc.time_budget_minutes) !== null)
@@ -4429,9 +4429,16 @@ function imozuruAvailable(source, engine, runMode) {
 function flagOn(v) { return v === true || v === "true" || v === 1 || v === "1"; }
 
 // レポートの規模 (report scale): the simple mode follows the provider's
-// recommended value, the pro mode starts at フル; a choice made by hand (or
+// recommended value, the pro mode starts at pro; a choice made by hand (or
 // taken from a duplicated run) is kept in both modes
-const REPORT_SCALE_LABELS = {timesaver: '時間節約', neutral: 'ニュートラル', full: 'フル'};
+const REPORT_SCALE_LABELS = {saving: 'saving', neutral: 'neutral', pro: 'pro'};
+// the names the scales had before: values recorded then (history, saved
+// results, this browser's storage) are read as the current ones
+const REPORT_SCALE_ALIASES = {timesaver: 'saving', full: 'pro'};
+function scaleKey(v) {
+  const k = String(v === null || v === undefined ? '' : v).trim().toLowerCase();
+  return REPORT_SCALE_ALIASES[k] || k;
+}
 const REPORT_SCALE_KEY = 'drt_report_scale';   // the choice, for the 自動調査 page
 const STOP_REASON_LABELS = {quota: '必要な根拠数に到達', saturated: '新しい根拠が出なくなった',
   time: '時間の目安を超えた', exhausted: '調査回数を使い切った', reused: '前回の調査の章をそのまま使用'};
@@ -4439,8 +4446,12 @@ let scaleChosen = null;
 // a choice made in the simple mode survives a reload (the 自動調査 page reads
 // the same key, so both pages agree); the pro mode keeps none
 try {
-  const savedScale = localStorage.getItem(REPORT_SCALE_KEY);
-  if (uiMode === 'simple' && REPORT_SCALE_LABELS[savedScale]) scaleChosen = savedScale;
+  const storedScale = localStorage.getItem(REPORT_SCALE_KEY);
+  const savedScale = storedScale === null ? null : scaleKey(storedScale);
+  if (uiMode === 'simple' && REPORT_SCALE_LABELS[savedScale]) {
+    scaleChosen = savedScale;
+    if (savedScale !== storedScale) localStorage.setItem(REPORT_SCALE_KEY, savedScale);
+  }
   else if (savedScale !== null) localStorage.removeItem(REPORT_SCALE_KEY);
 } catch (e) { /* storage unavailable */ }
 function reportScaleAvailable(engine, runMode) {
@@ -4451,13 +4462,14 @@ function defaultReportScale() {
     const rec = PRESETS && (PRESETS.recommended_params || {})[simpleProvider()];
     return rec && REPORT_SCALE_LABELS[rec.report_scale] ? rec.report_scale : null;
   }
-  return PRESETS && REPORT_SCALE_LABELS[PRESETS.pro_report_scale] ? PRESETS.pro_report_scale : 'full';
+  return PRESETS && REPORT_SCALE_LABELS[PRESETS.pro_report_scale] ? PRESETS.pro_report_scale : 'pro';
 }
 function syncReportScale() {
   const want = scaleChosen || defaultReportScale();
   if (want && radioValue('report_scale') !== want) setRadio('report_scale', want);
 }
 function chooseReportScale(value, byUser) {
+  value = scaleKey(value);
   scaleChosen = REPORT_SCALE_LABELS[value] ? value : null;
   // the 自動調査 page runs with the simple mode's settings: only a choice
   // made in that mode is remembered for it
@@ -4478,7 +4490,7 @@ function forgetReportScale() {
 }
 // the scale the next run uses (the simple mode: the shown value, which is
 // the recommended one until the user chooses)
-function shownReportScale() { return radioValue('report_scale') || 'full'; }
+function shownReportScale() { return radioValue('report_scale') || 'pro'; }
 
 function applyModeVisibility() {
   const runMode = radioValue('run_mode') || 'research_verify';
@@ -4504,7 +4516,7 @@ function applyModeVisibility() {
     const off = external && (inp.value === 'local' || inp.value === 'hybrid');
     card.classList.toggle('disabled', off);
     inp.disabled = off;
-    card.title = off ? `${eng ? eng.name : 'この調査エンジン'}では手元の資料を使えません（Web か指定 URL を選んでください）` : '';
+    card.title = off ? `${eng ? eng.name : 'この調査エンジン'}では手元の資料を使えません（「Web only」か「Listed URLs …」を選んでください）` : '';
   });
   if (external && ['local', 'hybrid'].includes(radioValue('source_mode'))) setRadio('source_mode', 'web');
   const pr = $('plan_review');
@@ -4537,7 +4549,7 @@ function applyModeVisibility() {
     ? `${eng ? eng.name : '選択中の調査エンジン'}ではこの設定は無視されます。`
     : '外部の調査エンジンを選んだ場合は無視されます。';
   syncReportScale();
-  // Web からの収集の設定は Web 検索を行うモードだけ（指定 URL のみ＝検索なし）
+  // Web からの収集の設定は Web 検索を行うモードだけ（Listed URLs only＝検索なし）
   const web = source !== 'local' && source !== 'urls';
   // the crawl mode is the built-in loop's: an external engine crawls by itself
   const crawlIds = new Set(['crawlModes', 'crawlLabel']);
@@ -4559,7 +4571,7 @@ function applyModeVisibility() {
 }
 
 const LABELS = {
-  source_mode: {web: 'Web', local: '手元の資料のみ', hybrid: '手元の資料＋Web', urls: '指定URLのみ', urls_web: '指定URL重視＋Web'},
+  source_mode: {web: 'Web only', local: 'Your files only', hybrid: 'Web + your files', urls: 'Listed URLs only', urls_web: 'Listed URLs + Web'},
   crawl_mode: {standard: '標準', fast_batch: '高速', aicrawl: 'AIクロール', ai_crawl_selenium: 'AIクロール（ブラウザ）'},
   verification_profile: {fast: 'Fast', balanced: 'Balanced', strict: 'Strict', custom: 'Custom'},
   output_format: {markdown: 'Markdown', docx: 'Word', pdf: 'PDF', html: 'HTML'},
@@ -4655,8 +4667,8 @@ function updateSummaryStrip() {
   }
   if ($('imozuru').checked && imozuruAvailable(source, radioValue('research_engine'), radioValue('run_mode')))
     items.push(['芋づる式', 'ON（原文をたどる）']);
-  // レポートの規模: a full run looks exactly as before (no row)
-  if (shownReportScale() !== 'full' && reportScaleAvailable(radioValue('research_engine'), radioValue('run_mode')))
+  // レポートの規模: a pro run looks exactly as before (no row)
+  if (shownReportScale() !== 'pro' && reportScaleAvailable(radioValue('research_engine'), radioValue('run_mode')))
     items.push(['規模', REPORT_SCALE_LABELS[shownReportScale()] || shownReportScale()]);
   items.push(['再利用', $('cache_reuse').checked ? ($('refresh_fetched').checked ? 'ON（鮮度優先で更新確認）' : 'ON') : 'OFF']);
   items.push(['計画確認', $('plan_review').checked ? ($('plan_review_mode').value === 'auto60' ? '60秒で自動開始' : '操作を待つ') : 'なし']);
@@ -4996,9 +5008,9 @@ function historyParams(ps, res) {
   // レポートの規模: what the run really used when known (the result's
   // ledger, else the recorded parameter), and whether sections were cut
   const sc = (res.scale && typeof res.scale === 'object') ? res.scale : null;
-  const scaleName = (sc && sc.scale) || (ext ? '' : ps.report_scale);
-  // (a full run has no 規模 row: it looks exactly as before)
-  if (scaleName && scaleName !== 'full') {
+  const scaleName = scaleKey((sc && sc.scale) || (ext ? '' : ps.report_scale));
+  // (a pro run has no 規模 row: it looks exactly as before)
+  if (scaleName && scaleName !== 'pro') {
     const cut = sc ? scaleCutText(sc) : '';
     add('規模', (REPORT_SCALE_LABELS[scaleName] || scaleName) + (cut ? `（${cut}）` : ''), true);
   }
@@ -5285,7 +5297,7 @@ function applyParamsToForm(params, query) {
   });
   if (p.plan_review_timeout !== undefined) $('plan_review_mode').value = Number(p.plan_review_timeout) > 0 ? 'auto60' : 'explicit';
   $('imozuru').checked = flagOn(p.imozuru);      // not recorded = the run did not use it
-  chooseReportScale(p.report_scale || 'full');   // not recorded = a full run
+  chooseReportScale(p.report_scale || 'pro');   // not recorded = a pro run
   if (Array.isArray(p.local_documents)) {
     // server-side paths only: browser uploads are NOT re-attached
     $('local_documents').value = p.local_documents.filter(x => !/[\\/]uploads[\\/]/.test(x)).join('\n');
@@ -5427,7 +5439,7 @@ function renderSimpleSummary() {
     b(SIMPLE_FORMAT_LABELS[radioValue('simple_output_format')] || 'Word'),
     b(radioValue('simple_language') === 'en' ? 'English' : '日本語'),
     `資料 ${b(LABELS.source_mode[source] || source)}`];
-  if (scale && scale !== 'full') runItems.push(`規模 ${b(REPORT_SCALE_LABELS[scale] || scale)}`);
+  if (scale && scale !== 'pro') runItems.push(`規模 ${b(REPORT_SCALE_LABELS[scale] || scale)}`);
   if (source === 'local' || source === 'hybrid') runItems.push(`ファイル ${b(uploadedDocs.filter(x => x.readable).length + '件')}`);
   if (source === 'urls' || source === 'urls_web') {
     runItems.push(`URL ${b($('source_urls').value.split('\n').map(s => s.trim()).filter(Boolean).length + '件')}`);
@@ -5672,7 +5684,7 @@ function setUiMode(mode, opts = {}) {
     $('formError').className = 'banner';
     $('formError').textContent = '';
     // レポートの規模: a choice belongs to the mode it was made in — the
-    // pro mode starts at フル, the simple mode at the recommended scale
+    // pro mode starts at pro, the simple mode at the recommended scale
     forgetReportScale();
   }
   applyModeVisibility(); updateSummaryStrip(); renderDelegationNotice();

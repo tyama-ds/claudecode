@@ -1,12 +1,12 @@
 """
-Report scale (レポートの規模): full / neutral / timesaver.
+Report scale (レポートの規模): saving / neutral / pro.
 
-- full: nothing changes (plan rules, config knobs, no ledger, no result key)
+- pro: nothing changes (plan rules, config knobs, no ledger, no result key)
 - neutral: flat 5-6 section plan, evidence quota per section, research
   stops on the quota or on saturation, one writing pass to
   min(the section's share, what its evidence supports), verification edits
   never lengthen, hard max = 1.2 x the body budget
-- timesaver: neutral + a time budget checked between steps (a fake clock is
+- saving: neutral + a time budget checked between steps (a fake clock is
   injected; nothing here sleeps)
 - the budget file, the recommended scale per provider, the CLI flags, and
   the inheritance by a re-research
@@ -76,7 +76,7 @@ def distinct_points(n, start=0):
 
 
 # ---------------------------------------------------------------------------
-# full: nothing changes
+# pro: nothing changes
 # ---------------------------------------------------------------------------
 
 ORIGINAL_RULES = {
@@ -102,9 +102,9 @@ def knobs(config):
 
 class TestFullChangesNothing:
 
-    def test_the_default_is_full_with_the_documented_budgets(self):
+    def test_the_default_is_pro_with_the_documented_budgets(self):
         rc = cfg().research
-        assert rc.report_scale == "full"
+        assert rc.report_scale == "pro"
         assert (rc.scale_body_chars, rc.scale_time_budget_minutes) == (30000, 40)
         assert (rc.scale_chars_per_evidence, rc.scale_relevance_rate,
                 rc.scale_compression_rate) == (200, 0.7, 0.8)
@@ -122,10 +122,10 @@ class TestFullChangesNothing:
         assert out.active is False and knobs(config) == before
 
     def test_an_external_engine_ignores_the_scale(self):
-        config = cfg(report_scale="timesaver")
+        config = cfg(report_scale="saving")
         config.research.research_engine = "some_engine"
         before = knobs(config)
-        assert rs.apply_report_scale(config).scale == "full"
+        assert rs.apply_report_scale(config).scale == "pro"
         assert knobs(config) == before
 
     def test_a_researcher_without_a_scale_keeps_its_settings(self, tmp_path):
@@ -135,7 +135,7 @@ class TestFullChangesNothing:
         assert (r.max_queries_per_iteration, r.max_gap_fill_rounds) == (3, 1)
         assert r.use_enhanced_synthesis is True
 
-    def test_a_full_run_has_no_scale_key_and_no_budget_file(self, tmp_path):
+    def test_a_pro_run_has_no_scale_key_and_no_budget_file(self, tmp_path):
         ResearchWarnings.reset()
         tool = fi.build_tool(tmp_path, fi.make_llm(), fi.FakeSearch())
         seen = {}
@@ -204,8 +204,8 @@ class TestSettings:
         assert config.research.max_gap_fill_rounds == 0
         assert config.report.hard_max_body_chars == 20000
 
-    def test_timesaver_also_goes_fast(self):
-        config = cfg(report_scale="timesaver", scale_time_budget_minutes=25, imozuru=True)
+    def test_saving_also_goes_fast(self):
+        config = cfg(report_scale="saving", scale_time_budget_minutes=25, imozuru=True)
         s = rs.apply_report_scale(config)
         rc = config.research
         assert s.timed and s.time_budget_minutes == 25 and s.gap_fill_rounds == 0
@@ -213,24 +213,24 @@ class TestSettings:
         assert rc.crawl_mode == CrawlMode.FAST_BATCH
         assert (rc.min_iterations, rc.max_iterations) == (1, 1)
         assert rc.verification_profile == "fast" and rc.max_gap_fill_rounds == 0
-        assert rc.extraction_max_chunks == rs.TIMESAVER_EXTRACTION_MAX_CHUNKS
-        assert rc.extraction_max_tokens == rs.TIMESAVER_EXTRACTION_MAX_TOKENS
+        assert rc.extraction_max_chunks == rs.SAVING_EXTRACTION_MAX_CHUNKS
+        assert rc.extraction_max_tokens == rs.SAVING_EXTRACTION_MAX_TOKENS
         assert (rc.imozuru_max_rounds, rc.imozuru_max_sources, rc.imozuru_max_seconds) == (2, 6, 180)
 
     def test_applying_twice_or_after_a_change_equals_applying_once(self):
-        config = cfg(report_scale="timesaver")
+        config = cfg(report_scale="saving")
         original = knobs(cfg())
         rs.apply_report_scale(config)
         once = knobs(config)
         rs.apply_report_scale(config)
         assert knobs(config) == once
-        config.research.report_scale = "full"
+        config.research.report_scale = "pro"
         rs.apply_report_scale(config)
         assert knobs(config) == original
 
     @pytest.mark.parametrize("kw", [
         {"report_scale": "huge"}, {"report_scale": "neutral", "scale_body_chars": 10},
-        {"report_scale": "timesaver", "scale_time_budget_minutes": 0},
+        {"report_scale": "saving", "scale_time_budget_minutes": 0},
         {"scale_relevance_rate": 1.5}, {"scale_chars_per_evidence": 1}])
     def test_bad_values_are_refused(self, kw):
         with pytest.raises(ValueError):
@@ -292,9 +292,9 @@ class TestLedger:
         assert b.time_exceeded("x") is False and b.time_exceeded_at is None
         assert b.begin_section("1").minimal_pass is False
 
-    def test_timesaver_after_the_budget_gives_a_minimal_pass(self):
+    def test_saving_after_the_budget_gives_a_minimal_pass(self):
         clock = FakeClock()
-        b = self._budget("timesaver", clock=clock, time_budget_minutes=40)
+        b = self._budget("saving", clock=clock, time_budget_minutes=40)
         assert b.begin_section("1").minimal_pass is False
         assert b.note_step("1", [part(distinct_points(1))]) == "exhausted"   # one pass per section
         clock.advance_minutes(39)
@@ -315,8 +315,8 @@ class TestLedger:
         b.note_step("2", [part(distinct_points(3))])
         assert b.needs_gap_fill("2") is False    # 3 >= 2.5
 
-    def test_timesaver_never_gap_fills(self):
-        b = self._budget("timesaver")
+    def test_saving_never_gap_fills(self):
+        b = self._budget("saving")
         b.note_step("1", [part(distinct_points(1))])
         assert b.needs_gap_fill("1") is False
 
@@ -405,7 +405,7 @@ class TestPlan:
         r = self._generator(tmp_path)
         assert r.max_queries_per_iteration == 2 and r.max_gap_fill_rounds == 1
         assert r.use_enhanced_synthesis is True               # neutral keeps the writer
-        t = self._generator(tmp_path, "timesaver")
+        t = self._generator(tmp_path, "saving")
         assert t.max_gap_fill_rounds == 0 and t.use_enhanced_synthesis is False
 
 
@@ -531,7 +531,7 @@ class TestResearchLoop:
         r.conduct_research(query="炭素繊維の市場調査", requirements="目次は2章構成でよい")
         assert seen == [rec.target_chars for rec in budget.sections()] == [500, 500]
 
-    def test_timesaver_gives_late_sections_one_minimal_pass(self, tmp_path):
+    def test_saving_gives_late_sections_one_minimal_pass(self, tmp_path):
         clock = FakeClock()
         started = []
 
@@ -542,7 +542,7 @@ class TestResearchLoop:
             started.append(1)
 
         r, session, llm, search, budget = run_scaled(
-            tmp_path, scale="timesaver", clock=clock, before_section=before_section,
+            tmp_path, scale="saving", clock=clock, before_section=before_section,
             crawl_mode=CrawlMode.STANDARD, max_gap_fill_rounds=0)
         assert session.state == ResearchState.COMPLETED
         first, second = budget.sections()
@@ -753,10 +753,10 @@ class TestWholeRun:
         snap = tool._run_config_snapshot()
         assert snap["report_scale"] == "neutral" and snap["scale_body_chars"] == 2000
 
-    def test_timesaver_skips_the_optional_stages_after_the_budget(self, tmp_path):
+    def test_saving_skips_the_optional_stages_after_the_budget(self, tmp_path):
         clock = FakeClock()
         tool, result, llm, seen = run_scaled_tool(
-            tmp_path, clock=clock, minutes_spent=45, report_scale="timesaver",
+            tmp_path, clock=clock, minutes_spent=45, report_scale="saving",
             scale_time_budget_minutes=40, verification_profile="strict")
         budget = tool.scale_budget
         assert budget.settings.timed and budget.elapsed_minutes() >= 45
@@ -768,7 +768,7 @@ class TestWholeRun:
 
     def test_the_time_budget_reaches_the_finalization_loop(self, tmp_path):
         clock = FakeClock()
-        tool = fi.build_tool(tmp_path, fi.make_llm(), fi.FakeSearch(), report_scale="timesaver",
+        tool = fi.build_tool(tmp_path, fi.make_llm(), fi.FakeSearch(), report_scale="saving",
                              verification_profile="strict")
         tool.config.research.verification_profile = "strict"   # rounds to close
         tool.scale_budget = rs.ScaleBudget(rs.ScaleSettings.from_config(tool.config), clock=clock)
@@ -784,12 +784,12 @@ class TestWholeRun:
         assert not runner.budget.research_allowed() and not runner.budget.revision_allowed()
         assert "verification_extra_rounds" in tool.scale_budget.skipped_stages
         assert tool.scale_budget.time_exceeded_at == "verification"
-        # neutral: no time limit on the loop; full: edits may grow as before
+        # neutral: no time limit on the loop; pro: edits may grow as before
         tool.config.research.report_scale = "neutral"
         tool.scale_budget = rs.ScaleBudget(rs.ScaleSettings.from_config(tool.config), clock=clock)
         neutral = tool._build_finalization_runner(session, locker, "q")
         assert neutral.no_expand is True and neutral.budget.stop_fn is None
-        tool.config.research.report_scale = "full"
+        tool.config.research.report_scale = "pro"
         tool.scale_budget = None
         full = tool._build_finalization_runner(session, locker, "q")
         assert full.no_expand is False and full.budget.stop_fn is None
@@ -799,7 +799,7 @@ class TestWholeRun:
         src = Path(main_module.__file__).read_text(encoding="utf-8")
         assert "TIME_EXCEEDED_NUMERIC_EVIDENCE" in src
         clock = FakeClock()
-        b = rs.ScaleBudget(settings("timesaver"), clock=clock)
+        b = rs.ScaleBudget(settings("saving"), clock=clock)
         assert b.time_exceeded("figures") is False
         clock.advance_minutes(41)
         assert b.time_exceeded("figures") is True and b.time_exceeded_at == "figures"
@@ -845,20 +845,20 @@ class TestStageLabel:
 class TestRecommendedScale:
 
     def test_per_provider(self):
-        assert RECOMMENDED["local"]["report_scale"] == "timesaver"
+        assert RECOMMENDED["local"]["report_scale"] == "saving"
         assert RECOMMENDED["cloud"]["report_scale"] == "neutral"
-        assert recommended_params("local")["report_scale"] == "timesaver"
+        assert recommended_params("local")["report_scale"] == "saving"
         assert recommended_params("openai")["report_scale"] == "neutral"
         assert recommended_params("anthropic")["report_scale"] == "neutral"
-        assert PRO_REPORT_SCALE == "full" and set(REPORT_SCALES) == {"timesaver", "neutral", "full"}
+        assert PRO_REPORT_SCALE == "pro" and set(REPORT_SCALES) == {"saving", "neutral", "pro"}
 
     def test_simple_mode_keeps_a_chosen_scale(self):
         base = {"query": "x", "provider": "openai", "use_recommended": True}
         assert apply_recommended(dict(base))["report_scale"] == "neutral"
-        assert apply_recommended(dict(base, report_scale="full"))["report_scale"] == "full"
-        assert apply_recommended(dict(base, report_scale="timesaver"))["report_scale"] == "timesaver"
+        assert apply_recommended(dict(base, report_scale="pro"))["report_scale"] == "pro"
+        assert apply_recommended(dict(base, report_scale="saving"))["report_scale"] == "saving"
         assert apply_recommended(dict(base, report_scale="bogus"))["report_scale"] == "neutral"
-        assert apply_recommended(dict(base, provider="local"))["report_scale"] == "timesaver"
+        assert apply_recommended(dict(base, provider="local"))["report_scale"] == "saving"
 
 
 class TestCli:
@@ -879,19 +879,19 @@ class TestCli:
             cli_module.cli, ["research", "テスト", "--openai-key", "sk-test", *args], input="n\n")
         return result, captured
 
-    def test_the_default_is_full_and_not_in_the_summary(self, monkeypatch):
+    def test_the_default_is_pro_and_not_in_the_summary(self, monkeypatch):
         result, captured = self._invoke(monkeypatch, [])
         assert result.exit_code == 0, result.output
-        assert captured["config"].research.report_scale == "full"
+        assert captured["config"].research.report_scale == "pro"
         assert "Report Scale" not in result.output
 
     def test_the_flags_reach_the_config(self, monkeypatch):
         result, captured = self._invoke(monkeypatch, [
-            "--report-scale", "timesaver", "--scale-body-chars", "20000", "--scale-time-budget", "25"])
+            "--report-scale", "saving", "--scale-body-chars", "20000", "--scale-time-budget", "25"])
         assert result.exit_code == 0, result.output
         rc = captured["config"].research
         assert (rc.report_scale, rc.scale_body_chars, rc.scale_time_budget_minutes) \
-            == ("timesaver", 20000, 25)
+            == ("saving", 20000, 25)
         assert "Report Scale" in result.output
 
     @pytest.mark.parametrize("args", [["--report-scale", "huge"], ["--scale-body-chars", "10"],
@@ -903,7 +903,7 @@ class TestCli:
 
 class TestInheritance:
 
-    SNAP = {"report_scale": "timesaver", "scale_body_chars": 20000, "scale_time_budget_minutes": 25}
+    SNAP = {"report_scale": "saving", "scale_body_chars": 20000, "scale_time_budget_minutes": 25}
 
     def test_a_revision_takes_the_scale_of_the_original(self):
         for mode in ("add", "revise", "full"):
@@ -911,14 +911,14 @@ class TestInheritance:
             assert inherit_report_scale(config, dict(self.SNAP), mode) is True
             rc = config.research
             assert (rc.report_scale, rc.scale_body_chars, rc.scale_time_budget_minutes) \
-                == ("timesaver", 20000, 25)
+                == ("saving", 20000, 25)
 
-    def test_a_full_original_stays_full_when_chapters_are_kept(self):
-        # the kept chapters of a full report must never meet a body budget
+    def test_a_pro_original_stays_pro_when_chapters_are_kept(self):
+        # the kept chapters of a pro report must never meet a body budget
         for mode in ("add", "revise"):
             config = cfg(report_scale="neutral")
             assert inherit_report_scale(config, {}, mode) is True
-            assert config.research.report_scale == "full"
+            assert config.research.report_scale == "pro"
         config = cfg()
         assert inherit_report_scale(config, {}, "add") is False
 
@@ -927,11 +927,11 @@ class TestInheritance:
         assert inherit_report_scale(config, dict(self.SNAP), "full") is False
         assert config.research.report_scale == "neutral"
 
-    def test_an_unknown_value_in_the_snapshot_is_full(self):
+    def test_an_unknown_value_in_the_snapshot_is_pro(self):
         config = cfg()
         assert inherit_report_scale(config, {"report_scale": "weird", "scale_body_chars": "x"}, "add") \
             is False
-        assert config.research.report_scale == "full" and config.research.scale_body_chars == 30000
+        assert config.research.report_scale == "pro" and config.research.scale_body_chars == 30000
 
     def test_the_knobs_follow_the_inherited_scale(self):
         config = cfg()
@@ -947,8 +947,8 @@ class TestInheritance:
         base = dict(query="テーマ", use_recommended=True, source_mode="web", output_format="docx")
         params, error = resolve_ui_mode(dict(conn, **base))
         assert error is None and params["report_scale"] == "neutral"       # the recommended one
-        params, error = resolve_ui_mode(dict(conn, report_scale="timesaver", **base))
-        assert error is None and params["report_scale"] == "timesaver"
+        params, error = resolve_ui_mode(dict(conn, report_scale="saving", **base))
+        assert error is None and params["report_scale"] == "saving"
 
 
 # ===========================================================================
@@ -996,20 +996,20 @@ class TestVerifyOnlyTakesTheScaleOfTheReport:
         result = tool.verify_report(session_path=str(session_path))
         return tool, result, built, edits
 
-    @pytest.mark.parametrize("scale", ["neutral", "timesaver"])
-    def test_an_unscaled_report_is_verified_as_full(self, tmp_path, scale):
+    @pytest.mark.parametrize("scale", ["neutral", "saving"])
+    def test_an_unscaled_report_is_verified_as_pro(self, tmp_path, scale):
         # the request (the simple mode's recommended settings) says 1,000
         # chars: hard max 1,200 — the 3,000-char report must stay as it is
         tool, result, built, edits = self._verify(
             tmp_path, {}, body_chars=3000, report_scale=scale, scale_body_chars=1000)
         rc = tool.config.research
-        assert rc.report_scale == "full" and tool.config.report.hard_max_body_chars is None
+        assert rc.report_scale == "pro" and tool.config.report.hard_max_body_chars is None
         assert built and all(r.no_expand is False for r in built)
         assert tool.scale_budget is None and "scale" not in result
         assert edits == []                                           # nothing was compressed
         body = tool.finalization_outcome["chapters"]["1"]
         assert count_body_chars(body) >= 2500
-        assert rc.verification_profile != "fast" or scale != "timesaver"   # timesaver knobs undone
+        assert rc.verification_profile != "fast" or scale != "saving"   # saving knobs undone
 
     def test_a_scaled_report_keeps_its_own_scale_and_budgets(self, tmp_path):
         tool, result, built, edits = self._verify(
@@ -1020,7 +1020,7 @@ class TestVerifyOnlyTakesTheScaleOfTheReport:
         assert built and all(r.no_expand is True for r in built)
         assert tool.scale_budget is None                             # no research: no ledger
 
-    def test_an_external_report_file_is_full(self, tmp_path):
+    def test_an_external_report_file_is_pro(self, tmp_path):
         report = tmp_path / "report.md"
         report.write_text("# レポート\n\n## 1. 市場シェア\n\n" + fi.long_body(
             "1", "市場シェア", fi.CLAIM_SENTENCE, chars=1500), encoding="utf-8")
@@ -1029,7 +1029,7 @@ class TestVerifyOnlyTakesTheScaleOfTheReport:
         rs.apply_report_scale(tool.config)
         tool._seed_evidence_for_report = lambda *a, **k: 0
         tool.verify_report(report_path=str(report), query="A社の市場シェア")
-        assert tool.config.research.report_scale == "full"
+        assert tool.config.research.report_scale == "pro"
         assert tool.config.report.hard_max_body_chars is None
 
     def test_the_cli_verify_command_has_no_scale(self):
@@ -1119,7 +1119,7 @@ class TestCorrectionsAreApplied:
 
 class TestResumedRunsKeepTheirLedger:
     """Finding 3: a resumed / revised run listed every kept chapter as thin
-    and a timesaver resume got a fresh 40 minutes."""
+    and a saving resume got a fresh 40 minutes."""
 
     def test_reused_sections_are_marked_and_never_thin(self):
         b = rs.ScaleBudget(settings(body_chars=30000), clock=FakeClock())
@@ -1172,7 +1172,7 @@ class TestResumedRunsKeepTheirLedger:
 
     def test_the_clock_continues_on_resume(self, tmp_path):
         clock = FakeClock()
-        b = rs.ScaleBudget(settings("timesaver", time_budget_minutes=40), clock=clock,
+        b = rs.ScaleBudget(settings("saving", time_budget_minutes=40), clock=clock,
                            elapsed_minutes=35)
         assert b.elapsed_minutes() == 35 and b.time_exceeded("x") is False
         clock.advance_minutes(6)
@@ -1205,17 +1205,17 @@ class TestResumedRunsKeepTheirLedger:
 
     def test_a_resumed_tool_run_takes_the_recorded_scale_and_time(self, tmp_path):
         tool, seen = self._resume_tool(tmp_path, {
-            "report_scale": "timesaver", "scale_body_chars": 20000,
+            "report_scale": "saving", "scale_body_chars": 20000,
             "scale_time_budget_minutes": 40, "scale_elapsed_minutes": 35.5})
         budget = tool.scale_budget
-        assert seen["scale"] is budget and budget.settings.scale == "timesaver"
+        assert seen["scale"] is budget and budget.settings.scale == "saving"
         assert budget.settings.body_chars == 20000
         assert budget.elapsed_minutes() == pytest.approx(35.5)       # not a fresh 40 minutes
 
-    def test_a_resumed_full_run_stays_full_whatever_the_request_says(self, tmp_path):
+    def test_a_resumed_pro_run_stays_pro_whatever_the_request_says(self, tmp_path):
         tool, seen = self._resume_tool(tmp_path, {}, report_scale="neutral")
         assert tool.scale_budget is None and seen["scale"] is None
-        assert tool.config.research.report_scale == "full"
+        assert tool.config.research.report_scale == "pro"
 
     def test_a_revision_starts_its_own_clock(self, tmp_path):
         from deep_research_tool import revision
@@ -1227,7 +1227,7 @@ class TestOptionalStagesAfterTheBudget:
     """Finding 4: only section starts, extra verification rounds and the
     chart-number cap reacted to the time budget."""
 
-    def _tool(self, tmp_path, minutes, scale="timesaver"):
+    def _tool(self, tmp_path, minutes, scale="saving"):
         ResearchWarnings.reset()
         tool = fi.build_tool(tmp_path, fi.make_llm(), fi.FakeSearch(), report_scale=scale)
         clock = FakeClock()
@@ -1251,7 +1251,7 @@ class TestOptionalStagesAfterTheBudget:
     def test_nothing_is_skipped_in_time_or_without_a_time_budget(self, tmp_path):
         assert self._tool(tmp_path, 39)._scale_time_skip("deep_think") is False
         assert self._tool(tmp_path / "n", 999, "neutral")._scale_time_skip("fermi") is False
-        full = self._tool(tmp_path / "f", 999, "full")
+        full = self._tool(tmp_path / "f", 999, "pro")
         assert full.scale_budget is None and full._scale_time_skip("fermi") is False
 
     def _run(self, tmp_path, minutes_spent):
@@ -1260,7 +1260,7 @@ class TestOptionalStagesAfterTheBudget:
         ResearchWarnings.reset()
         llm = (CountingLLM().on("extract", fi.default_extract).on("judge", fi.support_if_evidence)
                .on("coverage", fi.all_answered_coverage))
-        tool = fi.build_tool(tmp_path, llm, fi.FakeSearch(), report_scale="timesaver",
+        tool = fi.build_tool(tmp_path, llm, fi.FakeSearch(), report_scale="saving",
                              deep_think=True, fermi_estimation=True, auto_figures=True,
                              numerical_extraction=False)
         tool.scale_clock = clock
@@ -1307,7 +1307,7 @@ class TestOptionalStagesAfterTheBudget:
 
     def test_waiting_for_the_plan_review_does_not_count(self):
         clock = FakeClock()
-        b = rs.ScaleBudget(settings("timesaver", time_budget_minutes=40), clock=clock)
+        b = rs.ScaleBudget(settings("saving", time_budget_minutes=40), clock=clock)
         clock.advance_minutes(10)
         with b.paused():
             clock.advance_minutes(120)                    # a person reads the plan
@@ -1320,7 +1320,7 @@ class TestOptionalStagesAfterTheBudget:
 
     def test_the_research_loop_pauses_the_clock_for_the_review(self, tmp_path):
         clock = FakeClock()
-        budget = rs.ScaleBudget(settings("timesaver", body_chars=1000, time_budget_minutes=40),
+        budget = rs.ScaleBudget(settings("saving", body_chars=1000, time_budget_minutes=40),
                                 clock=clock)
         ResearchWarnings.reset()
 
@@ -1358,13 +1358,13 @@ class TestSmallFixes:
         assert config.research.scale_body_chars == 30000
 
     def test_the_restore_keeps_what_the_user_changed_afterwards(self):
-        """Finding 11: timesaver -> max_iterations=5 by hand -> full gave 3."""
-        config = cfg(report_scale="timesaver")
+        """Finding 11: saving -> max_iterations=5 by hand -> pro gave 3."""
+        config = cfg(report_scale="saving")
         original = knobs(cfg())
         rs.apply_report_scale(config)
         assert config.research.max_iterations == 1
         config.research.max_iterations = 5                 # the user's own edit
-        config.research.report_scale = "full"
+        config.research.report_scale = "pro"
         rs.apply_report_scale(config)
         assert config.research.max_iterations == 5
         untouched = {k: v for k, v in knobs(config).items() if k != ("research", "max_iterations")}
@@ -1444,3 +1444,93 @@ class TestSmallFixes:
         with pytest.raises(RuntimeError):
             r._generate_and_save_section_content(section, parts)
         assert current_llm_stage() is None                 # not left on for the calls that follow
+
+
+# ---------------------------------------------------------------------------
+# the names the scales had before (full / timesaver) are still accepted,
+# and nothing written carries them
+# ---------------------------------------------------------------------------
+
+class TestOldNamesAreAliases:
+
+    @pytest.mark.parametrize("old, new", [("full", "pro"), ("timesaver", "saving"),
+                                          (" TimeSaver ", "saving"), ("FULL", "pro")])
+    def test_the_normaliser_maps_them(self, old, new):
+        assert rs.normalize_scale(old) == new
+        assert rs.scale_or_default(old) == new
+        assert rs.ScaleSettings(scale=old).scale == new
+
+    def test_the_names_and_labels(self):
+        assert rs.REPORT_SCALES == ("pro", "neutral", "saving") and rs.DEFAULT_REPORT_SCALE == "pro"
+        assert rs.SCALE_LABELS_JA == {"pro": "pro", "neutral": "neutral", "saving": "saving"}
+        assert rs.normalize_scale(None) == rs.normalize_scale("") == "pro"
+        assert rs.scale_or_default("huge") == "pro" and rs.scale_or_default("huge", "") == ""
+        with pytest.raises(ValueError):
+            rs.normalize_scale("huge")
+
+    def test_create_config_stores_the_new_names(self):
+        assert cfg(report_scale="timesaver").research.report_scale == "saving"
+        assert cfg(report_scale="full").research.report_scale == "pro"
+        with pytest.raises(ValueError, match="'saving', 'neutral' or 'pro'"):
+            cfg(report_scale="huge")
+
+    def test_a_config_object_with_an_old_name_is_valid_and_runs_as_the_new_one(self):
+        config = cfg()
+        config.research.report_scale = "timesaver"
+        assert not [e for e in config.validate() if "report_scale" in e]
+        applied = rs.apply_report_scale(config)
+        assert applied.scale == "saving" and applied.timed
+        assert config.research.report_scale == "saving"
+        config.research.report_scale = "full"
+        assert rs.apply_report_scale(config).scale == "pro"
+        assert config.research.report_scale == "pro"
+        config.research.report_scale = "huge"
+        assert [e for e in config.validate() if "report_scale" in e]
+
+    def test_the_run_snapshot_and_the_ledger_carry_the_new_names(self, tmp_path):
+        tool = fi.build_tool(tmp_path, fi.make_llm(), fi.FakeSearch())
+        tool.config.research.report_scale = "timesaver"
+        snap = tool._run_config_snapshot()
+        assert snap["report_scale"] == "saving"
+        assert "timesaver" not in json.dumps(snap)
+        ledger = rs.ScaleBudget(rs.ScaleSettings(scale="timesaver"), clock=FakeClock()).to_dict()
+        assert ledger["scale"] == "saving" and "timesaver" not in json.dumps(ledger)
+
+    @pytest.mark.parametrize("old, new", [("timesaver", "saving"), ("full", "pro")])
+    def test_a_recorded_run_config_with_an_old_name_is_inherited_as_the_new_one(self, old, new):
+        config = cfg(report_scale="neutral")
+        inherit_report_scale(config, {"report_scale": old, "scale_body_chars": 12000,
+                                      "scale_time_budget_minutes": 20}, "add")
+        assert config.research.report_scale == new
+        if new == "saving":
+            assert (config.research.scale_body_chars,
+                    config.research.scale_time_budget_minutes) == (12000, 20)
+        # the revision mode "full" with an old-named setting: the setting wins
+        config = cfg()
+        config.research.report_scale = "timesaver"
+        assert inherit_report_scale(config, {"report_scale": "neutral"}, "full") is False
+
+    def test_the_recommended_settings_take_an_old_name_as_the_choice(self):
+        base = {"provider": "openai", "use_recommended": True}
+        out = apply_recommended(dict(base, report_scale="timesaver"))
+        assert out["report_scale"] == "saving" and out["report_scale_chosen"] is True
+        assert apply_recommended(dict(base, report_scale="full"))["report_scale"] == "pro"
+        assert set(REPORT_SCALES) == {"saving", "neutral", "pro"}
+        assert {v["label"] for v in REPORT_SCALES.values()} == set(REPORT_SCALES)
+
+    @pytest.mark.parametrize("old, new", [("timesaver", "saving"), ("full", "pro")])
+    def test_the_cli_accepts_the_old_names(self, monkeypatch, old, new):
+        result, captured = TestCli()._invoke(monkeypatch, ["--report-scale", old])
+        assert result.exit_code == 0, result.output
+        assert captured["kwargs"]["report_scale"] == new
+        assert captured["config"].research.report_scale == new
+        assert "timesaver" not in result.output
+        if new == "saving":
+            assert "saving (body about" in result.output
+
+    def test_the_cli_help_names_the_new_scales_only(self):
+        from click.testing import CliRunner
+        import deep_research_tool.cli as cli_module
+        out = CliRunner().invoke(cli_module.cli, ["research", "--help"]).output
+        assert "[saving|neutral|pro]" in out
+        assert "timesaver" not in out

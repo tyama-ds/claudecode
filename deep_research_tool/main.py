@@ -267,7 +267,7 @@ class DeepResearchTool:
 
         self.config = config or Config()
         self._validate_config()
-        # report scale (neutral / timesaver): the knobs it depends on are
+        # report scale (neutral / saving): the knobs it depends on are
         # tightened once, before any client reads them (full: no change)
         apply_report_scale(self.config)
         self._setup_logging()
@@ -752,9 +752,9 @@ class DeepResearchTool:
                     "imozuru_chunks_per_section": c.research.imozuru_chunks_per_section,
                     "imozuru_max_seconds": c.research.imozuru_max_seconds}
                    if getattr(c.research, "imozuru", False) else {}),
-                # report scale: recorded only when not full (a full run's
-                # snapshot is unchanged)
-                **({"report_scale": c.research.report_scale,
+                # report scale: recorded only when not pro (the snapshot of
+                # a classic run is unchanged), always under the current name
+                **({"report_scale": ScaleSettings.from_config(c).scale,
                     "scale_body_chars": c.research.scale_body_chars,
                     "scale_time_budget_minutes": c.research.scale_time_budget_minutes}
                    if ScaleSettings.from_config(c).active else {}),
@@ -1044,7 +1044,7 @@ class DeepResearchTool:
         if rc.source_mode.uses_local_files:
             raise ValueError(
                 f"{name} は手元の資料（source_mode={rc.source_mode.value}）を扱えません。"
-                "使用する資料を「Web」か「指定 URL」にするか、内蔵エンジンを選んでください")
+                "使用する資料を「Web only」か「Listed URLs …」にするか、内蔵エンジンを選んでください")
         # EngineUnavailable (ValueError); the search client is lent to the
         # engines that search through this tool (Open Deep Research → MCP)
         engine = get_engine(engine_id, self.config, search_client=self.search_client)
@@ -1615,12 +1615,12 @@ class DeepResearchTool:
         # --- measured stage timings (facts only; no speed-up claims) ----
         from .utils.timing import StageTimer
         self.timer = StageTimer()
-        # --- report scale (neutral / timesaver; None = full) -------------
+        # --- report scale (saving / neutral; None = pro) -----------------
         # the ledger of the body / evidence / time budgets; its clock
         # starts here, at the start of the run
         # A resumed run (also the re-research of a revision, which resumes a
         # prepared session) works on chapters that already exist: it takes
-        # the scale those were made with (absent = full), never this
+        # the scale those were made with (absent = pro), never this
         # request's, and its clock continues where the interrupted run
         # stopped instead of starting a fresh time budget.
         carried_minutes = 0.0
@@ -2701,7 +2701,7 @@ class DeepResearchTool:
         except Exception:
             return None
 
-    # optional stages a timesaver run drops once its time budget is
+    # optional stages a saving run drops once its time budget is
     # exceeded: ledger name -> what the report's warnings call it
     _SCALE_OPTIONAL_STAGES = {
         "deep_think": "DeepThink（深掘り考察）",
@@ -2712,7 +2712,7 @@ class DeepResearchTool:
 
     def _scale_time_skip(self, stage: str) -> bool:
         """True when ``stage`` (an optional one) must be skipped because a
-        timesaver run is past its time budget; recorded in the ledger and
+        saving run is past its time budget; recorded in the ledger and
         in the report's warnings. Asked right before the stage starts."""
         budget = getattr(self, "scale_budget", None)
         if budget is None or not budget.time_exceeded(stage):
@@ -2852,7 +2852,7 @@ class DeepResearchTool:
         # report scale: a verify-only run works on a report that exists.
         # It takes the scale that report was made with — the saved
         # session's recorded run_config; absent, or an external report
-        # file = full — never the recommended settings or this request's:
+        # file = pro — never the recommended settings or this request's:
         # a body budget must not compress a report that was not made
         # under one. No ledger: nothing is researched here.
         from .revision import inherit_report_scale
@@ -3745,7 +3745,7 @@ class DeepResearchTool:
         )
         scale_budget = getattr(self, "scale_budget", None)
         if scale_budget is not None and scale_budget.settings.timed:
-            # report scale "timesaver": once the time budget is exceeded no
+            # report scale "saving": once the time budget is exceeded no
             # further verification research / rewrite round starts (asked
             # between rounds; the verification pass itself always runs)
             def _time_is_up(budget=scale_budget):
@@ -4921,7 +4921,7 @@ Output only the text (no JSON, no heading):"""
         use_spec = (self.config.report.chart_engine == "spec"
                     and numerical_store is not None)
         self.charts_html_path = None
-        # report scale "timesaver", time budget exceeded: the table
+        # report scale "saving", time budget exceeded: the table
         # extraction (LLM) and the Web image collection (downloads) are
         # optional — they are not asked for; charts keep their small cap
         include_images = bool(self.config.report.auto_figures_include_images)
@@ -5555,12 +5555,12 @@ Output only the text (no JSON, no heading):"""
         MAX_NUMERIC_EVIDENCE = 80
         scale_budget = getattr(self, "scale_budget", None)
         if scale_budget is not None and scale_budget.settings.timed:
-            # report scale "timesaver": one LLM call per source read here
+            # report scale "saving": one LLM call per source read here
             # would outnumber every other stage of the run
-            from .report_scale import TIMESAVER_NUMERIC_EVIDENCE
-            MAX_NUMERIC_EVIDENCE = TIMESAVER_NUMERIC_EVIDENCE
+            from .report_scale import SAVING_NUMERIC_EVIDENCE
+            MAX_NUMERIC_EVIDENCE = SAVING_NUMERIC_EVIDENCE
         if scale_budget is not None and scale_budget.time_exceeded("figures"):
-            # report scale "timesaver", time budget exceeded: only a small
+            # report scale "saving", time budget exceeded: only a small
             # number of sources are read for chart numbers
             from .report_scale import TIME_EXCEEDED_NUMERIC_EVIDENCE
             MAX_NUMERIC_EVIDENCE = TIME_EXCEEDED_NUMERIC_EVIDENCE
@@ -6108,8 +6108,8 @@ def run_research(
     imozuru_max_sources: int = 12,
     imozuru_chunks_per_section: int = 2,
     imozuru_max_seconds: int = 600,
-    # report scale: full (default) / neutral / timesaver
-    report_scale: str = "full",
+    # report scale: saving / neutral / pro (default)
+    report_scale: str = "pro",
     scale_body_chars: Optional[int] = None,
     scale_time_budget_minutes: Optional[int] = None,
     # Evidence importance / gap-fill parameters
@@ -6227,12 +6227,12 @@ def run_research(
         imozuru_chunks_per_section: imozuru - chunks of the originals handed
             to each section (default 2, 1-6)
         imozuru_max_seconds: imozuru - wall-clock budget (default 600, 30-3600)
-        report_scale: 'full' (default: the classic run) | 'neutral' (body
+        report_scale: 'pro' (default: the classic run) | 'neutral' (body
             budgeted at scale_body_chars, evidence quota per section) |
-            'timesaver' (neutral plus a time budget). Built-in engine only.
+            'saving' (neutral plus a time budget). Built-in engine only.
             The result then carries the budget ledger under "scale"
-        scale_body_chars: body budget of neutral / timesaver (default 30000)
-        scale_time_budget_minutes: time budget of timesaver (default 40)
+        scale_body_chars: body budget of neutral / saving (default 30000)
+        scale_time_budget_minutes: time budget of saving (default 40)
         importance_threshold: min importance score to count as high-importance
         min_high_importance_sources: below this, gap-fill re-search triggers
         max_gap_fill_rounds: max gap-fill re-search rounds per section
