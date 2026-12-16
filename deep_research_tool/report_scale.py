@@ -1,0 +1,466 @@
+"""
+Report scale: how big a report the built-in research engine aims at.
+
+- ``full``      the classic run (no body budget, every stage as before).
+- ``neutral``   the body is budgeted (``scale_body_chars``): a flat 5-6
+                section plan, an evidence quota per section, a writing
+                target that never exceeds what the evidence supports, at
+                most one gap-fill round, no V1 evidence enhancement, and
+                verification edits that never lengthen the text.
+- ``timesaver`` neutral plus a time budget (``scale_time_budget_minutes``)
+                measured from the run start and checked BETWEEN steps (an
+                LLM call in flight is never interrupted).
+
+``ScaleSettings`` is the resolved, immutable description of one run's
+scale; ``ScaleBudget`` is the run's ledger (clock, per-section quota /
+evidence / target / stop reason) written to ``budget_<session>.json``.
+
+The scale applies to the built-in research engine only: with an external
+engine ``ScaleSettings.from_config`` resolves to ``full``.
+"""
+
+import math
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional
+
+REPORT_SCALES = ("full", "neutral", "timesaver")
+DEFAULT_REPORT_SCALE = "full"
+DEFAULT_SCALE_BODY_CHARS = 30000
+DEFAULT_SCALE_TIME_BUDGET_MINUTES = 40
+
+# --- the evidence model: characters one piece of evidence supports -------
+# supported chars = evidence x chars per evidence x relevance x compression
+DEFAULT_CHARS_PER_EVIDENCE = 200       # prose one piece of evidence carries
+DEFAULT_RELEVANCE_RATE = 0.7           # share of the evidence that is used
+DEFAULT_COMPRESSION_RATE = 0.8         # what is left after merging overlaps
+
+# --- plan shape under a body budget ---------------------------------------
+SCALE_MIN_SECTIONS = 5
+SCALE_MAX_SECTIONS = 6
+SCALE_QUERIES_PER_SECTION = 2
+
+# --- limits -----------------------------------------------------------------
+HARD_MAX_FACTOR = 1.2                  # hard maximum = factor x body budget
+NEUTRAL_GAP_FILL_ROUNDS = 1
+GAP_FILL_QUOTA_SHARE = 0.5             # gap-fill only under this share of the quota
+THIN_QUOTA_SHARE = 0.5                 # under this share the section is noted as thin
+NEUTRAL_MAX_CRAWL_STEPS = 3            # crawl steps per section (batch crawlers)
+MIN_SECTION_TARGET_CHARS = 300         # a section is at least a short paragraph
+
+# --- timesaver --------------------------------------------------------------
+TIMESAVER_EXTRACTION_MAX_CHUNKS = 3    # as the local recommended settings
+TIMESAVER_EXTRACTION_MAX_TOKENS = 3000
+TIMESAVER_IMOZURU_LIMITS = {"imozuru_max_rounds": 2, "imozuru_max_sources": 6,
+                            "imozuru_max_seconds": 180}
+# after the time budget is exceeded
+TIME_EXCEEDED_QUOTA_FACTOR = 0.5       # reduced quota of a minimal pass
+TIME_EXCEEDED_QUERIES = 1              # queries of a minimal pass
+TIME_EXCEEDED_NUMERIC_EVIDENCE = 12    # chart number extraction cap
+
+STOP_QUOTA = "quota"
+STOP_SATURATED = "saturated"
+STOP_TIME = "time"
+STOP_EXHAUSTED = "exhausted"
+STOP_REASONS = (STOP_QUOTA, STOP_SATURATED, STOP_TIME, STOP_EXHAUSTED)
+
+# stage labels of the LLM call counts in the budget file
+LLM_STAGES = ("plan", "extraction", "scoring", "writing", "gap_fill",
+              "verification", "figures", "summary")
+
+SCALE_LABELS_JA = {"full": "フル", "neutral": "ニュートラル", "timesaver": "時間節約"}
+STOP_LABELS_JA = {STOP_QUOTA: "必要な根拠数に到達", STOP_SATURATED: "新しい根拠が出なくなった",
+                  STOP_TIME: "時間の目安を超えた", STOP_EXHAUSTED: "調査回数を使い切った"}
+
+
+def normalize_scale(value) -> str:
+    """A scale name in lower case; raises ValueError for anything else."""
+    name = str(value if value is not None else DEFAULT_REPORT_SCALE).strip().lower()
+    if name not in REPORT_SCALES:
+        raise ValueError(
+            f"report_scale must be one of {', '.join(REPORT_SCALES)} (got {value!r})")
+    return name
+
+
+@dataclass(frozen=True)
+class ScaleSettings:
+    """The resolved scale of one run."""
+    scale: str = DEFAULT_REPORT_SCALE
+    body_chars: int = DEFAULT_SCALE_BODY_CHARS
+    time_budget_minutes: float = DEFAULT_SCALE_TIME_BUDGET_MINUTES
+    chars_per_evidence: float = DEFAULT_CHARS_PER_EVIDENCE
+    relevance_rate: float = DEFAULT_RELEVANCE_RATE
+    compression_rate: float = DEFAULT_COMPRESSION_RATE
+
+    @property
+    def active(self) -> bool:
+        return self.scale != "full"
+
+    @property
+    def timed(self) -> bool:
+        return self.scale == "timesaver"
+
+    @property
+    def hard_max_chars(self) -> int:
+        return int(self.body_chars * HARD_MAX_FACTOR)
+
+    @property
+    def chars_per_evidence_net(self) -> float:
+        """Body characters one distinct piece of evidence supports."""
+        return self.chars_per_evidence * self.relevance_rate * self.compression_rate
+
+    @property
+    def gap_fill_rounds(self) -> int:
+        return 0 if self.timed else NEUTRAL_GAP_FILL_ROUNDS
+
+    @property
+    def max_crawl_steps(self) -> int:
+        return 1 if self.timed else NEUTRAL_MAX_CRAWL_STEPS
+
+    def evidence_quota(self, share_chars: int) -> int:
+        """Distinct evidence a section of ``share_chars`` needs."""
+        return max(1, math.ceil(max(0, int(share_chars)) / self.chars_per_evidence_net))
+
+    def supported_chars(self, distinct_evidence: int) -> int:
+        """Body characters ``distinct_evidence`` pieces support."""
+        return int(max(0, int(distinct_evidence)) * self.chars_per_evidence_net)
+
+    def writing_target(self, share_chars: int, distinct_evidence: int) -> int:
+        """min(the section's share, what its evidence supports) — never
+        padded; at least a short paragraph when there is any evidence."""
+        target = min(int(share_chars), self.supported_chars(distinct_evidence))
+        return max(min(MIN_SECTION_TARGET_CHARS, int(share_chars)), target)
+
+    @classmethod
+    def from_config(cls, config) -> "ScaleSettings":
+        """The scale a run with this config uses ("full" for an external
+        research engine: the scale belongs to the built-in loop)."""
+        rc = getattr(config, "research", None)
+        scale = normalize_scale(getattr(rc, "report_scale", DEFAULT_REPORT_SCALE))
+        if str(getattr(rc, "research_engine", "builtin") or "builtin") != "builtin":
+            scale = "full"
+        return cls(
+            scale=scale,
+            body_chars=int(getattr(rc, "scale_body_chars", None)
+                           or DEFAULT_SCALE_BODY_CHARS),
+            time_budget_minutes=float(getattr(rc, "scale_time_budget_minutes", None)
+                                      or DEFAULT_SCALE_TIME_BUDGET_MINUTES),
+            chars_per_evidence=float(getattr(rc, "scale_chars_per_evidence", None)
+                                     or DEFAULT_CHARS_PER_EVIDENCE),
+            relevance_rate=float(getattr(rc, "scale_relevance_rate", None)
+                                 or DEFAULT_RELEVANCE_RATE),
+            compression_rate=float(getattr(rc, "scale_compression_rate", None)
+                                   or DEFAULT_COMPRESSION_RATE),
+        )
+
+
+def apply_report_scale(config) -> ScaleSettings:
+    """Bring the settings a scaled run depends on in line with the scale.
+
+    ``full`` (and any external engine) changes nothing. Otherwise the
+    existing knobs are only ever TIGHTENED (a smaller value the user set
+    is kept). The values it replaces are remembered on the config and put
+    back by the next call, so calling it twice — or after the scale
+    changed — gives the same result as calling it once.
+    """
+    # what an earlier call tightened is put back first, so the scale of a
+    # config may change (a re-research inherits its original's scale)
+    for (part, name), value in (getattr(config, "_scale_saved", None) or {}).items():
+        setattr(getattr(config, part), name, value)
+    config._scale_saved = {}
+    settings = ScaleSettings.from_config(config)
+    if not settings.active:
+        return settings
+    rc, rp = config.research, config.report
+
+    def tighten(part: str, name: str, value) -> None:
+        target = getattr(config, part)
+        config._scale_saved[(part, name)] = getattr(target, name)
+        setattr(target, name, value)
+
+    # the body may not pass 1.2 x the budget, whatever a later stage does
+    hard_max = settings.hard_max_chars
+    if rp.hard_max_body_chars:
+        hard_max = min(int(rp.hard_max_body_chars), hard_max)
+    tighten("report", "hard_max_body_chars", hard_max)
+    if rp.hard_min_body_chars and rp.hard_min_body_chars > hard_max:
+        tighten("report", "hard_min_body_chars", None)
+    tighten("research", "max_queries_per_iteration",
+            min(int(rc.max_queries_per_iteration), SCALE_QUERIES_PER_SECTION))
+    tighten("research", "max_gap_fill_rounds",
+            min(int(rc.max_gap_fill_rounds), settings.gap_fill_rounds))
+    if settings.timed:
+        from .config import CrawlMode
+        if rc.source_mode.uses_web_search:
+            tighten("research", "crawl_mode", CrawlMode.FAST_BATCH)
+        tighten("research", "min_iterations", 1)
+        tighten("research", "max_iterations", 1)
+        tighten("research", "verification_profile", "fast")
+        tighten("research", "extraction_max_chunks",
+                min(int(rc.extraction_max_chunks or 8), TIMESAVER_EXTRACTION_MAX_CHUNKS))
+        tighten("research", "extraction_max_tokens", min(
+            int(rc.extraction_max_tokens or TIMESAVER_EXTRACTION_MAX_TOKENS),
+            TIMESAVER_EXTRACTION_MAX_TOKENS))
+        for name, limit in TIMESAVER_IMOZURU_LIMITS.items():
+            tighten("research", name, min(int(getattr(rc, name)), limit))
+    return settings
+
+
+def evidence_units(parts) -> List[str]:
+    """The evidence a section collected, one text per piece: the key
+    points of every source (a source without key points counts once)."""
+    units: List[str] = []
+    for part in parts or []:
+        points = [str(p).strip() for p in (getattr(part, "key_points", None) or [])
+                  if str(p).strip()]
+        if points:
+            units.extend(points)
+            continue
+        text = (getattr(part, "processed_content", "") or "").strip()
+        if text:
+            units.append(text[:200])
+    return units
+
+
+def count_evidence(parts) -> tuple:
+    """(found, distinct): near-identical statements count once."""
+    from .report.length_planner import dedupe_units
+    units = evidence_units(parts)
+    return len(units), len(dedupe_units(units))
+
+
+class SectionBudget:
+    """One section's line of the budget ledger."""
+
+    def __init__(self, section_id: str, title: str, share_chars: int, quota: int):
+        self.section_id = section_id
+        self.title = title
+        self.share_chars = int(share_chars)
+        self.quota = int(quota)
+        self.evidence_found = 0
+        self.distinct_evidence = 0
+        self.relevant_evidence = 0
+        self.target_chars: Optional[int] = None
+        self.actual_chars: Optional[int] = None
+        self.stop_reason: Optional[str] = None
+        self.gap_fill = False
+        self.minimal_pass = False        # started after the time budget
+        self.crawl_steps = 0
+
+    @property
+    def thin(self) -> bool:
+        return self.distinct_evidence < self.quota * THIN_QUOTA_SHARE
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "section": self.section_id,
+            "title": self.title,
+            "share_chars": self.share_chars,
+            "quota": self.quota,
+            "evidence_found": self.evidence_found,
+            "distinct_evidence": self.distinct_evidence,
+            "target_chars": self.target_chars,
+            "actual_chars": self.actual_chars,
+            "stop_reason": self.stop_reason,
+            "gap_fill": self.gap_fill,
+            "minimal_pass": self.minimal_pass,
+            "thin": self.thin,
+            "crawl_steps": self.crawl_steps,
+        }
+
+
+class ScaleBudget:
+    """The ledger of one scaled run (thread-safe)."""
+
+    def __init__(self, settings: ScaleSettings,
+                 clock: Callable[[], float] = time.monotonic):
+        self.settings = settings
+        self._clock = clock
+        self._started = clock()
+        self._lock = threading.Lock()
+        self._sections: Dict[str, SectionBudget] = {}
+        self._order: List[str] = []
+        self.skipped_stages: List[str] = []
+        self.time_exceeded_at: Optional[str] = None
+
+    # -- time ---------------------------------------------------------------
+
+    def elapsed_minutes(self) -> float:
+        return max(0.0, (self._clock() - self._started) / 60.0)
+
+    def time_exceeded(self, where: str = "") -> bool:
+        """True once a timesaver run passed its time budget (checked
+        between steps; never true for the other scales)."""
+        if not self.settings.timed:
+            return False
+        exceeded = self.elapsed_minutes() >= self.settings.time_budget_minutes
+        if exceeded and where:
+            with self._lock:
+                if self.time_exceeded_at is None:
+                    self.time_exceeded_at = where
+        return exceeded
+
+    def skip_stage(self, stage: str) -> None:
+        with self._lock:
+            if stage not in self.skipped_stages:
+                self.skipped_stages.append(stage)
+
+    # -- sections -----------------------------------------------------------
+
+    def plan_sections(self, sections, keep: float = 1.0) -> None:
+        """Split the body budget over the sections (evenly for now; a
+        later stage weights the shares). ``sections``: [(id, title)];
+        ``keep``: the share of a section the research-stage writer may
+        use (the rest is kept for text appended later)."""
+        sections = list(sections)
+        if not sections:
+            return
+        share = max(1, int(self.settings.body_chars // len(sections) * keep))
+        with self._lock:
+            for sid, title in sections:
+                if sid in self._sections:
+                    continue
+                self._sections[sid] = SectionBudget(
+                    sid, title, share, self.settings.evidence_quota(share))
+                self._order.append(sid)
+
+    def section(self, section_id: str) -> Optional[SectionBudget]:
+        with self._lock:
+            return self._sections.get(section_id)
+
+    def begin_section(self, section_id: str) -> Optional[SectionBudget]:
+        """Mark the start of a section's research. A section that starts
+        after the time budget gets one minimal pass with a reduced quota."""
+        rec = self.section(section_id)
+        if rec is None:
+            return None
+        if self.time_exceeded(f"section {section_id}"):
+            rec.minimal_pass = True
+            rec.quota = max(1, math.ceil(rec.quota * TIME_EXCEEDED_QUOTA_FACTOR))
+        return rec
+
+    def note_step(self, section_id: str, parts) -> Optional[str]:
+        """Record the evidence after one crawl step and say whether the
+        section's research stops here: the reason, or None to go on."""
+        rec = self.section(section_id)
+        if rec is None:
+            return STOP_EXHAUSTED
+        found, distinct = count_evidence(parts)
+        previous = rec.distinct_evidence
+        rec.crawl_steps += 1
+        rec.evidence_found, rec.distinct_evidence = found, distinct
+        if rec.minimal_pass:
+            reason = STOP_TIME
+        elif distinct >= rec.quota:
+            reason = STOP_QUOTA
+        elif distinct <= previous:
+            reason = STOP_SATURATED          # the step added nothing new
+        elif self.time_exceeded(f"section {section_id}"):
+            reason = STOP_TIME
+        elif rec.crawl_steps >= self.settings.max_crawl_steps:
+            reason = STOP_EXHAUSTED
+        else:
+            return None
+        rec.stop_reason = reason
+        return reason
+
+    def needs_gap_fill(self, section_id: str) -> bool:
+        """Gap-fill is for sections under half their quota only (never in
+        a minimal pass, never once the time budget is exceeded)."""
+        rec = self.section(section_id)
+        if rec is None or rec.minimal_pass or rec.gap_fill:
+            return False
+        if self.settings.gap_fill_rounds < 1 or self.time_exceeded():
+            return False
+        return rec.distinct_evidence < rec.quota * GAP_FILL_QUOTA_SHARE
+
+    def set_target(self, section_id: str, parts, importance_threshold: float = 0.6) -> int:
+        """Fix the section's writing target from the evidence it has."""
+        rec = self.section(section_id)
+        if rec is None:
+            return MIN_SECTION_TARGET_CHARS
+        rec.evidence_found, rec.distinct_evidence = count_evidence(parts)
+        _found, rec.relevant_evidence = count_evidence([
+            p for p in parts or []
+            if (getattr(p, "importance_score", 0) or getattr(p, "relevance_score", 0) or 0)
+            >= importance_threshold])
+        if rec.stop_reason is None:
+            rec.stop_reason = (STOP_QUOTA if rec.distinct_evidence >= rec.quota
+                               else STOP_EXHAUSTED)
+        rec.target_chars = self.settings.writing_target(
+            rec.share_chars, rec.distinct_evidence)
+        return rec.target_chars
+
+    def set_actual(self, section_id: str, chars: int) -> None:
+        rec = self.section(section_id)
+        if rec is not None:
+            rec.actual_chars = int(chars)
+
+    def section_note(self, section_id: str) -> Optional[str]:
+        """The Japanese note of a section cut by time or thin on evidence
+        (None when there is nothing to say)."""
+        rec = self.section(section_id)
+        if rec is None:
+            return None
+        label = f"{rec.section_id}. {rec.title}"
+        if rec.stop_reason == STOP_TIME:
+            return (f"「{label}」は時間の目安（約{self.settings.time_budget_minutes:g}分）を"
+                    f"超えたため、調査を最小限で打ち切りました（根拠 {rec.distinct_evidence} 件）。")
+        if rec.thin:
+            return (f"「{label}」は根拠が少なかったため（{rec.distinct_evidence} 件／目安 "
+                    f"{rec.quota} 件）、水増しせず短くまとめています。")
+        return None
+
+    # -- report -------------------------------------------------------------
+
+    def sections(self) -> List[SectionBudget]:
+        with self._lock:
+            return [self._sections[sid] for sid in self._order]
+
+    def measured_rates(self) -> Dict[str, Optional[float]]:
+        """Relevance rate = evidence of the sources rated important /
+        distinct evidence; compression rate = characters written /
+        (that evidence x chars per evidence). None when not measurable."""
+        recs = [r for r in self.sections() if r.distinct_evidence]
+        distinct = sum(r.distinct_evidence for r in recs)
+        relevant = sum(r.relevant_evidence for r in recs)
+        written = sum(r.actual_chars or 0 for r in recs)
+        relevance = round(relevant / distinct, 3) if distinct else None
+        compression = (round(written / (relevant * self.settings.chars_per_evidence), 3)
+                       if relevant else None)
+        return {"relevance_rate": relevance, "compression_rate": compression}
+
+    def stop_reasons(self) -> Dict[str, int]:
+        out: Dict[str, int] = {}
+        for rec in self.sections():
+            if rec.stop_reason:
+                out[rec.stop_reason] = out.get(rec.stop_reason, 0) + 1
+        return out
+
+    def to_dict(self, llm_calls: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
+        s = self.settings
+        calls = dict(llm_calls or {})
+        by_stage = {stage: int(calls.pop(stage, 0)) for stage in LLM_STAGES}
+        by_stage.update({k: int(v) for k, v in sorted(calls.items())})
+        recs = self.sections()
+        return {
+            "scale": s.scale,
+            "body_budget_chars": s.body_chars,
+            "hard_max_body_chars": s.hard_max_chars,
+            "time_budget_minutes": s.time_budget_minutes if s.timed else None,
+            "elapsed_minutes": round(self.elapsed_minutes(), 2),
+            "time_exceeded": bool(self.time_exceeded_at),
+            "time_exceeded_at": self.time_exceeded_at,
+            "skipped_stages": list(self.skipped_stages),
+            "evidence_model": {
+                "chars_per_evidence": s.chars_per_evidence,
+                "relevance_rate": s.relevance_rate,
+                "compression_rate": s.compression_rate,
+            },
+            "measured": self.measured_rates(),
+            "body_chars": sum(r.actual_chars or 0 for r in recs),
+            "sections": [r.to_dict() for r in recs],
+            "stop_reasons": self.stop_reasons(),
+            "llm_calls": {"total": sum(by_stage.values()), "by_stage": by_stage},
+        }

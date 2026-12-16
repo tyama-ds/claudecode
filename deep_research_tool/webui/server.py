@@ -63,6 +63,10 @@ _CONFIG_PARAM_MAP = {
     "preferred_domains": "preferred_domains",
     # 芋づる式 (imozuru): trace links / citations / authors to the originals
     "imozuru": "imozuru",
+    # レポートの規模 (report scale): full / neutral / timesaver
+    "report_scale": "report_scale",
+    "scale_body_chars": "scale_body_chars",
+    "scale_time_budget_minutes": "scale_time_budget_minutes",
     "crawl_mode": "crawl_mode",
     "ai_crawl_max_pages": "ai_crawl_max_total_pages",
     "ai_crawl_site_depth": "ai_crawl_site_depth",
@@ -223,6 +227,14 @@ def _local_llm_role(value, name):
     return v
 
 
+def _report_scale(value, name):
+    v = str(value).strip().lower()
+    if v not in ("full", "neutral", "timesaver"):
+        raise ValueError(
+            f"{name} must be 'full', 'neutral' or 'timesaver' (got {value!r})")
+    return v
+
+
 def _int_range(lo, hi):
     def convert(value, name):
         try:
@@ -317,6 +329,9 @@ _PARAM_CONVERTERS = {
     "url_crawl_depth": _crawl_depth,
     "url_max_pages": _int_range(1, 100),
     "imozuru": _opt_bool,
+    "report_scale": _report_scale,
+    "scale_body_chars": _int_range(1000, 200000),
+    "scale_time_budget_minutes": _int_range(5, 1440),
     "research_engine": _engine_id,
     "engine_python": _str_mapping,
     "engine_options": _mapping,
@@ -1375,6 +1390,10 @@ class JobManager:
         # the option on (off = the result and the history have no such key)
         if result.get("imozuru") is not None:
             job.result["imozuru"] = result["imozuru"]
+        # レポートの規模: the budget ledger, only for a neutral / timesaver
+        # run (a full run's result and history have no such key)
+        if result.get("scale") is not None:
+            job.result["scale"] = result["scale"]
         job.progress = 100.0
         if result.get("verification_cancelled"):
             job.finish("cancelled")
@@ -1821,9 +1840,14 @@ class WebUIHandler(BaseHTTPRequestHandler):
     def _handle_auto(self, action: str, params: Dict[str, Any]) -> None:
         """POST /api/auto/<action>. Connection settings are the simple
         mode's (presets.CONNECTION_KEYS); nothing else is taken."""
-        from ..presets import CONNECTION_KEYS
+        from ..presets import CONNECTION_KEYS, REPORT_SCALES
         auto = self._auto()
         conn = {k: v for k, v in params.items() if k in CONNECTION_KEYS and v not in (None, "")}
+        # レポートの規模: the page's setting applies to the automatic runs
+        # (not given or unknown = the provider's recommended scale)
+        scale = str(params.get("report_scale") or "").strip().lower()
+        if scale in REPORT_SCALES:
+            conn["report_scale"] = scale
         text = str(params.get("text") or "")[:400]
         if action == "start":
             try:
@@ -2387,6 +2411,14 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 dict((rec or {}).get("params_summary") or {})
             base_params = {k: v for k, v in inherited.items() if k not in control}
             base_params.update({k: v for k, v in params.items() if k not in control})
+            # レポートの規模: a re-research keeps the scale of the original
+            # run (simple mode inherits nothing else), unless this request
+            # chooses one
+            # (a run recorded without one was a full run: a body budget
+            # must never be applied to the kept chapters of a full report)
+            if not base_params.get("report_scale"):
+                base_params["report_scale"] = (
+                    (rec or {}).get("params_summary") or {}).get("report_scale") or "full"
             urls = normalize_urls(params.get("urls") or [])
             if urls:
                 base_params["source_mode"] = "urls_web"

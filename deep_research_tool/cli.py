@@ -71,6 +71,16 @@ def print_config_summary(config: Config):
             f"on (max {rc.imozuru_max_rounds} rounds, {rc.imozuru_max_sources} sources, "
             f"{rc.imozuru_chunks_per_section} chunks/section, {rc.imozuru_max_seconds}s)")
 
+    # report scale: listed only when not full
+    scale = getattr(rc, "report_scale", "full")
+    if scale != "full":
+        detail = f"{scale} (body about {rc.scale_body_chars:,} chars"
+        if scale == "timesaver":
+            detail += f", time budget {rc.scale_time_budget_minutes} min"
+        if getattr(rc, "research_engine", "builtin") != "builtin":
+            detail += "; ignored: built-in research engine only"
+        table.add_row("Report Scale", detail + ")")
+
     console.print(table)
     console.print()
 
@@ -431,6 +441,28 @@ def cli():
     help="imozuru: wall-clock budget in seconds (default: 600)"
 )
 @click.option(
+    "--report-scale",
+    type=click.Choice(["full", "neutral", "timesaver"]),
+    default="full",
+    help="Report scale: full (default; the classic long run), neutral (body "
+         "about --scale-body-chars, research until the evidence runs out) or "
+         "timesaver (neutral plus the --scale-time-budget). Built-in research "
+         "engine only"
+)
+@click.option(
+    "--scale-body-chars",
+    type=click.IntRange(1000, 200000),
+    default=30000,
+    help="report scale neutral / timesaver: body budget in characters (default: 30000)"
+)
+@click.option(
+    "--scale-time-budget",
+    type=click.IntRange(5, 1440),
+    default=40,
+    help="report scale timesaver: time budget in minutes, measured from the "
+         "start and checked between steps (default: 40)"
+)
+@click.option(
     "--live-word",
     is_flag=True,
     default=False,
@@ -612,6 +644,9 @@ def research(
     imozuru_max_sources: int,
     imozuru_chunks_per_section: int,
     imozuru_max_seconds: int,
+    report_scale: str,
+    scale_body_chars: int,
+    scale_time_budget: int,
     live_word: bool,
     chart_library: str,
     chart_style: str,
@@ -714,6 +749,9 @@ def research(
         imozuru_max_sources=imozuru_max_sources,
         imozuru_chunks_per_section=imozuru_chunks_per_section,
         imozuru_max_seconds=imozuru_max_seconds,
+        report_scale=report_scale,
+        scale_body_chars=scale_body_chars,
+        scale_time_budget_minutes=scale_time_budget,
         live_report_word=live_word,
         chart_library=chart_library,
         chart_style=chart_style,

@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Callable, Tuple
@@ -39,6 +40,7 @@ from .thinking import DeepThinkProcessor, DeepThinkConfig as ThinkingConfig
 from .thinking.reasoning_chain import ConsistencyMode
 from .estimation import FermiEstimator, FermiEstimationConfig as EstimationConfig
 from .utils.concurrency import ContextThreadPoolExecutor, effective_workers
+from .report_scale import ScaleBudget, ScaleSettings, apply_report_scale
 
 
 # Style/Audience mapping for V2
@@ -242,6 +244,11 @@ class DeepResearchTool:
     For Jupyter Notebook usage, see the example notebooks in the examples/ directory.
     """
 
+    # report scale: the clock of the time budget (tests inject a fake one)
+    # and the run's ledger (None = full, or no run yet)
+    scale_clock = staticmethod(time.monotonic)
+    scale_budget = None
+
     def __init__(self, config: Config = None):
         """
         Initialize DeepResearchTool.
@@ -260,6 +267,9 @@ class DeepResearchTool:
 
         self.config = config or Config()
         self._validate_config()
+        # report scale (neutral / timesaver): the knobs it depends on are
+        # tightened once, before any client reads them (full: no change)
+        apply_report_scale(self.config)
         self._setup_logging()
 
         # Initialize components
@@ -742,6 +752,12 @@ class DeepResearchTool:
                     "imozuru_chunks_per_section": c.research.imozuru_chunks_per_section,
                     "imozuru_max_seconds": c.research.imozuru_max_seconds}
                    if getattr(c.research, "imozuru", False) else {}),
+                # report scale: recorded only when not full (a full run's
+                # snapshot is unchanged)
+                **({"report_scale": c.research.report_scale,
+                    "scale_body_chars": c.research.scale_body_chars,
+                    "scale_time_budget_minutes": c.research.scale_time_budget_minutes}
+                   if ScaleSettings.from_config(c).active else {}),
             }
         except Exception:
             return {}
@@ -835,6 +851,11 @@ class DeepResearchTool:
         if parent.research_plan is None or not parent.section_contents:
             raise ValueError("元の調査に章がないため、フィードバック再調査はできません")
         parent_evidence = evidence_path_for(parent_path, parent)
+        # report scale: a re-research keeps the scale of the original run
+        # unless this run's settings choose one
+        from .revision import inherit_report_scale
+        if inherit_report_scale(self.config, parent.run_config, mode):
+            apply_report_scale(self.config)
 
         def _progress(message: str, pct: float) -> None:
             if progress_callback:
@@ -1594,6 +1615,12 @@ class DeepResearchTool:
         # --- measured stage timings (facts only; no speed-up claims) ----
         from .utils.timing import StageTimer
         self.timer = StageTimer()
+        # --- report scale (neutral / timesaver; None = full) -------------
+        # the ledger of the body / evidence / time budgets; its clock
+        # starts here, at the start of the run
+        scale_settings = apply_report_scale(self.config)
+        self.scale_budget = (ScaleBudget(scale_settings, clock=self.scale_clock)
+                             if scale_settings.active else None)
         # --- page / extraction reuse cache (local disk, under output) ----
         from .research.fetch_cache import FetchCache
         rc_ = self.config.research
@@ -1766,6 +1793,8 @@ class DeepResearchTool:
             preferred_domains=list(rc_.preferred_domains or []),
             # feedback revision: pages of the earlier research as documents
             reference_documents=list(getattr(self, "_revision_reference_docs", None) or []),
+            # report scale ledger (None = full: the classic loop)
+            scale=self.scale_budget,
         )
 
         self.researcher.cancel_check = _cancel_checkpoint
@@ -1909,6 +1938,13 @@ class DeepResearchTool:
             self.progress_plan.enter("evidence_review")
             if self._skip_stage("evidence_review", progress_callback):
                 pass        # the reviewed sections are in the saved session
+            elif self.scale_budget is not None:
+                # report scale: the enhancement adds text without a cap —
+                # the sections stay as the research stage wrote them
+                print("[Scale] evidence enhancement is off "
+                      f"(report scale: {self.scale_budget.settings.scale})")
+                self.scale_budget.skip_stage("evidence_enhancement")
+                self._mark_stage("evidence_review")
             else:
                 if progress_callback:
                     progress_callback(
@@ -1970,6 +2006,12 @@ class DeepResearchTool:
             stage1_plans = stage1.initial_allocation(plan_sections)
             generator.section_char_targets = {
                 sid: p.provisional_chars for sid, p in stage1_plans.items()}
+            if self.scale_budget is not None:
+                # report scale: each chapter is written to the target its
+                # evidence supports (never above its share of the budget)
+                generator.section_char_targets.update({
+                    rec.section_id: rec.target_chars
+                    for rec in self.scale_budget.sections() if rec.target_chars})
 
         # --- Run Fermi estimation early (before report save) ---
         # This must happen before DOCX/PDF conversion so that the Fermi
@@ -2537,6 +2579,8 @@ class DeepResearchTool:
         performance_path = self.config.report.output_dir / f"performance_{session.session_id}.json"
         import json
         performance_path.write_text(json.dumps(performance, ensure_ascii=False, indent=2), encoding="utf-8")
+        # report scale: the budget ledger next to the performance file
+        scale_summary = self._write_scale_budget(session, result, run_token_stats)
 
         # the ONLY 100 of the run: everything is written
         self.progress_plan.done(_user_progress_cb, "Completed")
@@ -2622,7 +2666,44 @@ class DeepResearchTool:
                 "decision") == "cancelled",
             "warnings": warnings_collector.to_dict_list(),
             "warning_count": warnings_collector.count(),
+            # report scale: the key exists only when the scale is not full
+            **({"scale": scale_summary} if scale_summary is not None else {}),
         }
+
+    def _write_scale_budget(self, session, gen_result, run_token_stats) -> Optional[Dict[str, Any]]:
+        """Write ``budget_<session>.json`` (scale, budgets, per-section
+        quota / evidence / target / actual size / stop reason, measured
+        rates, LLM calls per stage) and return its content for the result.
+        None for a full run: no file, no result key."""
+        budget = getattr(self, "scale_budget", None)
+        if budget is None:
+            return None
+        from .report.finalization import count_body_chars
+        # the sizes of the FINAL body (after verification) where known
+        final_texts: Dict[str, str] = {}
+        if gen_result is not None and getattr(gen_result, "chapters", None):
+            final_texts = {sid: getattr(ch, "content", "") or ""
+                           for sid, ch in gen_result.chapters.items()}
+        elif session is not None:
+            final_texts = {sid: (sd.get("content", "") or "")
+                           for sid, sd in (session.section_contents or {}).items()
+                           if not str(sid).startswith("_") and isinstance(sd, dict)}
+        for rec in budget.sections():
+            if final_texts.get(rec.section_id):
+                rec.actual_chars = count_body_chars(final_texts[rec.section_id])
+        try:
+            calls = run_token_stats.stage_calls()
+        except Exception:
+            calls = {}
+        summary = budget.to_dict(llm_calls=calls)
+        path = self.config.report.output_dir / f"budget_{session.session_id}.json"
+        try:
+            path.write_text(json.dumps(summary, ensure_ascii=False, indent=2),
+                            encoding="utf-8")
+            summary["budget_file"] = str(path)
+        except Exception as e:
+            print(f"[Scale] budget file not written: {e}")
+        return summary
 
     # ------------------------------------------------------------------
     # verify-only mode
@@ -3565,7 +3646,7 @@ class DeepResearchTool:
         from .report.finalization_runner import FinalizationRunner
         # explicit stage override > role-delegated local client > main
         eval_llm, writing_llm = self._finalization_llms()
-        return FinalizationRunner(
+        runner = FinalizationRunner(
             evidence_locker=evidence_locker,
             session_contents=session.section_contents,
             research_plan=session.research_plan,
@@ -3592,6 +3673,18 @@ class DeepResearchTool:
             resume=bool(getattr(self, "_resuming", False)),
             checkpoint_fn=self._finalization_checkpoint_fn(),
         )
+        scale_budget = getattr(self, "scale_budget", None)
+        if scale_budget is not None and scale_budget.settings.timed:
+            # report scale "timesaver": once the time budget is exceeded no
+            # further verification research / rewrite round starts (asked
+            # between rounds; the verification pass itself always runs)
+            def _time_is_up(budget=scale_budget):
+                if budget.time_exceeded("verification"):
+                    budget.skip_stage("verification_extra_rounds")
+                    return True
+                return False
+            runner.budget.stop_fn = _time_is_up
+        return runner
 
     @staticmethod
     def _reference_citations(evidence_locker) -> List[str]:
@@ -5377,6 +5470,13 @@ Output only the text (no JSON, no heading):"""
         import re as _re
 
         MAX_NUMERIC_EVIDENCE = 80
+        scale_budget = getattr(self, "scale_budget", None)
+        if scale_budget is not None and scale_budget.time_exceeded("figures"):
+            # report scale "timesaver", time budget exceeded: only a small
+            # number of sources are read for chart numbers
+            from .report_scale import TIME_EXCEEDED_NUMERIC_EVIDENCE
+            MAX_NUMERIC_EVIDENCE = TIME_EXCEEDED_NUMERIC_EVIDENCE
+            scale_budget.skip_stage("chart_number_extraction_beyond_cap")
         EXTRACT_WORKERS = max(1, min(
             self.config.report.figure_max_workers,
             self.config.research.parallel_max_workers))
@@ -5920,6 +6020,10 @@ def run_research(
     imozuru_max_sources: int = 12,
     imozuru_chunks_per_section: int = 2,
     imozuru_max_seconds: int = 600,
+    # report scale: full (default) / neutral / timesaver
+    report_scale: str = "full",
+    scale_body_chars: Optional[int] = None,
+    scale_time_budget_minutes: Optional[int] = None,
     # Evidence importance / gap-fill parameters
     importance_threshold: float = 0.6,
     min_high_importance_sources: int = 2,
@@ -6035,6 +6139,12 @@ def run_research(
         imozuru_chunks_per_section: imozuru - chunks of the originals handed
             to each section (default 2, 1-6)
         imozuru_max_seconds: imozuru - wall-clock budget (default 600, 30-3600)
+        report_scale: 'full' (default: the classic run) | 'neutral' (body
+            budgeted at scale_body_chars, evidence quota per section) |
+            'timesaver' (neutral plus a time budget). Built-in engine only.
+            The result then carries the budget ledger under "scale"
+        scale_body_chars: body budget of neutral / timesaver (default 30000)
+        scale_time_budget_minutes: time budget of timesaver (default 40)
         importance_threshold: min importance score to count as high-importance
         min_high_importance_sources: below this, gap-fill re-search triggers
         max_gap_fill_rounds: max gap-fill re-search rounds per section
@@ -6169,6 +6279,9 @@ def run_research(
         imozuru_max_sources=imozuru_max_sources,
         imozuru_chunks_per_section=imozuru_chunks_per_section,
         imozuru_max_seconds=imozuru_max_seconds,
+        report_scale=report_scale,
+        scale_body_chars=scale_body_chars,
+        scale_time_budget_minutes=scale_time_budget_minutes,
         importance_threshold=importance_threshold,
         min_high_importance_sources=min_high_importance_sources,
         max_gap_fill_rounds=max_gap_fill_rounds,

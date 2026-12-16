@@ -165,6 +165,12 @@ class FinalizationRunner:
             progress=self.verification_progress)
         self.section_evidence: Dict[str, List[Dict]] = {}
         self._url_to_id: Dict[str, str] = {}
+        # report scale (neutral / timesaver, built-in engine): verification
+        # edits may keep or shorten the text, never expand it
+        self.no_expand = False
+        if self.rc is not None and self._rc("report_scale", "full") != "full" \
+                and str(self._rc("research_engine", "builtin") or "builtin") == "builtin":
+            self.no_expand = True
         # Sections that are VERIFIED but never LLM-edited (rendered
         # verbatim from their frozen source, e.g. figure semantics)
         self.render_only_sections: set = set()
@@ -521,6 +527,12 @@ class FinalizationRunner:
             progress=self.verification_progress,
             edit_workers=self.edit_workers,
             on_body_change=self._persist_draft,
+            # report scale (neutral / timesaver): edits never lengthen a
+            # section and the scale's hard maximum is fitted like a
+            # fixed-mode target
+            no_expand=self.no_expand,
+            fit_ceiling_chars=(self._rp("hard_max_body_chars")
+                               if self.no_expand else None),
         )
         # per-section length targets read the controller's reserve (room
         # kept for the limitations note appended after a length pass)
@@ -1698,6 +1710,10 @@ class FinalizationRunner:
         if hint:
             instruction += (f"　正しい出典候補: {hint}" if lang_ja
                             else f" Replacement citation: {hint}")
+        if self.no_expand and mode != "hedge":
+            instruction += ("　修正後の文は元の文より長くしないこと。" if lang_ja
+                            else " The corrected sentence must not be longer "
+                                 "than the original.")
         prompt = (
             f"{'あなたはレポート編集者です。対象は一文のみです。' if lang_ja else 'You are a report editor. ONE sentence only.'}\n\n"
             f"{'【エビデンス】' if lang_ja else '[EVIDENCE]'}\n{evidence_text}\n\n"
@@ -1807,7 +1823,21 @@ class FinalizationRunner:
         issue_text = "\n".join(issue_lines)
 
         lang_ja = self.language == "ja"
-        if mode == "rewrite":
+        if mode == "rewrite" and self.no_expand:
+            # report scale: fix the issues within the current length
+            from .finalization import count_body_chars as _count
+            now = _count(text)
+            instruction = (
+                "既存のエビデンスだけを使い、以下の不足点を解消するように本文を修正・再構成してください。"
+                f"修正後の本文は現在の長さ（約{now:,}字）を超えないこと。"
+                "加筆する場合は重要度の低い記述を削って長さを保つか、短くする。"
+                "外部の新しい情報を創作しない。[SOURCE N] は上記の番号のみ使用し、既存の引用は維持する。"
+                if lang_ja else
+                "Using ONLY the evidence above, revise/restructure the text to fix the issues. "
+                f"The revised text must NOT be longer than it is now (about {now:,} characters): "
+                "when adding, cut low-importance detail, or shorten. Do not invent facts. "
+                "Use only the [SOURCE N] numbers listed; keep existing citations.")
+        elif mode == "rewrite":
             instruction = (
                 "既存のエビデンスだけを使い、以下の不足点を解消するように本文を増補・再構成してください。"
                 "【新規】と記されたエビデンスを優先的に反映する。"
@@ -1834,7 +1864,9 @@ class FinalizationRunner:
         if length_target is not None and mode in ("compress", "length", "rewrite"):
             size, target = length_target
             lo, hi = int(target * 0.8), int(target * 1.2)
-            if mode == "rewrite":
+            if mode == "rewrite" and self.no_expand:
+                pass        # the instruction already limits it to its size
+            elif mode == "rewrite":
                 cap = max(hi, size)
                 instruction += (
                     f"\n修正後の本文は{cap:,}字以内に収めること（レポート全体の目標字数があるため、"

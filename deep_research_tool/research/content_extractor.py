@@ -2,8 +2,10 @@
 Content Extractor - Extract and process information from search results.
 """
 
+import contextvars
 import json
 import re
+from contextlib import contextmanager
 from .cache import SingleFlightCache, content_hash
 from dataclasses import dataclass, field
 from typing import List, Optional, Dict, Any
@@ -16,6 +18,10 @@ from ..utils.helpers import (
     extract_json_from_response,
     split_prose_and_meta,
 )
+
+# Per-section writing target of the report scale (ContentExtractor.section_target)
+_SECTION_TARGET: contextvars.ContextVar = contextvars.ContextVar(
+    "section_target_chars", default=None)
 
 # Delimiter between prose body and metadata JSON in synthesis responses
 SECTION_META_DELIMITER = "===SECTION_META==="
@@ -858,6 +864,22 @@ Output JSON only:"""
     # smallest per-point request under an explicit budget
     MIN_POINT_CHARS = 120
 
+    @contextmanager
+    def section_target(self, chars: Optional[int]):
+        """Write the section(s) synthesized inside to ``chars`` instead of
+        the extractor-wide target (report scale: every section has its own
+        target). Context-local, so concurrent sections do not share it."""
+        token = _SECTION_TARGET.set(int(chars) if chars else None)
+        try:
+            yield
+        finally:
+            _SECTION_TARGET.reset(token)
+
+    def _target(self) -> Optional[int]:
+        """The section target in force: the context's own, else the
+        extractor-wide one."""
+        return _SECTION_TARGET.get() or self.target_chars_per_section
+
     def _section_cap(self) -> Optional[int]:
         cap = getattr(self, "max_chars_per_section", None)
         return int(cap) if cap else None
@@ -865,14 +887,14 @@ Output JSON only:"""
     def _section_size(self) -> int:
         """The size a section is drafted to: the target, else the default,
         never above the ceiling's share (a ceiling only ever shrinks)."""
-        size = self.target_chars_per_section or self.DEFAULT_SECTION_CHARS
+        size = self._target() or self.DEFAULT_SECTION_CHARS
         cap = self._section_cap()
         return min(size, cap) if cap else size
 
     def _is_sized(self) -> bool:
         """True when a target or a binding ceiling sets the section size."""
         cap = self._section_cap()
-        return bool(self.target_chars_per_section
+        return bool(self._target()
                     or (cap and cap < self.DEFAULT_SECTION_CHARS))
 
     def _outline_points_range(self) -> tuple:
@@ -895,7 +917,7 @@ Output JSON only:"""
         A target gives 「約N字（lo〜hi字）」 (hi never above the ceiling's
         share); a ceiling alone gives 「N字以内」 — an upper bound, so the
         writer is never asked to fill a ceiling."""
-        target = per_section or self.target_chars_per_section
+        target = per_section or self._target()
         cap = self._section_cap()
         if target:
             target = min(target, cap) if cap else target

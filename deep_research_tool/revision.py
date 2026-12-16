@@ -451,6 +451,38 @@ def build_revised_session(parent: ResearchSession, rp: RevisionPlan, *, k: int =
     return session
 
 
+def inherit_report_scale(config, parent_run_config: Optional[Dict[str, Any]],
+                         mode: str = "add") -> bool:
+    """Give a re-research the report scale of the original run.
+
+    add / revise keep chapters of the original as they are, so the
+    original's scale always applies (a snapshot without one = full: a body
+    budget must never compress the kept chapters of a full report).
+    full (research from scratch): the settings win when they choose
+    neutral / timesaver, otherwise the original's scale is taken over.
+    The original's body and time budgets come with its scale. Returns
+    True when the config was changed."""
+    rc = getattr(config, "research", None)
+    if rc is None:
+        return False
+    snapshot = parent_run_config or {}
+    scale = str(snapshot.get("report_scale") or "").strip().lower()
+    if scale not in ("neutral", "timesaver"):
+        scale = "full"
+    current = str(getattr(rc, "report_scale", "full") or "full")
+    if mode == "full" and current != "full":
+        return False
+    if current == scale:
+        return False
+    rc.report_scale = scale
+    for name in ("scale_body_chars", "scale_time_budget_minutes"):
+        value = snapshot.get(name)
+        if scale != "full" and isinstance(value, int) \
+                and not isinstance(value, bool) and value > 0:
+            setattr(rc, name, value)
+    return True
+
+
 def seed_locker(parent_evidence_path: Optional[Path], session_id: str,
                 output_dir: Path) -> EvidenceLocker:
     """The parent's evidence under the new session id (kept chapters cite

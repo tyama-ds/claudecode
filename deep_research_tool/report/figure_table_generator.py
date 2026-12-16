@@ -25,6 +25,7 @@ from urllib.parse import urlparse, urljoin
 
 import requests
 from ..utils.concurrency import ContextThreadPoolExecutor
+from . import web_images
 
 
 class FigureType(str, Enum):
@@ -344,7 +345,7 @@ class FigureTableGenerator:
         llm_client=None,
         output_dir: Path = None,
         language: str = "ja",
-        max_images_per_section: int = 2,
+        max_images_per_section: Optional[int] = None,
         image_max_width: int = 800,
         download_timeout: int = 10,
         proxies: Dict[str, str] = None,
@@ -352,6 +353,8 @@ class FigureTableGenerator:
         chart_library: str = "matplotlib",
         max_workers: int = 8,
         concurrency_limiter=None,
+        image_min_score: Optional[float] = None,
+        image_chars_per_image: Optional[int] = None,
     ):
         """
         Initialize FigureTableGenerator.
@@ -360,13 +363,20 @@ class FigureTableGenerator:
             llm_client: LLM client for content analysis
             output_dir: Directory to save generated files
             language: Output language
-            max_images_per_section: Maximum images per section
+            max_images_per_section: Upper bound of web images per section.
+                None or the default value (2) = follow the section's body
+                length (one per image_chars_per_image characters); any
+                other value caps that
             image_max_width: Maximum image width in pixels
             download_timeout: Timeout for downloading images
             proxies: Proxy settings dict
             verify_ssl: Whether to verify SSL certificates
             chart_library: Chart rendering library ("matplotlib" or "seaborn";
                 falls back to matplotlib when seaborn is not installed)
+            image_min_score: Minimum text relevance for a web image
+                (None = web_images.DEFAULT_MIN_SCORE)
+            image_chars_per_image: Body characters per allowed web image
+                (None = 1000)
         """
         # app-wide run limiter: image downloads are leaf network I/O
         self.concurrency_limiter = concurrency_limiter
@@ -375,6 +385,14 @@ class FigureTableGenerator:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.language = language
         self.max_images_per_section = max_images_per_section
+        self.image_min_score = (web_images.DEFAULT_MIN_SCORE if image_min_score is None
+                                else float(image_min_score))
+        self.image_chars_per_image = (self.DEFAULT_CHARS_PER_IMAGE
+                                      if not image_chars_per_image
+                                      else int(image_chars_per_image))
+        # accepted / rejected web images of the last run (web_images.json)
+        self.web_image_record: Dict[str, List[Dict[str, Any]]] = {
+            "accepted": [], "rejected": []}
         self.image_max_width = image_max_width
         self.download_timeout = download_timeout
         self.proxies = proxies
@@ -396,21 +414,24 @@ class FigureTableGenerator:
     # Image quality helpers
     # ------------------------------------------------------------------
 
-    # URL/alt substrings that mark non-content images (logos, UI chrome,
-    # social buttons, tracking). Checked case-insensitively.
-    NOISE_IMAGE_KEYWORDS = (
-        'icon', 'logo', 'avatar', 'button', 'banner', 'ad-', 'ads/', '/ad/',
-        'pixel', 'tracking', 'spacer', 'favicon', 'sprite', 'header', 'footer',
-        'badge', 'arrow', 'bullet', 'share', 'sns', 'twitter', 'facebook',
-        'instagram', 'youtube', 'line-', 'rss', 'search', 'menu', 'cart',
-        'thumb_s', 'profile', '/common/', '/parts/', '/ui/', '/assets/img/base',
-        'noimage', 'no-image', 'blank.', 'dummy',
-    )
+    # The reject rules live in web_images (shared with the search clients).
+    # Kept for callers that read the old keyword list.
+    NOISE_IMAGE_KEYWORDS = tuple(sorted(web_images._LOGO_FILE_TOKENS))
 
-    MIN_IMAGE_WIDTH = 200
-    MIN_IMAGE_HEIGHT = 150
-    MAX_ASPECT_RATIO = 4.0      # logos/banners are extremely wide or flat
-    MIN_IMAGE_BYTES = 5000      # tiny files are icons/pixels
+    MIN_IMAGE_WIDTH = web_images.MIN_IMAGE_WIDTH
+    MIN_IMAGE_HEIGHT = web_images.MIN_IMAGE_HEIGHT
+    MAX_ASPECT_RATIO = web_images.MAX_WIDE_RATIO
+    MIN_IMAGE_BYTES = web_images.MIN_IMAGE_BYTES
+
+    # `max_images_per_section` equal to this is the configuration default,
+    # i.e. "not set": the bound then follows the section's body length
+    DEFAULT_MAX_IMAGES_SENTINEL = 2
+    DEFAULT_CHARS_PER_IMAGE = 1000
+    # bound used when a section's body length is not known
+    FALLBACK_MAX_IMAGES = 2
+    # evidence pages re-fetched per section when the stored images are
+    # not enough
+    MAX_EVIDENCE_PAGES = 5
 
     def _reset_image_dedup(self) -> None:
         with self._image_dedup_lock:
@@ -441,38 +462,43 @@ class FigureTableGenerator:
     @classmethod
     def _is_noise_image(cls, src: str, alt: str = "") -> bool:
         """URL/alt-based filter for logos, icons, and UI chrome."""
-        haystack = f"{src} {alt}".lower()
-        return any(kw in haystack for kw in cls.NOISE_IMAGE_KEYWORDS)
+        return web_images.is_noise_image_url(src, alt)
 
-    def _validate_downloaded_image(self, image_path, image_data) -> bool:
-        """Post-download validation: dimensions, aspect ratio, file size.
+    def _validate_downloaded_image(self, image_path, image_data,
+                                   has_caption: bool = False) -> bool:
+        """Post-download validation (see _inspect_downloaded_image)."""
+        return not self._inspect_downloaded_image(image_path, image_data, has_caption)[0]
+
+    def _inspect_downloaded_image(self, image_path, image_data,
+                                  has_caption: bool = False) -> Tuple[str, Dict[str, Any]]:
+        """(reason code or '', properties) for a downloaded image.
 
         Logos rarely announce themselves in the URL; the reliable signal is
-        the decoded image itself (small, or extremely wide/flat).
+        the decoded image itself (small, extremely wide/tall, few colours,
+        transparent background). Without PIL the image is rejected.
         """
         try:
-            import io as _io
-            from PIL import Image
             if image_data:
                 raw = image_data
             elif image_path and Path(image_path).exists():
                 raw = Path(image_path).read_bytes()
             else:
-                return False
-            if len(raw) < self.MIN_IMAGE_BYTES:
-                return False
-            with Image.open(_io.BytesIO(raw)) as im:
-                w, h = im.size
-            if w < self.MIN_IMAGE_WIDTH or h < self.MIN_IMAGE_HEIGHT:
-                return False
-            ratio = max(w, h) / max(1, min(w, h))
-            if ratio > self.MAX_ASPECT_RATIO:
-                return False
-            return True
-        except ImportError:
-            return True   # PIL unavailable: keep old behavior
+                return web_images.REASON_DOWNLOAD, {}
         except Exception:
-            return False  # undecodable image is not embeddable anyway
+            return web_images.REASON_DOWNLOAD, {}
+        return web_images.inspect_image_bytes(raw, has_caption=has_caption)
+
+    def _section_image_limit(self, section_data: Dict[str, Any]) -> int:
+        """Upper bound of web images for a section: proportional to its
+        body length, capped by an explicitly set maximum."""
+        explicit = self.max_images_per_section
+        if explicit is not None and int(explicit) == self.DEFAULT_MAX_IMAGES_SENTINEL:
+            explicit = None
+        content = section_data.get("content") if isinstance(section_data, dict) else None
+        body_chars = len(content) if isinstance(content, str) and content.strip() else None
+        return web_images.image_limit(
+            body_chars, self.image_chars_per_image, explicit,
+            fallback=self.FALLBACK_MAX_IMAGES)
 
     def _register_image(self, src: str, image_path, image_data) -> bool:
         """Report-wide dedup by URL and content hash. True = first use.
@@ -597,18 +623,17 @@ class FigureTableGenerator:
         # Get section information
         sections = self._get_sections(session)
 
+        # Web images: one report-wide pool, each image placed in the
+        # section it matches best (see _collect_web_images)
+        web_figures = (self._collect_web_images(session, evidence_locker, sections)
+                       if include_images else {})
+
         # Per-section extraction runs concurrently (network/LLM bound);
         # results merge in section order for deterministic output
         def _work(section_id, section_data):
             section_evidence = evidence_locker.get_section_evidence(section_id)
             content = section_data.get("content", "")
-            images, tables = [], []
-            if include_images:
-                images = self._extract_images_for_section(
-                    section_id=section_id,
-                    section_data=section_data,
-                    evidence_list=section_evidence,
-                )
+            images, tables = web_figures.get(section_id, []), []
             if include_tables:
                 tables = self._extract_tables_for_section(
                     section_id=section_id,
@@ -667,18 +692,17 @@ class FigureTableGenerator:
         # Get section information
         sections = self._get_sections(session)
 
+        # Web images: one report-wide pool, each image placed in the
+        # section it matches best (see _collect_web_images)
+        web_figures = (self._collect_web_images(session, evidence_locker, sections)
+                       if include_images else {})
+
         # Process sections concurrently (network/LLM bound); merge in
         # section order so output stays deterministic
         def _work(section_id, section_data):
             section_evidence = evidence_locker.get_section_evidence(section_id)
             content = section_data.get("content", "")
-            images, tables = [], []
-            if include_images:
-                images = self._extract_images_for_section(
-                    section_id=section_id,
-                    section_data=section_data,
-                    evidence_list=section_evidence,
-                )
+            images, tables = web_figures.get(section_id, []), []
             if include_tables:
                 tables = self._extract_tables_for_section(
                     section_id=section_id,
@@ -1034,112 +1058,43 @@ class FigureTableGenerator:
     # Image Extraction
     # ========================================================================
 
-    def _extract_images_for_section(
-        self,
-        section_id: str,
-        section_data: Dict[str, Any],
-        evidence_list: List,
-    ) -> List[Figure]:
-        """Extract relevant images for a section."""
-        figures = []
-
-        # First, check if images are already stored in section_data.
-        # This path had NO filtering: site logos and UI chrome collected
-        # during research went straight into the report, repeatedly.
-        existing_images = section_data.get("images", [])
-        print(f"[FigureTableGenerator] Section {section_id}: found {len(existing_images)} stored images")
-        for idx, img_data in enumerate(existing_images):
-            if len(figures) >= self.max_images_per_section:
-                break
-            src = img_data.get("src", "")
-            if not src:
-                continue
-
-            alt = img_data.get("alt", "")
-            if self._is_noise_image(src, alt):
-                print(f"[FigureTableGenerator] skipped noise image: {src[:70]}")
-                continue
-
-            page_url = img_data.get("page_url", "")
-            image_path, image_data = self._download_image(src, referer=page_url or None)
-
-            if not (image_path or image_data):
-                continue
-            if not self._validate_downloaded_image(image_path, image_data):
-                print(f"[FigureTableGenerator] rejected image "
-                      f"(size/aspect/bytes): {src[:70]}")
-                continue
-            if not self._register_image(src, image_path, image_data):
-                print(f"[FigureTableGenerator] duplicate image skipped: {src[:70]}")
-                continue
-
-            base_caption = (img_data.get("suggested_caption", "")
-                            or alt or "")
-            figure = Figure(
-                figure_id=f"fig_{section_id}_{idx+1}",
-                figure_type=FigureType.IMAGE,
-                title=base_caption or f"Figure {idx+1}",
-                caption=self._image_caption(
-                    base_caption,
-                    img_data.get("page_title", ""),
-                    page_url or src,
-                ),
-                source_url=src,
-                source_title=img_data.get("page_title", ""),
-                section_id=section_id,
-                image_path=image_path,
-                image_data=image_data,
-                alt_text=alt,
-            )
-            figures.append(figure)
-            print(f"[FigureTableGenerator] Downloaded image from stored data: {src[:60]}")
-
-        # If not enough images from stored data, try evidence URLs
-        if len(figures) < self.max_images_per_section and evidence_list:
-            print(f"[FigureTableGenerator] Section {section_id}: trying {len(evidence_list)} evidence URLs for images")
-            for idx, evidence in enumerate(evidence_list[:5]):  # Check more evidence URLs
-                if len(figures) >= self.max_images_per_section:
-                    break
-                # Skip non-web evidence (PDFs etc.)
-                url = getattr(evidence, 'url', '')
-                if not url or not url.startswith('http'):
-                    continue
-                # Skip PDF/document URLs - they don't have extractable images
-                if any(url.lower().endswith(ext) for ext in ['.pdf', '.docx', '.xlsx', '.csv']):
-                    continue
-
-                try:
-                    images_from_url = self._extract_images_from_url(
-                        url,
-                        getattr(evidence, 'title', ''),
-                        limit=2,
-                    )
-                    for img in images_from_url:
-                        img.section_id = section_id
-                        img.figure_id = f"fig_{section_id}_{len(figures)+1}"
-                        figures.append(img)
-                        print(f"[FigureTableGenerator] Extracted image from evidence URL: {url[:60]}")
-                        if len(figures) >= self.max_images_per_section:
-                            break
-                except Exception as e:
-                    print(f"[FigureTableGenerator] Failed to extract images from {url[:60]}: {e}")
-                    continue
-
-        print(f"[FigureTableGenerator] Section {section_id}: total {len(figures)} images extracted")
-        return figures
-
-    def _extract_images_from_url(
-        self,
-        url: str,
-        page_title: str,
-        limit: int = 3,
-    ) -> List[Figure]:
-        """Extract images from a web page URL."""
-        figures = []
-
+    def _section_profile_texts(self, session, evidence_locker,
+                               sections: Dict[str, Any]) -> Dict[str, List[Tuple[str, float]]]:
+        """Weighted texts that say what each section is about (title 3,
+        description / queries / summary 2, body, key points and evidence
+        titles 1): only what the section data already holds."""
+        descriptions: Dict[str, str] = {}
         try:
-            from bs4 import BeautifulSoup
+            plan = getattr(session, "research_plan", None)
+            for item in plan.table_of_contents.get_flat_sections():
+                descriptions[str(item.section)] = f"{item.title} {item.description}"
+        except Exception:
+            pass
+        out: Dict[str, List[Tuple[str, float]]] = {}
+        for sid, data in sections.items():
+            if str(sid).startswith("_") or not isinstance(data, dict):
+                continue
+            texts: List[Tuple[str, float]] = [
+                (str(data.get("title", "") or ""), 3.0),
+                (descriptions.get(str(sid), ""), 2.0),
+                (str(data.get("summary", "") or ""), 2.0),
+                (str(data.get("content", "") or ""), 1.0),
+            ]
+            for part in data.get("extracted_content", []) or []:
+                if isinstance(part, dict):
+                    texts.append((" ".join(str(k) for k in part.get("key_points", []) or []), 1.0))
+            try:
+                for ev in evidence_locker.get_section_evidence(sid):
+                    texts.append((str(getattr(ev, "search_query", "") or ""), 2.0))
+                    texts.append((str(getattr(ev, "title", "") or ""), 1.0))
+            except Exception:
+                pass
+            out[sid] = texts
+        return out
 
+    def _fetch_page_html(self, url: str):
+        """HTML of an evidence page (bytes), or None."""
+        try:
             with self._leaf_permit():
                 response = requests.get(
                     url,
@@ -1153,69 +1108,255 @@ class FigureTableGenerator:
                     verify=self.verify_ssl,
                 )
             response.raise_for_status()
-
-            soup = BeautifulSoup(response.content, 'html.parser')
-
-            img_tags = soup.find_all('img')
-
-            for img in img_tags:
-                if len(figures) >= limit:
-                    break
-
-                src = img.get('src', '') or img.get('data-src', '')
-                if not src:
-                    continue
-
-                # Don't urljoin data URIs (base64-encoded inline images)
-                if not src.startswith('data:'):
-                    src = urljoin(url, src)
-
-                # Skip small icons and tracking pixels
-                width = img.get('width')
-                height = img.get('height')
-                try:
-                    if width and int(str(width).rstrip('px%')) < 100:
-                        continue
-                except (ValueError, TypeError):
-                    pass
-                try:
-                    if height and int(str(height).rstrip('px%')) < 100:
-                        continue
-                except (ValueError, TypeError):
-                    pass
-
-                # Skip logos, icons, UI chrome (shared noise filter)
-                alt_text = img.get('alt', '')
-                if self._is_noise_image(src, alt_text):
-                    continue
-
-                image_path, image_data = self._download_image(src, referer=url)
-
-                if image_path or image_data:
-                    if not self._validate_downloaded_image(image_path, image_data):
-                        continue
-                    if not self._register_image(src, image_path, image_data):
-                        continue
-                    title = img.get('title', '') or alt_text
-
-                    figure = Figure(
-                        figure_id="",
-                        figure_type=FigureType.IMAGE,
-                        title=title or f"Image from {page_title}",
-                        caption=self._image_caption(title, page_title, url),
-                        source_url=src,
-                        source_title=page_title,
-                        section_id="",
-                        image_path=image_path,
-                        image_data=image_data,
-                        alt_text=alt_text,
-                    )
-                    figures.append(figure)
-
+            return response.content
         except Exception as e:
-            print(f"[FigureTableGenerator] Error extracting images from {url}: {e}")
+            import logging
+            logging.getLogger(__name__).info(
+                f"Web images: page not fetched {url[:80]}: {e}")
+            return None
 
-        return figures
+    def _fetch_page_candidates(self, url: str, page_title: str) -> List[Dict[str, Any]]:
+        """Image candidates of a re-fetched evidence page (main content
+        only, with context; see web_images.extract_page_images)."""
+        html = self._fetch_page_html(url)
+        if not html:
+            return []
+        try:
+            return web_images.extract_page_images(html, url, page_title)
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).info(
+                f"Web images: page not parsed {url[:80]}: {e}")
+            return []
+
+    def _gather_image_candidates(self, evidence_locker,
+                                 sections: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """All image candidates of the report, each tagged with the
+        section whose research found its page (`_origin`).
+
+        Stored images come first. A section whose stored images hold
+        fewer usable candidates than its limit gets its evidence pages
+        re-fetched (at most MAX_EVIDENCE_PAGES, each page once per report).
+        """
+        pool: List[Dict[str, Any]] = []
+        covered_pages: set = set()
+        to_fetch: List[Tuple[str, str, str]] = []
+        queued: set = set()
+        for sid, data in sections.items():
+            if str(sid).startswith("_") or not isinstance(data, dict):
+                continue
+            usable = 0
+            for img in data.get("images", []) or []:
+                if not isinstance(img, dict) or not img.get("src"):
+                    continue
+                cand = dict(img)
+                cand["_origin"] = sid
+                if "order" in cand and cand.get("page_url"):
+                    covered_pages.add(cand["page_url"])
+                if not cand.get("reject_reason"):
+                    # images stored by an older version carry no context:
+                    # the same rules decide from src / alt alone
+                    reason, detail = web_images.pre_reject(cand)
+                    if reason:
+                        cand["reject_reason"] = reason
+                        if detail:
+                            cand["reject_detail"] = detail
+                    else:
+                        usable += 1
+                pool.append(cand)
+            if usable >= self._section_image_limit(data):
+                continue
+            try:
+                evidence_list = evidence_locker.get_section_evidence(sid)
+            except Exception:
+                evidence_list = []
+            picked = 0
+            for evidence in evidence_list:
+                if picked >= self.MAX_EVIDENCE_PAGES:
+                    break
+                url = getattr(evidence, 'url', '') or ''
+                if not url.startswith('http'):
+                    continue
+                # PDF/document URLs have no extractable images
+                if any(url.lower().split('?')[0].endswith(ext)
+                       for ext in ('.pdf', '.docx', '.xlsx', '.csv', '.pptx')):
+                    continue
+                picked += 1
+                if url in covered_pages or url in queued:
+                    continue
+                queued.add(url)
+                to_fetch.append((sid, url, getattr(evidence, 'title', '') or ''))
+
+        if to_fetch:
+            def _fetch(item):
+                sid, url, title = item
+                try:
+                    return [dict(c, _origin=sid)
+                            for c in self._fetch_page_candidates(url, title)]
+                except Exception:
+                    return []
+            workers = min(self.max_workers, len(to_fetch))
+            if workers <= 1:
+                fetched = [_fetch(it) for it in to_fetch]
+            else:
+                with ContextThreadPoolExecutor(max_workers=workers) as ex:
+                    fetched = list(ex.map(_fetch, to_fetch))
+            for cands in fetched:
+                pool.extend(cands)
+        return pool
+
+    def _collect_web_images(self, session, evidence_locker,
+                            sections: Dict[str, Any]) -> Dict[str, List[Figure]]:
+        """Choose the web images of the whole report.
+
+        Candidates from every section's pages form one pool. Each one is
+        checked against the reject rules, scored against every section
+        from text alone, and placed in the single section it matches best
+        (not necessarily the one whose research found the page). An image
+        appears once; a section takes at most its limit; an image that
+        matches no section is not used. Every decision is recorded in
+        web_images.json.
+        """
+        accepted_rec: List[Dict[str, Any]] = []
+        rejected_rec: List[Dict[str, Any]] = []
+        self.web_image_record = {"accepted": accepted_rec, "rejected": rejected_rec}
+
+        def _reject(cand, reason, **extra):
+            entry = {
+                "url": cand.get("src", ""),
+                "page_url": cand.get("page_url", ""),
+                "reason": reason,
+            }
+            if cand.get("reject_detail"):
+                entry["detail"] = cand["reject_detail"]
+            entry.update({k: v for k, v in extra.items() if v not in (None, "", {})})
+            return entry
+
+        pool = self._gather_image_candidates(evidence_locker, sections)
+        profiles = web_images.build_section_profiles(
+            self._section_profile_texts(session, evidence_locker, sections))
+
+        # one entry per image address: the instance with the best score
+        ranked: Dict[str, Tuple[Dict[str, Any], str, Dict[str, Any]]] = {}
+        for cand in pool:
+            if cand.get("reject_reason"):
+                rejected_rec.append(_reject(cand, cand["reject_reason"]))
+                continue
+            sid, detail, reason = web_images.best_section(
+                cand, profiles, self.image_min_score, origin=cand.get("_origin", ""))
+            if reason:
+                rejected_rec.append(_reject(cand, reason, score=detail.get("score")))
+                continue
+            key = (cand.get("src") or "").split("?")[0].split("#")[0]
+            prev = ranked.get(key)
+            if prev is None or detail["score"] > prev[2]["score"]:
+                if prev is not None:
+                    rejected_rec.append(_reject(prev[0], web_images.REASON_DUPLICATE))
+                ranked[key] = (cand, sid, detail)
+            else:
+                rejected_rec.append(_reject(cand, web_images.REASON_DUPLICATE))
+
+        by_section: Dict[str, List[Tuple[Dict[str, Any], Dict[str, Any]]]] = {}
+        for cand, sid, detail in ranked.values():
+            by_section.setdefault(sid, []).append((cand, detail))
+
+        def _place(sid, _data):
+            items = sorted(by_section.get(sid, []),
+                           key=lambda it: (-it[1]["score"], it[0].get("order") or 0))
+            limit = self._section_image_limit(sections.get(sid) or {})
+            figures, acc, rej = [], [], []
+            for cand, detail in items:
+                src = cand.get("src", "")
+                if len(figures) >= limit:
+                    rej.append(_reject(cand, web_images.REASON_SECTION_FULL,
+                                       section=sid, score=detail["score"]))
+                    continue
+                page_url = cand.get("page_url", "")
+                image_path, image_data = self._download_image(src, referer=page_url or None)
+                if not (image_path or image_data):
+                    rej.append(_reject(cand, web_images.REASON_DOWNLOAD, section=sid))
+                    continue
+                reason, props = self._inspect_downloaded_image(
+                    image_path, image_data, has_caption=bool(cand.get("figcaption")))
+                if not reason and not self._register_image(src, image_path, image_data):
+                    reason = web_images.REASON_DUPLICATE
+                if reason:
+                    rej.append(_reject(cand, reason, section=sid, properties=props))
+                    continue
+                base_caption = web_images.caption_base(cand)
+                page_title = cand.get("page_title", "")
+                title = base_caption or (
+                    "参考図" if self.language == "ja" else "Reference figure")
+                figures.append(Figure(
+                    figure_id=f"fig_{sid}_{len(figures) + 1}",
+                    figure_type=FigureType.IMAGE,
+                    title=title,
+                    caption=self._image_caption(base_caption, page_title, page_url or src),
+                    source_url=src,
+                    source_title=page_title,
+                    section_id=sid,
+                    image_path=image_path,
+                    image_data=image_data,
+                    alt_text=cand.get("alt", "") or base_caption,
+                    width=props.get("width"),
+                    height=props.get("height"),
+                ))
+                acc.append({
+                    "url": src,
+                    "page_url": page_url,
+                    "section": sid,
+                    "found_in_section": cand.get("_origin", ""),
+                    "score": detail["score"],
+                    "context": {
+                        "sources": detail["used"],
+                        "strong": detail["strong"],
+                        "matched_terms": detail["matched"],
+                        "figcaption": cand.get("figcaption", ""),
+                        "alt": cand.get("alt", ""),
+                        "reference": cand.get("reference", ""),
+                        "heading": cand.get("heading", ""),
+                    },
+                    "caption": figures[-1].caption,
+                })
+            return figures, acc, rej
+
+        result: Dict[str, List[Figure]] = {}
+        for sid, (figures, acc, rej) in self._process_sections_parallel(sections, _place):
+            if figures:
+                result[sid] = figures
+            accepted_rec.extend(acc)
+            rejected_rec.extend(rej)
+
+        self._write_web_image_record(self.output_dir)
+        reasons: Dict[str, int] = {}
+        for entry in rejected_rec:
+            reasons[entry["reason"]] = reasons.get(entry["reason"], 0) + 1
+        summary = ", ".join(f"{k}={v}" for k, v in sorted(reasons.items())) or "-"
+        print(f"[FigureTableGenerator] Web images: {len(accepted_rec)} accepted, "
+              f"{len(rejected_rec)} rejected ({summary}); details in web_images.json")
+        return result
+
+    def _write_web_image_record(self, directory: Path) -> Optional[Path]:
+        """Write the accepted / rejected web images of the last run to
+        <directory>/web_images.json."""
+        try:
+            directory = Path(directory)
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / "web_images.json"
+            record = {
+                "min_score": self.image_min_score,
+                "chars_per_image": self.image_chars_per_image,
+                "accepted": list(self.web_image_record.get("accepted", [])),
+                "rejected": list(self.web_image_record.get("rejected", [])),
+            }
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump(record, f, ensure_ascii=False, indent=2)
+            return path
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).warning(
+                f"Failed to write web_images.json: {e}")
+            return None
 
     def _download_image(
         self,
@@ -3027,6 +3168,9 @@ em {{ color: #7f8c8d; font-size: 0.9em; }}
         """Export figure/table collection to JSON."""
         with open(filepath, 'w', encoding='utf-8') as f:
             json.dump(collection.to_dict(), f, ensure_ascii=False, indent=2)
+        # the web image decisions sit next to it
+        if Path(filepath).parent.resolve() != Path(self.output_dir).resolve():
+            self._write_web_image_record(Path(filepath).parent)
 
 
 def add_figures_to_report(

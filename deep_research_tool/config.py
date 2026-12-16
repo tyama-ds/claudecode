@@ -666,6 +666,21 @@ class ResearchConfig:
     min_high_importance_sources: int = 2   # Below this, gap-fill re-search triggers
     max_gap_fill_rounds: int = 1           # Max re-search rounds per section
 
+    # --- Report scale (built-in research engine only; see report_scale.py) ---
+    # full:      the classic run (no body budget) — the default
+    # neutral:   body budgeted at scale_body_chars, flat 5-6 section plan,
+    #            evidence quota per section, no padding, no time limit
+    # timesaver: neutral plus the time budget scale_time_budget_minutes,
+    #            measured from the run start and checked between steps
+    report_scale: str = "full"
+    scale_body_chars: int = 30000          # body budget (1,000-200,000)
+    scale_time_budget_minutes: int = 40    # timesaver only (5-1,440)
+    # the evidence model: a section's evidence quota is
+    # ceil(share / (chars per evidence x relevance x compression))
+    scale_chars_per_evidence: int = 200
+    scale_relevance_rate: float = 0.7
+    scale_compression_rate: float = 0.8
+
     # --- Adaptive coverage (requirement/claim-granular gap control) ---
     # When True (default), the final research loop keeps a Coverage
     # Ledger: requirements decomposed from the plan/user requirements
@@ -846,7 +861,16 @@ class ReportConfig:
     auto_figures_include_images: bool = True  # Include images from web sources
     auto_figures_include_tables: bool = True  # Include extracted tables
     auto_figures_include_charts: bool = True  # Include generated charts
-    auto_figures_max_images: int = 2  # Max images per section
+    # Upper bound of web images per section. 2 is the "not set" default:
+    # the bound then follows the section's body length (see
+    # auto_figures_image_chars_per_image); any other value caps it.
+    auto_figures_max_images: int = 2
+    # One web image allowed per this many body characters of a section
+    # (at least 1). An upper bound, never a target.
+    auto_figures_image_chars_per_image: int = 1000
+    # Minimum text relevance (0-1) between a web image's context
+    # (caption / alt / referring paragraph) and a section to paste it
+    auto_figures_image_min_score: float = 0.25
 
     # Numerical data extraction settings (for intelligent chart generation)
     numerical_extraction: bool = True  # Extract numerical data during research
@@ -980,6 +1004,9 @@ class Config:
         for doc in self.additional_documents:
             if not doc.exists():
                 errors.append(f"Additional document not found: {doc}")
+
+        # --- Report scale ---
+        errors.extend(_report_scale_errors(self.research))
 
         # --- Length control validation (finalization pipeline) ---
         rp = self.report
@@ -1134,6 +1161,66 @@ def _local_think(value) -> Optional[bool]:
     raise ValueError(f"local_think must be True, False or None (got {value!r})")
 
 
+# bounds of the report-scale settings: (low, high)
+REPORT_SCALE_BOUNDS = {
+    "scale_body_chars": (1000, 200000),
+    "scale_time_budget_minutes": (5, 1440),
+    "scale_chars_per_evidence": (50, 2000),
+}
+
+
+def _report_scale_errors(rc) -> List[str]:
+    """Problems with the report-scale fields of a ResearchConfig."""
+    errors = []
+    scale = getattr(rc, "report_scale", "full")
+    if str(scale).lower() not in ("full", "neutral", "timesaver"):
+        errors.append(
+            f"report_scale must be 'full', 'neutral' or 'timesaver' (got {scale!r})")
+    for name, (low, high) in REPORT_SCALE_BOUNDS.items():
+        value = getattr(rc, name, None)
+        if isinstance(value, bool) or not isinstance(value, int) \
+                or not low <= value <= high:
+            errors.append(f"{name} must be an integer between {low} and {high} "
+                          f"(got {value!r})")
+    for name in ("scale_relevance_rate", "scale_compression_rate"):
+        value = getattr(rc, name, None)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                or not 0 < value <= 1:
+            errors.append(f"{name} must satisfy 0 < value <= 1 (got {value!r})")
+    return errors
+
+
+def _scale_int(name: str, value, default: int) -> int:
+    """An integer report-scale setting within its bounds (None = default;
+    numeric strings and whole floats are accepted)."""
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        raise ValueError(f"{name} must be an integer (got {value!r})")
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be an integer (got {value!r})")
+    low, high = REPORT_SCALE_BOUNDS[name]
+    if not low <= value <= high:
+        raise ValueError(f"{name} must be between {low} and {high} (got {value})")
+    return value
+
+
+def _scale_rate(name: str, value, default: float) -> float:
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a number (got {value!r})")
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a number (got {value!r})")
+    if not 0 < value <= 1:
+        raise ValueError(f"{name} must satisfy 0 < value <= 1 (got {value})")
+    return value
+
+
 def _positive_int_or_none(name: str, value) -> Optional[int]:
     """A positive integer, or None (= the default). bool, float and other
     non-integers are errors, never silently rounded."""
@@ -1270,6 +1357,13 @@ def create_config(
     importance_threshold: float = 0.6,
     min_high_importance_sources: int = 2,
     max_gap_fill_rounds: int = 1,
+    # Report scale (built-in research engine only)
+    report_scale: str = "full",
+    scale_body_chars: Optional[int] = None,
+    scale_time_budget_minutes: Optional[int] = None,
+    scale_chars_per_evidence: Optional[int] = None,
+    scale_relevance_rate: Optional[float] = None,
+    scale_compression_rate: Optional[float] = None,
     # Report generator version parameters
     report_generator_version: str = "v1",
     v2_writing_style: str = "business",
@@ -1518,6 +1612,18 @@ def create_config(
         min_high_importance_sources: sections with fewer high-importance sources
             trigger gap-fill re-search
         max_gap_fill_rounds: max gap-fill re-search rounds per section
+        report_scale: 'full' (default: the classic run) | 'neutral' (body
+            budgeted at scale_body_chars, flat 5-6 section plan, evidence
+            quota per section, no padding) | 'timesaver' (neutral plus the
+            time budget). Built-in research engine only; ignored with an
+            external engine
+        scale_body_chars: body budget of neutral / timesaver
+            (default 30000, 1000-200000)
+        scale_time_budget_minutes: time budget of timesaver, measured from
+            the run start and checked between steps (default 40, 5-1440)
+        scale_chars_per_evidence / scale_relevance_rate /
+            scale_compression_rate: the evidence model of the quota
+            (defaults 200 / 0.7 / 0.8)
         report_generator_version: Report generator version ('v1' or 'v2')
         v2_writing_style: V2 writing style ('formal', 'business', 'technical', 'executive', 'casual')
         v2_target_audience: V2 target audience ('expert', 'business', 'engineer', 'general', 'student')
@@ -1669,6 +1775,24 @@ def create_config(
             imozuru = bool(imozuru)
         else:
             raise ValueError(f"imozuru must be a boolean (got {imozuru!r})")
+    # --- report scale: validated whatever the scale, like the imozuru bounds
+    if report_scale is None or report_scale == "":
+        report_scale = "full"
+    report_scale = str(report_scale).strip().lower()
+    if report_scale not in ("full", "neutral", "timesaver"):
+        raise ValueError(
+            f"report_scale must be 'full', 'neutral' or 'timesaver' (got {report_scale!r})")
+    _scale_values = {
+        "scale_body_chars": _scale_int("scale_body_chars", scale_body_chars, 30000),
+        "scale_time_budget_minutes": _scale_int(
+            "scale_time_budget_minutes", scale_time_budget_minutes, 40),
+        "scale_chars_per_evidence": _scale_int(
+            "scale_chars_per_evidence", scale_chars_per_evidence, 200),
+        "scale_relevance_rate": _scale_rate(
+            "scale_relevance_rate", scale_relevance_rate, 0.7),
+        "scale_compression_rate": _scale_rate(
+            "scale_compression_rate", scale_compression_rate, 0.8),
+    }
     _imozuru_bounds = {
         "imozuru_max_rounds": (imozuru_max_rounds, 3, 1, 4),
         "imozuru_max_sources": (imozuru_max_sources, 12, 1, 30),
@@ -1817,6 +1941,8 @@ def create_config(
         importance_threshold=importance_threshold,
         min_high_importance_sources=min_high_importance_sources,
         max_gap_fill_rounds=max_gap_fill_rounds,
+        report_scale=report_scale,
+        **_scale_values,
         adaptive_coverage=adaptive_coverage,
         cache_reuse=cache_reuse,
         cache_max_age_hours=cache_max_age_hours,

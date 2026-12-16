@@ -200,6 +200,10 @@ class QueryGenerator:
         # total body characters the report is written to (None = free);
         # set by the Researcher. A small budget gets a small plan.
         self.body_budget_chars: Optional[int] = None
+        # report scale (neutral / timesaver): the plan shape under a body
+        # budget, set by the Researcher — {"min_sections", "max_sections",
+        # "queries_per_section", "body_chars"}. None = the classic plan.
+        self.scale_plan: Optional[Dict[str, int]] = None
 
     # chars per flat section below which a section has no room for substance
     MIN_CHARS_PER_SECTION = 800
@@ -210,6 +214,9 @@ class QueryGenerator:
         Every flat section (main AND sub) is researched and written, so a
         4,000-char report planned as 5 x (1 + 2-3) sections could only
         come out at 15-20 sections' worth of text."""
+        scale_plan = getattr(self, "scale_plan", None)
+        if scale_plan:
+            return int(scale_plan["max_sections"])
         budget = getattr(self, "body_budget_chars", None)
         if not budget:
             return None
@@ -218,6 +225,9 @@ class QueryGenerator:
 
     def _structure_rules(self) -> Dict[str, str]:
         """Plan-shape rules for the prompts (classic or budget-sized)."""
+        scale_plan = getattr(self, "scale_plan", None)
+        if scale_plan:
+            return self._scale_structure_rules(scale_plan)
         max_flat = self._max_flat_sections()
         if max_flat is None:
             return {
@@ -244,6 +254,66 @@ class QueryGenerator:
                             f"- {en_sub}\n- Generate at least 15 search queries"),
         }
 
+    @staticmethod
+    def _scale_structure_rules(scale_plan: Dict[str, int]) -> Dict[str, str]:
+        """Plan-shape rules of a scaled report: a flat list of sections
+        (no separately written subsections), about N queries per section."""
+        lo, hi = int(scale_plan["min_sections"]), int(scale_plan["max_sections"])
+        per = int(scale_plan["queries_per_section"])
+        budget = int(scale_plan["body_chars"])
+        ja_sub = "サブセクションは作らない（subsections は空配列）。細かい論点は各セクションの説明に含める"
+        en_sub = ("Do NOT create subsections (empty subsections arrays); "
+                  "put finer points into each section's description")
+        return {
+            "ja_point": f"本文は全体で約{budget:,}字のレポートなので、{ja_sub}",
+            "ja_required": (f"- メインセクションは{lo}〜{hi}個（本文全体で約{budget:,}字）\n"
+                            f"- {ja_sub}\n"
+                            f"- 検索クエリは各セクションにつき{per}個（合計{lo * per}〜{hi * per}個）。"
+                            f"目次の順に、セクションごとに{per}個ずつ並べる"),
+            "en_point": f"The whole body is about {budget:,} characters: {en_sub}",
+            "en_required": (f"- Generate {lo}-{hi} main sections (about {budget:,} characters in total)\n"
+                            f"- {en_sub}\n"
+                            f"- Generate {per} search queries per section ({lo * per}-{hi * per} in "
+                            f"total), listed section by section in the order of the table of contents"),
+        }
+
+    def _fit_plan_to_scale(self, plan: "ResearchPlan", shape=None,
+                           prefer=None) -> "ResearchPlan":
+        """Deterministically shape the plan of a scaled report: every
+        subsection is folded into its chapter's description (its topic
+        stays in scope, but it is not researched or written on its own),
+        and the chapters are capped at max(max_sections, the chapters the
+        user listed) — the planner's own chapters go first, from the end."""
+        if plan is None:
+            return plan
+        toc = plan.table_of_contents
+        sep, end = ("（扱う論点: ", "）") if self.language == "ja" else (" (covers: ", ")")
+        folded = 0
+        for item in toc.items:
+            if not item.subsections:
+                continue
+            topics = "、".join(sub.title for sub in item.subsections if sub.title)
+            if topics:
+                item.description = f"{item.description}{sep}{topics}{end}"
+            folded += len(item.subsections)
+            item.subsections = []
+        allowed = max(int(self.scale_plan["max_sections"]), len(shape or []))
+        dropped = []
+        if len(toc.items) > allowed:
+            prefer = list(prefer or [])
+            order = list(range(len(toc.items) - 1, -1, -1))
+            extras = [k for k in order
+                      if not self._title_has_item(toc.items[k].title, prefer)]
+            drop = set((extras + [k for k in order if k not in extras])
+                       [:len(toc.items) - allowed])
+            dropped = [toc.items[k].title for k in sorted(drop)]
+            toc.items = [it for k, it in enumerate(toc.items) if k not in drop]
+        if folded or dropped:
+            print(f"[QueryGenerator] plan fitted to the report scale: "
+                  f"{len(toc.items)} section(s), {folded} subsection(s) folded"
+                  + (f", dropped {dropped}" if dropped else ""))
+        return plan
+
     def _fit_plan_to_budget(self, plan: "ResearchPlan", shape=None,
                             prefer=None) -> "ResearchPlan":
         """Deterministically cap the plan.
@@ -259,6 +329,8 @@ class QueryGenerator:
         chapter's description (their topics stay in scope); then chapters
         from the end, the planner's own first. Nothing but the user's list
         can raise the cap, and trimming never goes below it."""
+        if getattr(self, "scale_plan", None):
+            return self._fit_plan_to_scale(plan, shape=shape, prefer=prefer)
         max_flat = self._max_flat_sections()
         if max_flat is None or plan is None:
             return plan

@@ -162,7 +162,8 @@ class BaseSearchClient(ABC):
             try:
                 page_content = self.get_page_content(result.url)
                 result.content = page_content.text_content
-                result.images = [img.get("src", "") for img in page_content.images]
+                from ..report.web_images import usable_image_urls
+                result.images = usable_image_urls(page_content.images)
                 result.metadata.update(page_content.metadata)
             except Exception as e:
                 result.metadata["extraction_error"] = str(e)
@@ -260,18 +261,19 @@ class BaseSearchClient(ABC):
         if not url:
             return False
 
-        valid_extensions = ('.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg')
-        url_lower = url.lower()
+        # The path decides, not the whole address: 'image' / 'img' anywhere
+        # in a URL used to pass any link. Vector and animated formats are
+        # logos and UI parts; logo / icon / tracking names are not content.
+        from urllib.parse import urlparse
+        from ..report.web_images import is_noise_image_url
 
-        # Check file extension
-        if any(url_lower.endswith(ext) for ext in valid_extensions):
-            return True
-
-        # Check for image-related URL patterns
-        if any(pattern in url_lower for pattern in ['image', 'img', 'photo', 'picture']):
-            return True
-
-        return False
+        try:
+            path = urlparse(url).path.lower()
+        except Exception:
+            return False
+        if not path.endswith(('.jpg', '.jpeg', '.png', '.webp')):
+            return False
+        return not is_noise_image_url(url)
 
     def save_image(
         self,

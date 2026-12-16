@@ -82,14 +82,25 @@ _CRAWL_FREE_SOURCES = ("local",)
 
 # シンプルモードの推奨設定. local_think / local_num_ctx are deliberately NOT
 # here: the right value depends on the model.
+# report_scale (レポートの規模): the simple mode's default per provider — the
+# user's own choice in that mode overrides it (see apply_recommended).
 RECOMMENDED: Dict[str, Dict[str, Any]] = {
     "cloud": {"deliverable": "standard", "research_preset": "standard",
               "extraction_max_chunks": None, "extraction_max_tokens": None,
-              "plan_review": False},
+              "plan_review": False, "report_scale": "neutral"},
     "local": {"deliverable": "standard", "research_preset": "quick",
               "extraction_max_chunks": 3, "extraction_max_tokens": 3000,
-              "plan_review": False},
+              "plan_review": False, "report_scale": "timesaver"},
 }
+
+# レポートの規模: the three choices of the selector (shown in both modes)
+REPORT_SCALES: Dict[str, Dict[str, str]] = {
+    "timesaver": {"label": "時間節約", "desc": "約3万字・約40分を目安に打ち切り"},
+    "neutral": {"label": "ニュートラル", "desc": "約3万字・証拠が尽きるまで"},
+    "full": {"label": "フル", "desc": "これまでどおり・長時間"},
+}
+# the プロモード default (the config default): today's behaviour
+PRO_REPORT_SCALE = "full"
 
 PROVIDER_KINDS: Dict[str, str] = {"openai": "cloud", "anthropic": "cloud", "local": "local"}
 
@@ -107,6 +118,8 @@ SIMPLE_INPUT_KEYS = frozenset({
     "local_documents",
     # 芋づる式 (imozuru): the user's own choice, never a recommended setting
     "imozuru",
+    # レポートの規模: the user's choice overrides the recommended scale
+    "report_scale",
     "output_format", "language",
 })
 
@@ -174,7 +187,8 @@ def recommended_params(provider: Optional[str] = None,
     out: Dict[str, Any] = {"deliverable": rec["deliverable"],
                            "research_preset": rec["research_preset"]}
     out.update(preset_values(rec["deliverable"], rec["research_preset"], source_mode))
-    for key in ("extraction_max_chunks", "extraction_max_tokens", "plan_review"):
+    for key in ("extraction_max_chunks", "extraction_max_tokens", "plan_review",
+                "report_scale"):
         if rec.get(key) is not None:
             out[key] = rec[key]
     out.update(SIMPLE_FIXED)
@@ -198,7 +212,12 @@ def apply_recommended(params: Dict[str, Any],
             out[key] = value.strip()
     provider = str(out.get("provider") or DEFAULT_PROVIDER).strip().lower()
     out["provider"] = provider
+    # レポートの規模: the one recommended setting the simple mode lets the
+    # user choose (a valid value wins; anything else = the recommended one)
+    chosen_scale = str(out.pop("report_scale", "") or "").strip().lower()
     out.update(recommended_params(provider, out.get("source_mode")))
+    if chosen_scale in REPORT_SCALES:
+        out["report_scale"] = chosen_scale
     for key in keep:
         if key in params:
             out[key] = params[key]
@@ -254,4 +273,6 @@ def presets_payload() -> Dict[str, Any]:
         "provider_kinds": PROVIDER_KINDS,
         "recommended_params": {p: recommended_params(p) for p in PROVIDER_KINDS},
         "simple_keys": sorted(SIMPLE_KEYS),
+        "report_scales": REPORT_SCALES,
+        "pro_report_scale": PRO_REPORT_SCALE,
     }

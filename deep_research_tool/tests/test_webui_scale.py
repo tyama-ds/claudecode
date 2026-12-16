@@ -1,0 +1,381 @@
+"""
+Web UI: レポートの規模 (report scale).
+- the request parameter `report_scale` maps to create_config (one of
+  timesaver / neutral / full); the budgets map to integers
+- the recommended settings: ローカルLLM = timesaver, クラウドAPI = neutral; a
+  scale chosen in the simple mode survives them; the pro mode's default is
+  full
+- the page: ONE group of three cards (id reportScale) shared by both modes,
+  sent for the built-in engine only; the history line and the result panel
+- a re-research inherits the scale of the original run; the 自動調査 runs
+  take the scale of the page
+
+No job ever runs here: the job manager's launch is a no-op, and nothing
+talks to an LLM server or the Web.
+"""
+
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+from deep_research_tool.presets import (PRO_REPORT_SCALE, REPORT_SCALES, SIMPLE_INPUT_KEYS,
+                                        apply_recommended, presets_payload)
+from deep_research_tool.tests.test_imozuru_webui import (_browser, _capture_research, _start,
+                                                         no_keys, srv_warnings, ui_server)  # noqa: F401
+from deep_research_tool.tests.test_webui_modes import NoRunManager, _get, _post
+from deep_research_tool.tests.test_webui_state import _url
+from deep_research_tool.webui import server as srv
+from deep_research_tool.webui.server import (FieldError, JobManager, ResearchJob,
+                                             build_config_kwargs, resolve_ui_mode)
+
+INDEX = Path(srv.STATIC_DIR) / "index.html"
+AUTO = Path(srv.STATIC_DIR) / "auto.html"
+
+SCALE_RESULT = {
+    "scale": "timesaver", "body_budget_chars": 30000, "hard_max_body_chars": 36000,
+    "time_budget_minutes": 40, "elapsed_minutes": 43.2, "time_exceeded": True,
+    "time_exceeded_at": "section 5", "skipped_stages": ["evidence_enhancement"],
+    "body_chars": 21000, "stop_reasons": {"quota": 4, "time": 2},
+    "sections": [
+        {"section": "1", "title": "市場<b>規模</b>", "quota": 45, "distinct_evidence": 50,
+         "actual_chars": 5000, "stop_reason": "quota", "thin": False},
+        {"section": "5", "title": "今後の見通し", "quota": 23, "distinct_evidence": 4,
+         "actual_chars": 600, "stop_reason": "time", "thin": True}],
+    "llm_calls": {"total": 31, "by_stage": {"plan": 1}},
+}
+
+
+# ---------------------------------------------------------------------------
+# the request parameters
+# ---------------------------------------------------------------------------
+
+class TestParameter:
+    @pytest.mark.parametrize("value, expected", [
+        ("timesaver", "timesaver"), ("neutral", "neutral"), ("full", "full"), (" Neutral ", "neutral")])
+    def test_the_scale_maps_to_its_name(self, value, expected):
+        assert build_config_kwargs({"report_scale": value}) == {"report_scale": expected}
+
+    def test_unset_means_the_config_default(self):
+        assert "report_scale" not in build_config_kwargs({"query": "x"})
+        assert "report_scale" not in build_config_kwargs({"report_scale": ""})
+        assert "report_scale" not in build_config_kwargs({"report_scale": None})
+
+    @pytest.mark.parametrize("value", ["huge", "1", True, "../full"])
+    def test_anything_else_is_refused_with_the_field(self, value):
+        with pytest.raises(FieldError) as e:
+            build_config_kwargs({"report_scale": value})
+        assert e.value.field == "report_scale"
+
+    def test_the_budgets_are_integers(self):
+        out = build_config_kwargs({"report_scale": "timesaver", "scale_body_chars": "20000",
+                                   "scale_time_budget_minutes": "25"})
+        assert out == {"report_scale": "timesaver", "scale_body_chars": 20000,
+                       "scale_time_budget_minutes": 25}
+        with pytest.raises(FieldError):
+            build_config_kwargs({"scale_body_chars": "many"})
+
+    def test_the_config_accepts_them(self):
+        from deep_research_tool.config import create_config
+        config = create_config(openai_api_key="k", **build_config_kwargs(
+            {"report_scale": "neutral", "scale_body_chars": 20000}))
+        assert config.research.report_scale == "neutral"
+        assert config.research.scale_body_chars == 20000
+        with pytest.raises(ValueError):
+            create_config(openai_api_key="k", **build_config_kwargs({"scale_body_chars": 5}))
+
+
+# ---------------------------------------------------------------------------
+# the recommended settings / the two modes
+# ---------------------------------------------------------------------------
+
+class TestRecommended:
+    def test_the_payload_names_the_scales_and_the_defaults(self, ui_server):
+        payload = _get(ui_server, "/api/presets")
+        assert payload == json.loads(json.dumps(presets_payload()))
+        assert set(payload["report_scales"]) == {"timesaver", "neutral", "full"}
+        assert payload["pro_report_scale"] == PRO_REPORT_SCALE == "full"
+        assert payload["recommended_params"]["local"]["report_scale"] == "timesaver"
+        assert payload["recommended_params"]["openai"]["report_scale"] == "neutral"
+        assert payload["recommended_params"]["anthropic"]["report_scale"] == "neutral"
+        assert "report_scale" in payload["simple_keys"] and "report_scale" in SIMPLE_INPUT_KEYS
+
+    def test_a_simple_run_gets_the_recommended_scale_or_the_chosen_one(self, ui_server):
+        manager = ui_server.job_manager
+        base = {"query": "全固体電池の市場動向", "use_recommended": True}
+        assert _post(ui_server, "/api/research", dict(base, openai_api_key="sk-test"))[0] == 202
+        assert manager.launched[-1]["report_scale"] == "neutral"
+        assert _post(ui_server, "/api/research", dict(
+            base, provider="local", local_base_url="http://127.0.0.1:11434"))[0] == 202
+        assert manager.launched[-1]["report_scale"] == "timesaver"
+        assert _post(ui_server, "/api/research", dict(
+            base, openai_api_key="sk-test", report_scale="full"))[0] == 202
+        assert manager.launched[-1]["report_scale"] == "full"
+        # the rest of the recommended settings is still applied
+        assert manager.launched[-1]["verification_profile"] == "balanced"
+
+    def test_a_pro_run_keeps_what_it_sends(self, ui_server):
+        manager = ui_server.job_manager
+        assert _post(ui_server, "/api/research", {"query": "x" * 8, "openai_api_key": "sk-test"})[0] == 202
+        assert "report_scale" not in manager.launched[-1]          # not sent = the config default (full)
+        assert _post(ui_server, "/api/research", {"query": "x" * 8, "openai_api_key": "sk-test",
+                                                  "report_scale": "neutral"})[0] == 202
+        assert manager.launched[-1]["report_scale"] == "neutral"
+
+    def test_an_unknown_scale_is_refused_before_the_job_starts(self, ui_server):
+        manager = ui_server.job_manager
+        before = len(manager.launched)
+        status, data = _post(ui_server, "/api/research", {"query": "x" * 8, "openai_api_key": "sk-test",
+                                                          "report_scale": "huge"})
+        assert status == 400 and data.get("field") == "report_scale"
+        assert len(manager.launched) == before
+        # the simple mode replaces an unknown value by the recommended one
+        assert apply_recommended({"query": "x", "provider": "openai",
+                                  "report_scale": "huge"})["report_scale"] == "neutral"
+
+    def test_the_descriptions_are_the_ones_of_the_page(self):
+        html = INDEX.read_text(encoding="utf-8")
+        for key, info in REPORT_SCALES.items():
+            assert info["label"] in html, key
+
+
+# ---------------------------------------------------------------------------
+# the result / the history
+# ---------------------------------------------------------------------------
+
+class TestResult:
+    def test_the_ledger_reaches_the_job_result(self):
+        job = ResearchJob("job-s", "q", {"report_scale": "timesaver"})
+        JobManager._finish_from_result(job, {"output_dir": "out"}, {
+            "report_path": "out/r.docx", "session_id": "s1", "scale": dict(SCALE_RESULT)}, srv_warnings())
+        assert job.result["scale"]["scale"] == "timesaver"
+        assert job.result["scale"]["stop_reasons"] == {"quota": 4, "time": 2}
+        assert job.params_summary["report_scale"] == "timesaver"
+
+    def test_a_full_run_has_no_key(self):
+        plain = ResearchJob("job-n", "q", {})
+        JobManager._finish_from_result(plain, {}, {"report_path": "out/r.docx"}, srv_warnings())
+        assert "scale" not in plain.result
+        none = ResearchJob("job-m", "q", {})
+        JobManager._finish_from_result(none, {}, {"report_path": "out/r.docx", "scale": None},
+                                       srv_warnings())
+        assert "scale" not in none.result
+
+    def test_there_is_no_route_of_its_own(self):
+        source = Path(srv.__file__).read_text(encoding="utf-8")
+        assert not re.search(r'["\']/api/[^"\']*scale', source)
+
+
+# ---------------------------------------------------------------------------
+# inheritance: re-research and 自動調査
+# ---------------------------------------------------------------------------
+
+def _ledger(tmp_path, params_summary):
+    session = tmp_path / "job-a" / "session_a.json"
+    session.parent.mkdir(parents=True, exist_ok=True)
+    session.write_text("{}", encoding="utf-8")
+    (tmp_path / "jobs_ledger.json").write_text(json.dumps({"version": 1, "jobs": {"job-a": {
+        "job_id": "job-a", "query": "元の調査", "state": "completed", "started_at": 1.0,
+        "output_dir": str(session.parent), "params_summary": params_summary,
+        "result": {"saved_artifacts": {"session": str(session)}}}}}), encoding="utf-8")
+    return NoRunManager(output_dir=str(tmp_path))
+
+
+class TestInheritance:
+    FEEDBACK = {"job_id": "job-a", "feedback": "市場規模を補足", "openai_api_key": "sk-test"}
+
+    def test_a_re_research_keeps_the_scale_of_the_original(self, ui_server, tmp_path):
+        manager = _ledger(tmp_path, {"report_scale": "timesaver", "provider": "openai",
+                                     "verification_profile": "strict"})
+        ui_server.job_manager = manager
+        # pro: with the rest of the original's settings
+        assert _post(ui_server, "/api/feedback", dict(self.FEEDBACK))[0] == 202
+        assert manager.launched[-1]["report_scale"] == "timesaver"
+        assert manager.launched[-1]["verification_profile"] == "strict"
+        # simple: nothing else of the original is taken, the scale is
+        assert _post(ui_server, "/api/feedback", dict(self.FEEDBACK, use_recommended=True))[0] == 202
+        p = manager.launched[-1]
+        assert p["report_scale"] == "timesaver" and p["verification_profile"] == "balanced"
+        # a scale chosen in this request wins
+        assert _post(ui_server, "/api/feedback", dict(self.FEEDBACK, report_scale="neutral"))[0] == 202
+        assert manager.launched[-1]["report_scale"] == "neutral"
+
+    def test_a_full_original_is_not_given_a_budget(self, ui_server, tmp_path):
+        # recorded without a scale = a full run: the simple mode must not
+        # apply its recommended scale to the kept chapters
+        manager = _ledger(tmp_path, {"provider": "openai"})
+        ui_server.job_manager = manager
+        assert _post(ui_server, "/api/feedback", dict(self.FEEDBACK, use_recommended=True))[0] == 202
+        assert manager.launched[-1]["report_scale"] == "full"
+        assert _post(ui_server, "/api/feedback", dict(self.FEEDBACK))[0] == 202
+        assert manager.launched[-1]["report_scale"] == "full"
+
+    def test_auto_research_runs_with_the_scale_of_the_page(self, tmp_path, monkeypatch):
+        from deep_research_tool.tests.test_auto_research import (CONN, Manager, _auto,
+                                                                 _wait)
+        for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "LOCAL_LLM_BASE_URL"):
+            monkeypatch.delenv(name, raising=False)
+        a, m, _, _ = _auto(tmp_path, Manager(tmp_path))
+        a.add_theme("人が入れたテーマ: 鉄鋼業の脱炭素投資の動向")
+        assert a.start(dict(CONN, report_scale="timesaver"), max_runs=1)["ok"] is True
+        assert _wait(lambda: len(m.started) == 1)
+        assert m.started[0]["report_scale"] == "timesaver" and m.started[0]["use_recommended"] is True
+        m.finish_all()
+        assert _wait(lambda: not a.running)
+        # not given: the provider's recommended scale
+        b, m2, _, _ = _auto(tmp_path / "b", Manager(tmp_path / "b"))
+        b.add_theme("人が入れたテーマ: 風力発電の国内サプライチェーン")
+        assert b.start(dict(CONN), max_runs=1)["ok"] is True
+        assert _wait(lambda: len(m2.started) == 1)
+        assert m2.started[0]["report_scale"] == "neutral"
+        m2.finish_all()
+        assert _wait(lambda: not b.running)
+
+    def test_the_auto_request_takes_a_known_scale_only(self, ui_server, monkeypatch):
+        seen = []
+
+        class Auto:
+            def start(self, conn, max_runs=None):
+                seen.append(dict(conn))
+                return {"ok": True, "max_runs": 1}
+
+        monkeypatch.setattr(srv.WebUIHandler, "_auto", lambda self: Auto())
+        body = {"provider": "openai", "openai_api_key": "sk-test", "max_runs": 1}
+        _post(ui_server, "/api/auto/start", dict(body, report_scale="timesaver"))
+        _post(ui_server, "/api/auto/start", dict(body, report_scale="huge"))
+        _post(ui_server, "/api/auto/start", dict(body, scale_body_chars=5, output_dir="/etc"))
+        assert [c.get("report_scale") for c in seen] == ["timesaver", None, None]
+        assert all("scale_body_chars" not in c and "output_dir" not in c for c in seen)
+
+    def test_the_auto_page_sends_the_remembered_scale(self):
+        html = AUTO.read_text(encoding="utf-8")
+        assert "drt_report_scale" in html and "conn.report_scale" in html
+        assert "drt_report_scale" in INDEX.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# the page (static)
+# ---------------------------------------------------------------------------
+
+def test_one_group_of_three_cards_shared_by_both_modes():
+    html = INDEX.read_text(encoding="utf-8")
+    assert len(re.findall(r'id="reportScale"', html)) == 1
+    block = html[html.index('<div id="reportScale"'):html.index('id="reportScaleHint"')]
+    assert "data-pro" not in block and "data-simple" not in block
+    assert "レポートの規模" in block
+    radios = re.findall(r'<input type="radio" name="report_scale" value="(\w+)"', block)
+    assert radios == ["timesaver", "neutral", "full"]
+    text = re.sub(r"<[^>]+>|\s+|　", "", block)
+    for words in ("時間節約約3万字・約40分を目安に打ち切り", "ニュートラル約3万字・証拠が尽きるまで",
+                  "フルこれまでどおり・長時間"):
+        assert words in text, words
+    hint = html[html.index('id="reportScaleHint"'):html.index("</p>", html.index('id="reportScaleHint"'))]
+    assert "内蔵の調査エンジンにだけ効きます" in hint and 'id="reportScaleEngineNote"' in hint
+
+
+# ---------------------------------------------------------------------------
+# the page (browser; skipped where Playwright / Chromium are missing)
+# ---------------------------------------------------------------------------
+
+def _open(browser, ui_server, init_script=None):
+    page = browser.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    if init_script:
+        page.add_init_script(init_script)
+    sent = _capture_research(page)
+    page.goto(_url(ui_server, "/"), wait_until="networkidle")
+    page.wait_for_timeout(500)
+    return page, errors, sent
+
+
+def _pick(page, value):
+    page.evaluate("v => document.querySelector(`input[name=report_scale][value=${v}]`).click()", value)
+    assert page.evaluate("radioValue('report_scale')") == value
+
+
+def test_the_default_follows_the_mode_and_the_provider(ui_server):
+    pw, browser = _browser()
+    try:
+        page, errors, sent = _open(browser, ui_server)
+        assert page.evaluate("uiMode") == "simple"
+        assert page.is_visible("#reportScale")
+        want = page.evaluate("PRESETS.recommended_params[simpleProvider()].report_scale")
+        assert want in ("neutral", "timesaver")
+        assert page.evaluate("radioValue('report_scale')") == want
+        assert page.evaluate("defaultReportScale.call(null)") == want
+        # pro: full, until the user chooses
+        page.click("#uiModeToggle [data-set-mode=pro]")
+        assert page.is_visible("#reportScale")
+        assert page.evaluate("radioValue('report_scale')") == "full"
+        assert "規模" in page.inner_text("#summaryStrip")
+        page.click("#uiModeToggle [data-set-mode=simple]")
+        assert page.evaluate("radioValue('report_scale')") == want
+        assert errors == [], errors
+    finally:
+        browser.close()
+        pw.stop()
+
+
+def test_both_modes_send_the_scale(ui_server):
+    pw, browser = _browser()
+    try:
+        page, errors, sent = _open(browser, ui_server)
+        page.fill("#query", "全固体電池の市場動向")
+        # simple, nothing chosen: not sent (the server uses the recommended scale)
+        body = _start(page, sent)
+        assert body["use_recommended"] is True and "report_scale" not in body
+        # simple, chosen by hand: sent, and remembered for the 自動調査 page
+        _pick(page, "timesaver")
+        body = _start(page, sent)
+        assert body["report_scale"] == "timesaver" and body["use_recommended"] is True
+        assert set(body) <= set(page.evaluate("PRESETS.simple_keys")) | {"use_recommended"}
+        assert page.evaluate("localStorage.getItem('drt_report_scale')") == "timesaver"
+        assert "時間節約" in page.inner_text("#summaryStrip")
+        # pro: the same cards; always sent for the built-in engine
+        page.click("#uiModeToggle [data-set-mode=pro]")
+        assert page.evaluate("radioValue('report_scale')") == "timesaver"
+        _pick(page, "full")
+        body = _start(page, sent)
+        assert body["report_scale"] == "full" and "use_recommended" not in body
+        assert page.evaluate("localStorage.getItem('drt_report_scale')") == "timesaver"   # a pro choice is not kept
+        _pick(page, "neutral")
+        assert _start(page, sent)["report_scale"] == "neutral"
+        # an external engine / 検証のみ: not sent
+        assert page.evaluate("reportScaleAvailable('builtin', 'research_verify')") is True
+        assert page.evaluate("reportScaleAvailable('gpt-researcher', 'research_verify')") is False
+        assert page.evaluate("reportScaleAvailable('builtin', 'verify_only')") is False
+        assert page.evaluate("""() => { setRadio('run_mode', 'verify_only'); applyModeVisibility();
+            return collectParams().report_scale; }""") is None
+        assert not page.is_visible("#reportScale")
+        assert errors == [], errors
+    finally:
+        browser.close()
+        pw.stop()
+
+
+def test_the_result_panel_and_the_history_show_the_scale(ui_server):
+    pw, browser = _browser()
+    try:
+        page, errors, sent = _open(browser, ui_server)
+        html = page.evaluate("sc => renderScale(sc)", SCALE_RESULT)
+        assert 'id="scaleBox"' in html and "時間節約" in html
+        assert "21,000字" in html and "30,000字" in html and "目安 40分" in html
+        assert "時間の目安を超えました" in html and "今後の見通し" in html
+        assert "必要な根拠数に到達" in html and "時間の目安を超えた" in html
+        assert "<b>規模</b>" not in html and "&lt;b&gt;規模&lt;/b&gt;" not in html   # section 1 is not listed
+        assert "省いた処理" in html
+        # every string is escaped
+        evil = dict(SCALE_RESULT, sections=[dict(SCALE_RESULT["sections"][1], title="<img src=x onerror=1>")],
+                    skipped_stages=["<script>1</script>"])
+        html = page.evaluate("sc => renderScale(sc)", evil)
+        assert "<img" not in html and "<script>" not in html
+        # a full run / no ledger: nothing
+        assert page.evaluate("renderScale(null)") == ""
+        assert page.evaluate("renderScale({scale: 'full'})") == ""
+        assert page.evaluate("sc => scaleCutText(sc)", SCALE_RESULT) == "時間で打ち切り 2章"
+        assert errors == [], errors
+    finally:
+        browser.close()
+        pw.stop()

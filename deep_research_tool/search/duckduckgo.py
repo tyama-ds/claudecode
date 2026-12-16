@@ -858,30 +858,11 @@ class DuckDuckGoSearch(BaseSearchClient):
         return self._clean_text(text)
 
     def _extract_images(self, soup: BeautifulSoup, base_url: str) -> List[dict]:
-        """Extract images from page."""
-        from urllib.parse import urljoin
-
-        images = []
-        for img in soup.find_all("img"):
-            src = img.get("src", "")
-            if not src:
-                continue
-
-            # Make absolute URL
-            if not src.startswith(("http://", "https://")):
-                src = urljoin(base_url, src)
-
-            # Check if valid image
-            if not self._is_valid_image_url(src):
-                continue
-
-            images.append({
-                "src": src,
-                "alt": img.get("alt", ""),
-                "title": img.get("title", ""),
-            })
-
-        return images
+        """Extract images from page: main-content images with their context
+        (caption, alt, nearby heading ...) first, ruled-out ones (logo,
+        banner, portrait; marked with `reject_reason`) last."""
+        from ..report.web_images import page_images_for_storage
+        return page_images_for_storage(soup, base_url)
 
     def _extract_links(self, soup: BeautifulSoup, base_url: str) -> List[dict]:
         """Extract links from page."""
