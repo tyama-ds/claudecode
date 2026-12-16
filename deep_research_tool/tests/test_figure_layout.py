@@ -126,17 +126,28 @@ def _docx_rows(path):
 
 
 def _pdf_layout(path):
-    """Per page: (height, [(y0, text)] text blocks top to bottom, [image
+    """Per page: (height, [(y0, text)] printed lines top to bottom, [image
     heights])."""
     pymupdf = pytest.importorskip("pymupdf")
     pages = []
     with pymupdf.open(str(path)) as doc:
         for page in doc:
-            blocks = sorted((b[1], b[4].strip().replace("\n", "")) for b in page.get_text("blocks")
-                            if b[6] == 0 and b[4].strip())
+            lines = []
+            for block in page.get_text("dict")["blocks"]:
+                for line in block.get("lines", []):
+                    text = "".join(span["text"] for span in line["spans"]).strip()
+                    if text:
+                        lines.append((line["bbox"][1], text))
             images = [info["bbox"][3] - info["bbox"][1] for info in page.get_image_info()]
-            pages.append((page.rect.height, blocks, images))
+            pages.append((page.rect.height, sorted(lines), images))
     return pages
+
+
+_BODY = re.compile(r"市場は|主要各社|投資も|続けて")
+
+
+def _is_body(text):
+    return bool(_BODY.search(text)) and "見るべき点" not in text
 
 
 _TITLE = re.compile(r"^図\s*(\d+)[\s　]+指標")
@@ -634,7 +645,8 @@ class TestSummary:
         head = flat.index("主要な数値")
         assert flat.index("ExecutiveSummary") < head < flat.index("主要な図") < flat.index("1.市場規模の推移", head)
         for cell in ("国内市場売上高2024年", "1,234億円", "統計局年報", "A社成長率2024年", "12.5%"):
-            assert cell in flat[head:flat.index("主要な図")], cell
+            # (the text read back from Word lists table cells after the paragraphs)
+            assert cell in (flat if fmt == "docx" else flat[head:flat.index("主要な図")]), cell
         # the key figure: a copy under the summary, before the chapters
         block = flat[flat.index("主要な図"):flat.index("1.市場規模の推移", head)]
         assert "図1" in block and "指標1の推移（億円）" in block
@@ -690,7 +702,7 @@ def _assert_page_top(pages, numbers, max_gap=1):
         # the first thing on the page is a figure title, in the top band
         assert blocks[0][0] == min(titles) and min(titles) < 0.2 * height
         # no body text or heading above any figure title of the page
-        body = [by for by, text in blocks if FILLER[:12] in text or re.match(r"^\d\. \S", text)]
+        body = [by for by, text in blocks if _is_body(text) or re.match(r"^\d\. \S", text)]
         assert not body or max(titles) < min(body), f"text above 図{n} on page {page + 1}"
         ref = _ref_page(pages, n)
         if ref is not None:
@@ -796,7 +808,7 @@ class TestV1Pdf:
         height, blocks, images = pages[found[1][0][0]]
         assert len(images) == 1 and images[0] <= 0.5 * height
         # text still follows the figure on that page
-        assert any(FILLER[:12] in text for _y, text in blocks)
+        assert any(_is_body(text) for _y, text in blocks)
 
     def test_page_top_figure_of_the_last_paragraph_is_flushed(self, tmp_path):
         _need_japanese_pdf()
@@ -882,11 +894,10 @@ class TestV2:
         pages = _pdf_layout(path)
         found = _figure_pages(pages)
         assert sorted(found) == [1, 2, 3, 4, 5, 6] and all(len(v) == 1 for v in found.values())
-        _assert_page_top([p for p in pages], [1, 2, 3, 4]) if False else None
         for n in (1, 2, 3, 4):                                 # body figures: top of a page
             page, y = found[n][0]
             height, blocks, _im = pages[page]
-            body = [by for by, text in blocks if FILLER[:12] in text]
+            body = [by for by, text in blocks if _is_body(text)]
             assert y < 0.2 * height or not body or y < min(body)
             ref = _ref_page(pages, n)
             if ref is not None:
