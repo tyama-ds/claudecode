@@ -314,7 +314,7 @@ class TestInheritance:
 def test_one_group_of_three_cards_shared_by_both_modes():
     html = INDEX.read_text(encoding="utf-8")
     assert len(re.findall(r'id="reportScale"', html)) == 1
-    block = html[html.index('<div id="reportScale"'):html.index('id="reportScaleHint"')]
+    block = html[html.index('<div id="reportScale"'):html.index('id="reportScaleEngineNote" aria-live')]
     assert "data-pro" not in block and "data-simple" not in block
     assert "レポートの規模" in block
     radios = re.findall(r'<input type="radio" name="report_scale" value="(\w+)"', block)
@@ -323,8 +323,13 @@ def test_one_group_of_three_cards_shared_by_both_modes():
     for words in ("saving約3万字・約40分で打ち切る", "neutral約3万字・根拠が出尽くすまで調べる",
                   "pro長文・長時間（従来どおり）"):
         assert words in text, words
-    hint = html[html.index('id="reportScaleHint"'):html.index("</p>", html.index('id="reportScaleHint"'))]
-    assert "内蔵の調査エンジンにだけ効きます" in hint and 'id="reportScaleEngineNote"' in hint
+    # the long explanation is behind the ⓘ of the heading (tests/test_webui_info.py);
+    # only the reason the cards are greyed (an external engine) stays on the page
+    assert 'id="reportScaleHint"' not in html
+    assert 'data-info="scale"' in block
+    assert '<p class="hint" id="reportScaleEngineNote" aria-live="polite" style="display:none"></p>' in html
+    scale_info = html[html.index("  scale: {title: 'レポートの規模'"):html.index("  deliverable: {")]
+    assert "内蔵の調査エンジンにだけ効きます" in scale_info
 
 
 # ---------------------------------------------------------------------------

@@ -70,10 +70,21 @@ class Figure:
     # part of the SEMANTIC MANIFEST, so a change to the plotted numbers
     # after the freeze changes the manifest hash and is detected.
     chart_data: Optional[Dict[str, Any]] = None
+    # Figure-first plan (figure_first.FigureFirst): the global number
+    # (図N), where the figure goes ("body" | "appendix"), its HTML anchor
+    # ("fig-N") and its id in figure_plan.json / figure_registry.json.
+    # All unset without a plan: nothing reads them and to_dict() is the
+    # dictionary it always was.
+    number: Optional[int] = None
+    placement: Optional[str] = None
+    anchor: Optional[str] = None
+    plan_id: Optional[str] = None
+    # one line: what the figure shows (printed in the appendix)
+    shows: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
-        return {
+        data = {
             "figure_id": self.figure_id,
             "figure_type": self.figure_type.value,
             "title": self.title,
@@ -87,6 +98,10 @@ class Figure:
             "height": self.height,
             "chart_data": self.chart_data,
         }
+        for key in ("number", "placement", "anchor", "plan_id", "shows"):
+            if getattr(self, key) is not None:
+                data[key] = getattr(self, key)
+        return data
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "Figure":
@@ -106,6 +121,8 @@ class Figure:
             alt_text=str(data.get("alt_text") or ""),
             width=data.get("width"), height=data.get("height"),
             chart_data=data.get("chart_data"),
+            number=data.get("number"), placement=data.get("placement"),
+            anchor=data.get("anchor"), plan_id=data.get("plan_id"), shows=data.get("shows"),
         )
 
 
@@ -266,6 +283,28 @@ BACK_MATTER_RE = re.compile(
     r"調査上の限界|Research Limitations\b|"
     r"(?:参考文献|引用文献|References|Sources|Bibliography|用語集|Glossary|図表一覧|"
     r"Figures and Tables)\s*$)", re.I)
+
+# The heading of the appendix that lists the figures a figure-first plan
+# did not place in the body. It starts with 付録 / Appendix, so
+# BACK_MATTER_RE (and with it _ends_chapter) already reads it as back matter.
+APPENDIX_FIGURES_HEADING = {"ja": "付録：本文で使わなかった図", "en": "Appendix: Figures not used in the text"}
+
+
+def _figure_layout():
+    """report.figure_layout (numbering and placement of a figure-first
+    collection), or None when it is not installed."""
+    try:
+        from . import figure_layout
+        return figure_layout
+    except ImportError:
+        return None
+
+
+def _planned_number(fig) -> int:
+    """The figure's number in a figure-first plan (0: none — the figure
+    is numbered by the running counter, as always)."""
+    n = getattr(fig, "number", None)
+    return int(n) if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 0
 
 # a chapter heading's number ("1. 市場" / "1.2 競合")
 _CHAPTER_NUMBER_RE = re.compile(r"^(\d+(?:\.\d+)?)[.\s]")
@@ -495,12 +534,23 @@ class FigureTableGenerator:
         return web_images.inspect_image_bytes(
             raw, has_caption=has_caption, figure_context=figure_context)
 
-    def _section_image_limit(self, section_data: Dict[str, Any]) -> int:
+    def _section_image_limit(self, section_data: Dict[str, Any],
+                             target_chars: Optional[int] = None) -> int:
         """Upper bound of web images for a section: proportional to its
-        body length, capped by an explicitly set maximum."""
+        body length, capped by an explicitly set maximum. A section that
+        has no body yet (images chosen before writing) is measured by its
+        writing target: ``target_chars``, or the section data's own
+        ``target_chars``."""
         explicit = self.max_images_per_section
         content = section_data.get("content") if isinstance(section_data, dict) else None
         body_chars = len(content) if isinstance(content, str) and content.strip() else None
+        if body_chars is None:
+            if target_chars is None and isinstance(section_data, dict):
+                target_chars = section_data.get("target_chars")
+            try:
+                body_chars = int(target_chars) if target_chars and int(target_chars) > 0 else None
+            except (TypeError, ValueError):
+                body_chars = None
         return web_images.image_limit(
             body_chars, self.image_chars_per_image, explicit,
             fallback=self.FALLBACK_MAX_IMAGES)
@@ -1067,10 +1117,15 @@ class FigureTableGenerator:
     # ========================================================================
 
     def _section_profile_texts(self, session, evidence_locker,
-                               sections: Dict[str, Any]) -> Dict[str, List[Tuple[str, float]]]:
+                               sections: Dict[str, Any],
+                               ledger_texts: Optional[Dict[str, List[Tuple[str, float]]]] = None,
+                               ) -> Dict[str, List[Tuple[str, float]]]:
         """Weighted texts that say what each section is about (title 3,
         description / queries / summary 2, body, key points and evidence
-        titles 1): only what the section data already holds."""
+        titles 1): only what the section data already holds.
+        ``ledger_texts`` ({section id: [(text, weight)]}, the claims
+        ledger's profile texts) stand in for a body that is not written
+        yet; they are added to the section's own texts."""
         descriptions: Dict[str, str] = {}
         try:
             plan = getattr(session, "research_plan", None)
@@ -1097,6 +1152,11 @@ class FigureTableGenerator:
                     texts.append((str(getattr(ev, "title", "") or ""), 1.0))
             except Exception:
                 pass
+            for text, weight in (ledger_texts or {}).get(sid) or (ledger_texts or {}).get(str(sid)) or []:
+                try:
+                    texts.append((str(text or ""), float(weight)))
+                except (TypeError, ValueError):
+                    continue
             out[sid] = texts
         return out
 
@@ -1270,7 +1330,7 @@ class FigureTableGenerator:
                             cand, profiles, self.image_min_score, origin=sid)[0] is not None:
                         usable += 1
                 pool.append(cand)
-            if usable >= self._section_image_limit(data):
+            if usable >= self._limit_for(sid, data):
                 continue
             try:
                 evidence_list = evidence_locker.get_section_evidence(sid)
@@ -1311,35 +1371,46 @@ class FigureTableGenerator:
                 pool.extend(cands)
         return pool
 
-    def _collect_web_images(self, session, evidence_locker,
-                            sections: Dict[str, Any]) -> Dict[str, List[Figure]]:
-        """Choose the web images of the whole report.
+    def _limit_for(self, sid: Any, section_data: Any) -> int:
+        """The section's image limit: the one given to select_web_images
+        (a figure-first plan's cap), else the body-length rule."""
+        limits = getattr(self, "_image_limits", None) or {}
+        for key in (sid, str(sid)):
+            if key in limits:
+                return max(0, int(limits[key]))
+        return self._section_image_limit(section_data or {})
+
+    def select_web_images(self, session, evidence_locker, sections: Dict[str, Any],
+                          ledger_texts: Optional[Dict[str, List[Tuple[str, float]]]] = None,
+                          limits: Optional[Dict[str, int]] = None,
+                          ) -> Dict[str, List[Dict[str, Any]]]:
+        """Choose the web images of the whole report (no Figure is built).
 
         Candidates from every section's pages form one pool. Each one is
         checked against the reject rules, scored against every section
         from text alone, and placed in the single section it matches best
         (not necessarily the one whose research found the page). An image
         appears once; a section takes at most its limit; an image that
-        matches no section is not used. Every decision is recorded in
-        web_images.json.
+        matches no section is not used. Every rejection is recorded
+        (web_image_record["rejected"]).
+
+        This can run BEFORE the chapters are written: a section without a
+        body is profiled by its title, description, queries, evidence
+        titles and ``ledger_texts`` (the claims ledger's profile texts),
+        and its limit comes from ``limits`` ({section id: n}) or the
+        section's writing target (see _section_image_limit).
+
+        Returns {section id: [{"cand", "detail", "image_path",
+        "image_data", "props"}]} — downloaded and inspected, best first.
         """
         accepted_rec: List[Dict[str, Any]] = []
         rejected_rec: List[Dict[str, Any]] = []
         self.web_image_record = {"accepted": accepted_rec, "rejected": rejected_rec}
-
-        def _reject(cand, reason, **extra):
-            entry = {
-                "url": cand.get("src", ""),
-                "page_url": cand.get("page_url", ""),
-                "reason": reason,
-            }
-            if cand.get("reject_detail"):
-                entry["detail"] = cand["reject_detail"]
-            entry.update({k: v for k, v in extra.items() if v not in (None, "", {})})
-            return entry
+        self._image_limits = dict(limits) if limits else None
+        _reject = self._web_image_reject
 
         profiles = web_images.build_section_profiles(
-            self._section_profile_texts(session, evidence_locker, sections))
+            self._section_profile_texts(session, evidence_locker, sections, ledger_texts))
         pool = self._gather_image_candidates(evidence_locker, sections, profiles)
 
         # one entry per image address: the instance with the best score
@@ -1369,11 +1440,11 @@ class FigureTableGenerator:
         def _place(sid, _data):
             items = sorted(by_section.get(sid, []),
                            key=lambda it: (-it[1]["score"], it[0].get("order") or 0))
-            limit = self._section_image_limit(sections.get(sid) or {})
-            figures, acc, rej = [], [], []
+            limit = self._limit_for(sid, sections.get(sid) or {})
+            chosen, rej = [], []
             for cand, detail in items:
                 src = cand.get("src", "")
-                if len(figures) >= limit:
+                if len(chosen) >= limit:
                     rej.append(_reject(cand, web_images.REASON_SECTION_FULL,
                                        section=sid, score=detail["score"]))
                     continue
@@ -1391,60 +1462,110 @@ class FigureTableGenerator:
                 if reason:
                     rej.append(_reject(cand, reason, section=sid, properties=props))
                     continue
-                base_caption = web_images.caption_base(cand)
-                # text taken from the page can never add markup to the report
-                page_title = web_images.plain_text(cand.get("page_title", ""), 120)
-                title = base_caption or (
-                    "参考図" if self.language == "ja" else "Reference figure")
-                figures.append(Figure(
-                    figure_id=f"fig_{sid}_{len(figures) + 1}",
-                    figure_type=FigureType.IMAGE,
-                    title=title,
-                    caption=web_images.plain_text(
-                        self._image_caption(base_caption, page_title, page_url or src)),
-                    source_url=src,
-                    source_title=page_title,
-                    section_id=sid,
-                    image_path=image_path,
-                    image_data=image_data,
-                    alt_text=web_images.plain_text(cand.get("alt", "")) or base_caption,
-                    width=props.get("width"),
-                    height=props.get("height"),
-                ))
-                acc.append({
-                    "url": src,
-                    "page_url": page_url,
-                    "section": sid,
-                    "found_in_section": cand.get("_origin", ""),
-                    "score": detail["score"],
-                    "context": {
-                        "sources": detail["used"],
-                        "strong": detail["strong"],
-                        "matched_terms": detail["matched"],
-                        "figcaption": cand.get("figcaption", ""),
-                        "alt": cand.get("alt", ""),
-                        "reference": cand.get("reference", ""),
-                        "heading": cand.get("heading", ""),
-                    },
-                    "caption": figures[-1].caption,
-                })
-            return figures, acc, rej
+                chosen.append({"cand": cand, "detail": detail, "image_path": image_path,
+                               "image_data": image_data, "props": props})
+            return chosen, rej
 
+        result: Dict[str, List[Dict[str, Any]]] = {}
+        try:
+            for sid, (chosen, rej) in self._process_sections_parallel(sections, _place):
+                if chosen:
+                    result[sid] = chosen
+                rejected_rec.extend(rej)
+        finally:
+            self._image_limits = None
+        return result
+
+    @staticmethod
+    def _web_image_reject(cand, reason, **extra):
+        entry = {
+            "url": cand.get("src", ""),
+            "page_url": cand.get("page_url", ""),
+            "reason": reason,
+        }
+        if cand.get("reject_detail"):
+            entry["detail"] = cand["reject_detail"]
+        entry.update({k: v for k, v in extra.items() if v not in (None, "", {})})
+        return entry
+
+    def web_image_figure(self, sid: str, index: int,
+                         selection: Dict[str, Any]) -> Tuple[Figure, Dict[str, Any]]:
+        """(Figure, web_images.json "accepted" entry) for one selection of
+        select_web_images; ``index`` is the image's place in its section
+        (1, 2, …: the figure id is fig_<section>_<index>)."""
+        cand, detail = selection["cand"], selection["detail"]
+        props = selection.get("props") or {}
+        src = cand.get("src", "")
+        page_url = cand.get("page_url", "")
+        base_caption = web_images.caption_base(cand)
+        # text taken from the page can never add markup to the report
+        page_title = web_images.plain_text(cand.get("page_title", ""), 120)
+        title = base_caption or (
+            "参考図" if self.language == "ja" else "Reference figure")
+        figure = Figure(
+            figure_id=f"fig_{sid}_{index}",
+            figure_type=FigureType.IMAGE,
+            title=title,
+            caption=web_images.plain_text(
+                self._image_caption(base_caption, page_title, page_url or src)),
+            source_url=src,
+            source_title=page_title,
+            section_id=sid,
+            image_path=selection.get("image_path"),
+            image_data=selection.get("image_data"),
+            alt_text=web_images.plain_text(cand.get("alt", "")) or base_caption,
+            width=props.get("width"),
+            height=props.get("height"),
+        )
+        entry = {
+            "url": src,
+            "page_url": page_url,
+            "section": sid,
+            "found_in_section": cand.get("_origin", ""),
+            "score": detail["score"],
+            "context": {
+                "sources": detail["used"],
+                "strong": detail["strong"],
+                "matched_terms": detail["matched"],
+                "figcaption": cand.get("figcaption", ""),
+                "alt": cand.get("alt", ""),
+                "reference": cand.get("reference", ""),
+                "heading": cand.get("heading", ""),
+            },
+            "caption": figure.caption,
+        }
+        return figure, entry
+
+    def _collect_web_images(self, session, evidence_locker,
+                            sections: Dict[str, Any]) -> Dict[str, List[Figure]]:
+        """Choose the web images of the whole report (select_web_images),
+        build their figures and write every decision to web_images.json."""
+        selections = self.select_web_images(session, evidence_locker, sections)
+        accepted_rec = self.web_image_record["accepted"]
+        rejected_rec = self.web_image_record["rejected"]
         result: Dict[str, List[Figure]] = {}
-        for sid, (figures, acc, rej) in self._process_sections_parallel(sections, _place):
+        for sid in sections:
+            figures = []
+            for selection in selections.get(sid, []):
+                figure, entry = self.web_image_figure(sid, len(figures) + 1, selection)
+                figures.append(figure)
+                accepted_rec.append(entry)
             if figures:
                 result[sid] = figures
-            accepted_rec.extend(acc)
-            rejected_rec.extend(rej)
 
         self._write_web_image_record(self.output_dir)
+        self._print_web_image_summary()
+        return result
+
+    def _print_web_image_summary(self) -> None:
+        accepted_rec = self.web_image_record.get("accepted", [])
+        rejected_rec = self.web_image_record.get("rejected", [])
         reasons: Dict[str, int] = {}
         for entry in rejected_rec:
             reasons[entry["reason"]] = reasons.get(entry["reason"], 0) + 1
         summary = ", ".join(f"{k}={v}" for k, v in sorted(reasons.items())) or "-"
         print(f"[FigureTableGenerator] Web images: {len(accepted_rec)} accepted, "
               f"{len(rejected_rec)} rejected ({summary}); details in web_images.json")
-        return result
 
     def _write_web_image_record(self, directory: Path) -> Optional[Path]:
         """Write the accepted / rejected web images of the last run to
@@ -2707,8 +2828,11 @@ Example: line"""
         if fig.image_path:
             image_path = Path(fig.image_path) if not isinstance(fig.image_path, Path) else fig.image_path
             if image_path.exists():
-                counter[0] += 1
-                lines += [f'**{figure_heading(counter[0], title, self.language)}**', '',
+                number = _planned_number(fig)
+                if not number:
+                    counter[0] += 1
+                    number = counter[0]
+                lines += [f'**{figure_heading(number, title, self.language)}**', '',
                           f'![{title}]({fig.image_path})', '']
                 shown = True
             else:
@@ -2786,7 +2910,15 @@ Example: line"""
         chapter heading, an unnumbered heading at the chapter's level or
         above, or a back-matter heading (付録 / References / 用語集 …) —
         never under the heading before the text, and never after the
-        References. Figures are numbered 図1, 図2 … in report order."""
+        References. Figures are numbered 図1, 図2 … in report order.
+
+        A collection with planned numbers (figure first) is placed by
+        report.figure_layout; this method then handles what has no number."""
+        layout = _figure_layout()
+        if layout is not None and getattr(layout, "has_numbers", lambda c: False)(collection):
+            return layout.add_figures_to_markdown(
+                markdown_content, collection, language=self.language,
+                legacy=self.add_figures_to_markdown)
         lines = markdown_content.split('\n')
         result_lines: List[str] = []
         current = None                 # (section id, heading level)
@@ -2883,6 +3015,13 @@ Example: line"""
             print("[FigureTableGenerator] python-docx not installed. Install with: pip install python-docx")
             return None
 
+        layout = _figure_layout()
+        if layout is not None and getattr(layout, "has_numbers", lambda c: False)(collection):
+            # planned numbers (figure first): placed by report.figure_layout
+            return layout.add_figures_to_docx(
+                docx_path, collection, language=self.language, output_path=output_path,
+                legacy=self.add_figures_to_docx)
+
         # Formats python-docx can embed; SVG/WebP downloads must be skipped,
         # not attempted (add_picture raises UnrecognizedImageError)
         EMBEDDABLE_IMAGE_SUFFIXES = {'.png', '.jpg', '.jpeg', '.gif', '.bmp', '.tiff'}
@@ -2942,7 +3081,8 @@ Example: line"""
                     title_p = doc.add_paragraph()
                     created.append(title_p._element)  # noqa: SLF001
                     title_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                    title_run = title_p.add_run(figure_heading(counter[0] + 1, item.title, language))
+                    planned = _planned_number(item)
+                    title_run = title_p.add_run(figure_heading(planned or counter[0] + 1, item.title, language))
                     title_run.bold = True
                     title_run.font.size = Pt(10)
                     keep_with_next(title_p)
@@ -2967,7 +3107,8 @@ Example: line"""
                 except Exception:
                     _drop(*created)       # no title or caption without its image
                     raise
-                counter[0] += 1
+                if not planned:
+                    counter[0] += 1
                 for elem in created:
                     _place(elem, anchor)
 

@@ -6272,7 +6272,7 @@ const infoPop = (() => {
   pop.id = 'infoPop'; pop.className = 'info-pop'; pop.hidden = true;
   pop.setAttribute('role', 'tooltip');
   document.body.appendChild(pop);
-  let owner = null, pinned = false;
+  let owner = null, pinned = false, anchor = '', following = false;
   const MARGIN = 8, GAP = 6;
   const buttonOf = (t) => (t && t.closest) ? t.closest('button.info') : null;
   function content(key) {
@@ -6294,6 +6294,15 @@ const infoPop = (() => {
     if (top + h > vh - MARGIN) top = r.top - GAP - h >= MARGIN ? r.top - GAP - h : Math.max(MARGIN, vh - MARGIN - h);
     pop.style.left = Math.round(left) + 'px';
     pop.style.top = Math.round(top) + 'px';
+    anchor = [r.left, r.top, vw, vh].join();
+  }
+  // while it is open, follow the button (the page can move under it without
+  // a scroll or a resize: a section opening, a banner, an animation)
+  function follow() {
+    if (!owner) { following = false; return; }
+    const r = owner.getBoundingClientRect(), d = document.documentElement;
+    if (!r.width || [r.left, r.top, d.clientWidth, d.clientHeight].join() !== anchor) place();
+    requestAnimationFrame(follow);
   }
   function open(btn, pin) {
     const d = content(btn.dataset.info);
@@ -6311,12 +6320,13 @@ const infoPop = (() => {
     btn.setAttribute('aria-expanded', 'true');
     btn.setAttribute('aria-describedby', pop.id);
     place();
+    if (owner && !following) { following = true; requestAnimationFrame(follow); }
   }
   function close() {
     if (!owner) return;
     owner.setAttribute('aria-expanded', 'false');
     owner.removeAttribute('aria-describedby');
-    owner = null; pinned = false;
+    owner = null; pinned = false; anchor = '';
     pop.hidden = true; pop.classList.remove('pinned');
   }
   document.addEventListener('mouseover', (e) => {

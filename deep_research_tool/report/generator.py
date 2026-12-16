@@ -12,6 +12,7 @@ from ..evidence.locker import EvidenceLocker, QualityCategory, SourceType
 from ..evidence.quality_evaluator import get_quality_summary
 from ..research.researcher import ResearchSession
 from ..verification.verifier import VerificationResult
+from . import figure_layout
 from .length_controller import (
     ContentLengthController,
     LengthTarget,
@@ -87,6 +88,8 @@ class ReportGenerator:
         include_images: bool = True,
         include_quality_summary: bool = True,
         language: str = "ja",
+        figure_placement: str = "inline",
+        figure_registry: Optional[Dict[str, Any]] = None,
     ):
         """
         Initialize ReportGenerator.
@@ -98,6 +101,10 @@ class ReportGenerator:
             include_images: Include images in report
             include_quality_summary: Include quality statistics summary
             language: Report language
+            figure_placement: "inline" (default) or "page_top" — figures
+                at the top of pages in the PDF; other formats stay inline
+            figure_registry: figures/figure_registry.json as a dict (the
+                numbers carried on the figures are used without it)
         """
         self.output_dir = output_dir or Path("./output/reports")
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -114,6 +121,53 @@ class ReportGenerator:
         # set when the PDF had to be rebuilt without figure images
         self.pdf_figures_dropped = None
         self._pdf_safe_mode = False
+        # figure-first layout: where numbered figures go ("inline" |
+        # "page_top") and the registry that numbers them. Without a
+        # numbered figure neither changes anything.
+        self.figure_placement = figure_layout.normalize_placement(figure_placement)
+        self.figure_registry = figure_registry
+        # what the reader should be told about the layout (run notes)
+        self.layout_notes: List[str] = []
+        self._html_anchors: Dict[int, str] = {}
+
+    # ------------------------------------------------------------------
+    # figure-first layout (numbered figures only)
+    # ------------------------------------------------------------------
+
+    def _numbered(self) -> bool:
+        """True when the collection has figures with a registry number."""
+        return self.figure_collection is not None and figure_layout.has_numbers(
+            self.figure_collection, self.figure_registry)
+
+    def _number_of(self, fig) -> int:
+        return figure_layout.number_of(fig, self.figure_registry)
+
+    @staticmethod
+    def _split_paragraphs(text: str) -> List[str]:
+        return [p for p in (text or "").split("\n\n") if p.strip()]
+
+    def _layout_plan(self, plan, contents, prepare=None):
+        """Where the numbered body figures go in this report (None when
+        no figure is numbered): figure_layout.Placement over the chapters
+        and sub-chapters of the plan, paragraphs split as the renderer
+        splits them."""
+        if plan is None or not self._numbered():
+            return None
+        prepare = prepare or (lambda t: t)
+        chapters = []
+        for item in plan.table_of_contents.items:
+            for node in [item] + list(item.subsections):
+                data = contents.get(node.section, {}) or {}
+                chapters.append((str(node.section),
+                                 self._split_paragraphs(prepare(data.get("content", "") or ""))))
+        return figure_layout.plan_placement(chapters, self.figure_collection, self.figure_registry)
+
+    def _summary_extras(self, exec_summary):
+        """(key number rows, key figure or None) of the executive summary."""
+        rows = figure_layout.summary_key_numbers(exec_summary)
+        fig = figure_layout.summary_key_figure(
+            exec_summary, self.figure_collection, self.figure_registry)
+        return rows, fig
 
     def generate_report(
         self,
@@ -329,6 +383,12 @@ class ReportGenerator:
                 for rec in exec_summary["recommendations"]:
                     content_parts.append(f"- {rec}\n")
 
+            # key numbers and the key figure (figure-first runs only)
+            extra_lines = figure_layout.summary_markdown_lines(
+                exec_summary, self.figure_collection, self.figure_registry, self.language)
+            if extra_lines:
+                content_parts.append("\n".join(extra_lines) + "\n")
+
             content_parts.append("\n---\n")
 
         # Table of Contents
@@ -515,6 +575,8 @@ class ReportGenerator:
                 for rec in exec_summary["recommendations"]:
                     doc.add_paragraph(rec, style="List Bullet")
 
+            self._docx_summary_extras(doc, exec_summary)
+
         # Table of Contents placeholder
         if self.include_toc and plan:
             doc.add_heading("Table of Contents", level=1)
@@ -622,6 +684,32 @@ class ReportGenerator:
 
         return filepath
 
+    def _docx_summary_extras(self, doc, exec_summary) -> None:
+        """Key numbers (a three-column table) and the key figure under the
+        executive summary; nothing when the summary carries neither."""
+        rows, fig = self._summary_extras(exec_summary)
+        lang = "ja" if self.language == "ja" else "en"
+        if rows:
+            doc.add_heading(figure_layout.KEY_NUMBERS_HEADING[lang], level=2)
+            table = doc.add_table(rows=len(rows) + 1, cols=3)
+            try:
+                table.style = "Table Grid"
+            except Exception:
+                pass
+            for j, head in enumerate(figure_layout.KEY_NUMBERS_COLUMNS[lang]):
+                table.rows[0].cells[j].text = head
+            for i, row in enumerate(rows, 1):
+                # the source as its title (its URL is in the references)
+                for j, text in enumerate((row["label"], row["value"], row["source"])):
+                    table.rows[i].cells[j].text = text
+        if fig is not None and figure_layout.docx_embeddable(fig):
+            doc.add_heading(figure_layout.KEY_FIGURE_HEADING[lang], level=2)
+            try:
+                figure_layout._docx_fill_figure(  # noqa: SLF001
+                    doc, fig, self._number_of(fig), self.language, 5.5, lambda s: s)
+            except Exception as e:
+                print(f"[ReportGenerator] key figure skipped in Word: {e}")
+
     def _register_japanese_fonts(self):
         """Register Japanese fonts for PDF generation."""
         from deep_research_tool.utils.fonts import register_japanese_font
@@ -653,7 +741,17 @@ class ReportGenerator:
             )
 
         filepath = self.output_dir / f"{filename}.pdf"
-        doc = SimpleDocTemplate(str(filepath), pagesize=A4)
+        # figures at the top of pages: only for numbered figures, and not
+        # while the PDF is being rebuilt without images
+        numbered = self._numbered()
+        page_top = (numbered and self.figure_placement == "page_top"
+                    and not self._pdf_safe_mode)
+        if page_top:
+            pdf_layout = figure_layout.pdf_classes()
+            doc = pdf_layout["doc"](str(filepath), pagesize=A4)
+        else:
+            pdf_layout = None
+            doc = SimpleDocTemplate(str(filepath), pagesize=A4)
         styles = getSampleStyleSheet()
         story = []
 
@@ -679,6 +777,7 @@ class ReportGenerator:
             if sid == "_executive_summary":
                 printed += [str(data.get("executive_summary", "") or "")]
                 printed += [str(x) for k in ("key_findings", "recommendations") for x in (data.get(k) or [])]
+                printed += [" ".join(r.values()) for r in figure_layout.summary_key_numbers(data)]
             elif not str(sid).startswith("_"):
                 printed += [str(data.get("content", "") or "")]
         try:
@@ -689,6 +788,8 @@ class ReportGenerator:
         coll = self.figure_collection
         if coll is not None:
             printed += [f"{f.title} {f.caption}" for f in coll.figures + coll.charts]
+            printed += [figure_layout.shows_of(f) for f in coll.figures + coll.charts
+                        if figure_layout.shows_of(f)]
             printed += [f"{t.title} {t.caption} {t.headers} {t.rows}" for t in coll.tables]
         if self.language == "ja" or any(cjk.search(t) for t in printed):
             japanese_font = self._register_japanese_fonts()
@@ -754,6 +855,49 @@ class ReportGenerator:
                     KeepTogether, inch):
                 story.append(flowable)
 
+        # numbered figures: at the paragraph that names them (inline), or
+        # queued for the top of a page (page_top)
+        layout_plan = self._layout_plan(plan, renumbered_contents, self._strip_citations)
+        if page_top:
+            fig_title_style = ParagraphStyle(
+                'FigureTopTitle', parent=body_style, fontSize=10, leading=13,
+                spaceBefore=0, spaceAfter=4)
+            doc._fig_builder = figure_layout.pdf_top_block_builder(  # noqa: SLF001
+                fig_title_style, caption_style,
+                lambda markup, style: _paragraph(Paragraph, markup, style))
+
+        def _inline_figures(figs):
+            for flowable in self._pdf_figure_flowables(
+                    [("image", f) for f in figs], doc.width, body_style, caption_style,
+                    _esc_text, colors, Table, TableStyle, Paragraph, KeepTogether, inch):
+                story.append(flowable)
+
+        def _queue_figures(figs):
+            specs = self._pdf_figure_specs(figs, _esc_text)
+            if specs:
+                keep = bool(story) and figure_layout._keeps_with_next(story[-1])  # noqa: SLF001
+                story.append(pdf_layout["mark"](specs, keep_with_next=keep))
+
+        def _body(section_id, text, style_of=None):
+            """A chapter's paragraphs, each followed (inline) or preceded
+            by the marker (page_top) of the figures placed at it."""
+            k = 0
+            for para in text.split("\n\n"):
+                if not para.strip():
+                    continue
+                figs = layout_plan.at(section_id, k) if layout_plan is not None else []
+                k += 1
+                if figs and page_top:
+                    _queue_figures(figs)
+                # Escape special characters for reportlab
+                safe_para = para.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                story.append(_paragraph(Paragraph, safe_para, body_style))
+                if figs and not page_top:
+                    _inline_figures(figs)
+            tail = layout_plan.tail.get(section_id, []) if layout_plan is not None else []
+            if tail:
+                (_queue_figures if page_top else _inline_figures)(tail)
+
         # Title
         story.append(Paragraph(
             plan.title if plan else session.query,
@@ -790,6 +934,22 @@ class ReportGenerator:
                             story.append(Paragraph("• " + safe, body_style))
                         except Exception:
                             story.append(Paragraph("• " + safe[:500], body_style))
+            # key numbers and the key figure (figure-first runs only)
+            key_rows, key_fig = self._summary_extras(exec_summary)
+            lang = "ja" if self.language == "ja" else "en"
+            if key_rows:
+                story.append(Paragraph(figure_layout.KEY_NUMBERS_HEADING[lang], heading2_style))
+                story.extend(self._pdf_table(
+                    list(figure_layout.KEY_NUMBERS_COLUMNS[lang]),
+                    [[r["label"], r["value"],
+                      (f"[{r['source']}]({r['url']})" if r["url"] and r["url"] != r["source"]
+                       and "]" not in r["source"] else r["source"])] for r in key_rows],
+                    doc.width, body_style, _esc_text, colors, Table, TableStyle, Paragraph))
+            if key_fig is not None and not self._pdf_safe_mode:
+                story.append(Paragraph(figure_layout.KEY_FIGURE_HEADING[lang], heading2_style))
+                count = self.figures_inserted        # a copy: not counted as placed
+                _inline_figures([key_fig])
+                self.figures_inserted = count
             story.append(Spacer(1, 20))
 
         # Main Content
@@ -807,11 +967,9 @@ class ReportGenerator:
                         section_content.get("content", "")
                     )
                     # Split long content into paragraphs
-                    for para in content.split("\n\n"):
-                        if para.strip():
-                            # Escape special characters for reportlab
-                            safe_para = para.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-                            story.append(_paragraph(Paragraph, safe_para, body_style))
+                    _body(str(item.section), content)
+                elif layout_plan is not None:
+                    _body(str(item.section), "")
                 _figures(str(item.section))
 
                 # Subsections
@@ -825,12 +983,15 @@ class ReportGenerator:
                         # every paragraph, as for a chapter (it was cut at 2,000
                         # characters, so the PDF lost the rest of the subsection)
                         sub_text = self._strip_citations(sub_content.get("content", ""))
-                        for para in sub_text.split("\n\n"):
-                            if not para.strip():
-                                continue
-                            safe_para = para.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-                            story.append(_paragraph(Paragraph, safe_para, body_style))
+                        _body(str(sub.section), sub_text)
+                    elif layout_plan is not None:
+                        _body(str(sub.section), "")
                     _figures(str(sub.section))
+
+        if page_top:
+            # figures still queued when the body ends go to the top of a
+            # new page, before the back matter
+            story.append(pdf_layout["flush"]())
 
         # Chapters outside the plan (e.g. the verified figure appendix)
         def _esc(s):
@@ -863,6 +1024,20 @@ class ReportGenerator:
                     orphans, doc.width, body_style, caption_style, _esc_text, colors,
                     Table, TableStyle, Paragraph, KeepTogether, inch):
                 story.append(flowable)
+
+        # the appendix: figures the body does not use (number, title, what
+        # it shows, the image, its caption and source)
+        if numbered:
+            entries = figure_layout.appendix_entries(
+                coll, self.figure_registry, self.language,
+                extra=layout_plan.orphans if layout_plan is not None
+                else figure_layout.body_figures(coll, self.figure_registry))
+            if entries:
+                story.append(Paragraph(_esc_text(figure_layout.appendix_heading(self.language)),
+                                       heading1_style))
+                story.extend(self._pdf_appendix_flowables(
+                    entries, doc.width, body_style, caption_style, _esc_text, Paragraph,
+                    KeepTogether, inch))
 
         # Verification Summary
         if verification_result:
@@ -952,6 +1127,11 @@ class ReportGenerator:
         self.figures_inserted = 0
         self._figure_no = 0            # 図N restarts with every rendered file
         placed: set = set()
+        # numbered figures go to the paragraph that names them (HTML is
+        # always inline: figure_placement only concerns PDF and Word)
+        numbered = self._numbered()
+        layout_plan = self._layout_plan(plan, renumbered_contents)
+        self._html_anchors = {}
         if plan:
             for item in plan.table_of_contents.items:
                 section_content = renumbered_contents.get(item.section, {})
@@ -960,7 +1140,7 @@ class ReportGenerator:
                 <section id="{self._slugify(item.title)}">
                     <h2>{item.section}. {item.title}</h2>
                     <div class="section-content">
-                        {self._markdown_to_html(section_content.get('content', ''))}
+                        {self._html_body(str(item.section), section_content.get('content', ''), layout_plan)}
                     </div>
                 """
                 # web images come only from the figure collection (checked
@@ -975,7 +1155,7 @@ class ReportGenerator:
                     <section id="{self._slugify(sub.title)}">
                         <h3>{sub.section}. {sub.title}</h3>
                         <div class="section-content">
-                            {self._markdown_to_html(sub_content.get('content', ''))}
+                            {self._html_body(str(sub.section), sub_content.get('content', ''), layout_plan)}
                         </div>
                         {self._html_figures(self._figure_items(str(sub.section), placed))}
                     </section>
@@ -1014,11 +1194,20 @@ class ReportGenerator:
             sections_html.append(
                 '<section id="figures"><h2>' + ("図表" if self.language == "ja" else "Figures and tables")
                 + "</h2>" + self._html_figures(orphans) + "</section>")
+        if numbered:
+            entries = figure_layout.appendix_entries(
+                self.figure_collection, self.figure_registry, self.language,
+                extra=layout_plan.orphans if layout_plan is not None
+                else figure_layout.body_figures(self.figure_collection, self.figure_registry))
+            if entries:
+                sections_html.append(self._html_appendix(entries))
 
         # Executive summary
         exec_summary = renumbered_contents.get("_executive_summary", {})
         exec_html = ""
+        summary_extra = ""
         if exec_summary:
+            summary_extra = self._html_summary_extras(exec_summary)
             findings_html = "".join(
                 f"<li>{f}</li>" for f in exec_summary.get("key_findings", [])
             )
@@ -1031,7 +1220,7 @@ class ReportGenerator:
                 <p>{exec_summary.get('executive_summary', '')}</p>
                 <h3>Key Findings</h3>
                 <ul>{findings_html}</ul>
-                {f'<h3>Recommendations</h3><ul>{recs_html}</ul>' if recs_html else ''}
+                {f'<h3>Recommendations</h3><ul>{recs_html}</ul>' if recs_html else ''}{summary_extra}
             </section>
             """
 
@@ -1124,6 +1313,20 @@ class ReportGenerator:
             )
             toc_html = f'<nav class="toc"><h2>Table of Contents</h2><ol>{toc_items}</ol></nav>'
 
+        # 図N in the text links to its figure (figures with an anchor only)
+        body_html = ''.join(sections_html)
+        extra_css = ""
+        if self._html_anchors:
+            body_html = figure_layout.link_refs_html(body_html, self._html_anchors)
+            exec_html = figure_layout.link_refs_html(exec_html, self._html_anchors)
+            extra_css = (
+                "\n        a.fig-ref { color: var(--accent-color); text-decoration: none; }"
+                "\n        a.fig-ref:hover { text-decoration: underline; }"
+                "\n        figure.report-figure:target { outline: 2px solid var(--accent-color); "
+                "outline-offset: 6px; }"
+                "\n        .figure-shows { text-align: left; margin-bottom: 8px; }"
+                "\n        .key-figure { margin-top: 10px; }")
+
         html_content = f"""
 <!DOCTYPE html>
 <html lang="{self.language}">
@@ -1211,7 +1414,7 @@ class ReportGenerator:
             body {{ max-width: none; }}
             .toc {{ page-break-after: always; }}
             section {{ page-break-inside: avoid; }}
-        }}
+        }}{extra_css}
     </style>
 </head>
 <body>
@@ -1222,7 +1425,7 @@ class ReportGenerator:
 
     {toc_html}
     {exec_html}
-    {''.join(sections_html)}
+    {body_html}
     {verification_html}
     {quality_html}
     {references_html}
@@ -1320,25 +1523,88 @@ class ReportGenerator:
         if coll is None or section_id in placed:
             return []
         placed.add(section_id)
-        return ([("image", f) for f in coll.get_figures_for_section(section_id)]
+        # (figures with a registry number are placed by the figure layout)
+        return ([("image", f) for f in coll.get_figures_for_section(section_id)
+                 if not self._number_of(f)]
                 + [("table", t) for t in coll.get_tables_for_section(section_id)]
-                + [("image", c) for c in coll.get_charts_for_section(section_id)])
+                + [("image", c) for c in coll.get_charts_for_section(section_id)
+                   if not self._number_of(c)])
 
     def _orphan_figure_items(self, placed: set) -> List[Tuple[str, Any]]:
         """Items whose chapter is not in the plan (never silently dropped)."""
         coll = self.figure_collection
         if coll is None:
             return []
-        return ([("image", f) for f in coll.figures if f.section_id not in placed]
+        return ([("image", f) for f in coll.figures if f.section_id not in placed
+                 and not self._number_of(f)]
                 + [("table", t) for t in coll.tables if t.section_id not in placed]
-                + [("image", c) for c in coll.charts if c.section_id not in placed])
+                + [("image", c) for c in coll.charts if c.section_id not in placed
+                   and not self._number_of(c)])
 
     def _next_figure_heading(self, fig) -> str:
         """「図N　タイトル」 for the next figure placed (numbered in report
         order; the counter restarts with every rendered file)."""
         from .figure_table_generator import figure_heading
+        number = self._number_of(fig)
+        if number:
+            # one numbering in every format: the registry's number
+            return figure_heading(number, fig.title, self.language)
         self._figure_no = getattr(self, "_figure_no", 0) + 1
         return figure_heading(self._figure_no, fig.title, self.language)
+
+    def _pdf_figure_specs(self, figs, esc) -> list:
+        """Numbered figures as page-top specs (title markup, image file,
+        caption markup); a figure whose image cannot be read is left out."""
+        from reportlab.lib.utils import ImageReader
+        from .figure_table_generator import figure_caption_lines
+        specs = []
+        for fig in figs:
+            try:
+                path = figure_layout.image_file(fig)
+                if path is None or self._pdf_safe_mode:
+                    continue
+                ImageReader(str(path)).getRGBData()     # a cut-off file fails HERE
+                specs.append(figure_layout.FigureSpec(
+                    self._number_of(fig), f"<b>{esc(self._next_figure_heading(fig))}</b>", path,
+                    "<br/>".join(esc(c) for c in figure_caption_lines(fig))))
+                self.figures_inserted += 1
+            except Exception as e:
+                print(f"[ReportGenerator] figure skipped in PDF: {e}")
+        return specs
+
+    def _pdf_appendix_flowables(self, entries, avail_width, body_style, caption_style, esc,
+                                Paragraph, KeepTogether, inch) -> list:
+        """The appendix entries: 図N　タイトル, what the figure shows, the
+        image (when it can be read), its caption and its source."""
+        from reportlab.lib.styles import ParagraphStyle
+        from reportlab.platypus import Image as RLImage
+        from reportlab.lib.utils import ImageReader
+        title_style = ParagraphStyle('AppendixFigureTitle', parent=body_style, fontSize=10,
+                                     leading=13, spaceBefore=10, spaceAfter=4, keepWithNext=1)
+        out = []
+        for entry in entries:
+            block = [_paragraph(Paragraph, f"<b>{esc(entry['heading'])}</b>", title_style)]
+            if entry["shows"]:
+                block.append(_paragraph(Paragraph, esc(entry["shows"]), body_style))
+            try:
+                if entry["path"] is not None and not self._pdf_safe_mode:
+                    reader = ImageReader(str(entry["path"]))
+                    reader.getRGBData()
+                    iw, ih = reader.getSize()
+                    w = min(5.5 * inch, avail_width)
+                    h = w * ih / max(1, iw)
+                    if h > 7.0 * inch:
+                        w, h = w * 7.0 * inch / h, 7.0 * inch
+                    block.append(RLImage(str(entry["path"]), width=w, height=h))
+                    self.figures_inserted += 1
+            except Exception as e:
+                print(f"[ReportGenerator] appendix image skipped in PDF: {e}")
+            lines = list(entry["caption"]) + ([entry["source"]] if entry["source"] else [])
+            if lines:
+                block.append(_paragraph(Paragraph, "<br/>".join(esc(c) for c in lines),
+                                        caption_style))
+            out.append(KeepTogether(block))
+        return out
 
     def _pdf_figure_flowables(self, items, avail_width, body_style, caption_style, esc,
                               colors, Table, TableStyle, Paragraph, KeepTogether, inch) -> list:
@@ -1435,6 +1701,105 @@ class ReportGenerator:
         ]))
         return [t]
 
+    def _html_body(self, section_id: str, content: str, layout_plan) -> str:
+        """A chapter's text as HTML. With numbered figures placed in this
+        chapter, each paragraph is followed by the figures placed at it;
+        otherwise the text is converted as it always was."""
+        if layout_plan is None:
+            return self._markdown_to_html(content)
+        tail = layout_plan.tail.get(section_id, [])
+        paragraphs = self._split_paragraphs(content)
+        if not tail and not any(layout_plan.at(section_id, k) for k in range(len(paragraphs))):
+            return self._markdown_to_html(content)
+        parts = []
+        for k, para in enumerate(paragraphs):
+            parts.append(self._markdown_to_html(para))
+            figs = layout_plan.at(section_id, k)
+            if figs:
+                parts.append(self._html_figures([("image", f) for f in figs]))
+        if tail:
+            parts.append(self._html_figures([("image", f) for f in tail]))
+        return "".join(parts)
+
+    @staticmethod
+    def _html_image_tag(fig) -> str:
+        """The figure's image as an <img> with the file embedded ('' when
+        the file is not there)."""
+        import base64
+        import html as _html
+        path = figure_layout.image_file(fig)
+        if path is None:
+            return ""
+        ext = path.suffix.lstrip(".").lower() or "png"
+        mime = {"jpg": "jpeg", "svg": "svg+xml"}.get(ext, ext)
+        data = base64.b64encode(path.read_bytes()).decode("ascii")
+        return (f'<img src="data:image/{mime};base64,{data}" '
+                f'alt="{_html.escape(fig.alt_text or fig.title or "")}">')
+
+    def _html_appendix(self, entries) -> str:
+        """The appendix section: every figure the body does not use, with
+        its number, title, what it shows, the image, caption and source."""
+        text = _html_linked
+        parts = []
+        for entry in entries:
+            try:
+                image = self._html_image_tag(entry["fig"])
+            except Exception as e:
+                print(f"[ReportGenerator] appendix image skipped in HTML: {e}")
+                image = ""
+            lines = list(entry["caption"]) + ([entry["source"]] if entry["source"] else [])
+            caption = (f'<figcaption>{"<br>".join(text(c) for c in lines)}</figcaption>'
+                       if lines else "")
+            shows = f'<p class="figure-shows">{text(entry["shows"])}</p>' if entry["shows"] else ""
+            parts.append(
+                f'<figure class="report-figure" id="{entry["anchor"]}">'
+                f'<div class="figure-title">{text(entry["heading"])}</div>'
+                f'{shows}{image}{caption}</figure>')
+            self._html_anchors[entry["number"]] = entry["anchor"]
+            if image:
+                self.figures_inserted += 1
+        return ('<section id="figure-appendix"><h2>'
+                + text(figure_layout.appendix_heading(self.language))
+                + '</h2><div class="figures">' + "".join(parts) + "</div></section>")
+
+    def _html_summary_extras(self, exec_summary) -> str:
+        """Key numbers (a table) and the key figure for the executive
+        summary; '' when the summary carries neither."""
+        import html as _html
+        rows, fig = self._summary_extras(exec_summary)
+        lang = "ja" if self.language == "ja" else "en"
+        out = ""
+        if rows:
+            head = "".join(f"<th>{_html.escape(c)}</th>"
+                           for c in figure_layout.KEY_NUMBERS_COLUMNS[lang])
+            body = ""
+            for r in rows:
+                source = _html.escape(r["source"])
+                if r["url"]:
+                    source = f'<a href="{_html.escape(r["url"], quote=True)}">{source}</a>'
+                body += (f"<tr><td>{_html.escape(r['label'])}</td>"
+                         f"<td>{_html.escape(r['value'])}</td><td>{source}</td></tr>")
+            out += (f"<h3>{_html.escape(figure_layout.KEY_NUMBERS_HEADING[lang])}</h3>"
+                    f'<table class="report-table key-numbers"><tr>{head}</tr>{body}</table>')
+        if fig is not None:
+            try:
+                image = self._html_image_tag(fig)
+            except Exception:
+                image = ""
+            if image:
+                from .figure_table_generator import figure_caption_lines
+                lines = figure_caption_lines(fig)
+                caption = (f'<figcaption>{"<br>".join(_html_linked(c) for c in lines)}</figcaption>'
+                           if lines else "")
+                anchor = figure_layout.anchor_of(fig, self.figure_registry)
+                # a copy of the figure: the anchor stays on the one in the body
+                out += (f"<h3>{_html.escape(figure_layout.KEY_FIGURE_HEADING[lang])}</h3>"
+                        f'<figure class="report-figure key-figure">'
+                        f'<div class="figure-title"><a href="#{anchor}">'
+                        f'{_html_linked(self._next_figure_heading(fig))}</a></div>'
+                        f'{image}{caption}</figure>')
+        return out
+
     def _html_figures(self, items) -> str:
         import base64
         import html as _html
@@ -1455,8 +1820,14 @@ class ReportGenerator:
                     lines = figure_caption_lines(obj)
                     caption = (f'<figcaption>{"<br>".join(text(c) for c in lines)}</figcaption>'
                                if lines else "")
+                    # a numbered figure carries its anchor (図N links to it)
+                    number = self._number_of(obj)
+                    anchor = figure_layout.anchor_of(obj, self.figure_registry) if number else ""
+                    if anchor:
+                        self._html_anchors[number] = anchor
+                    id_attr = f' id="{anchor}"' if anchor else ""
                     parts.append(
-                        f'<figure class="report-figure">'
+                        f'<figure class="report-figure"{id_attr}>'
                         f'<div class="figure-title">{text(self._next_figure_heading(obj))}</div>'
                         f'<img src="data:image/{mime};base64,{data}" '
                         f'alt="{_html.escape(obj.alt_text or obj.title or "")}">'

@@ -511,6 +511,7 @@ Rate relevance from 0 (not relevant) to 1 (highly relevant)."""
         section_description: str,
         extracted_contents: List[ExtractedContent],
         requirements: str = "",
+        figure_brief: str = "",
     ) -> Dict[str, Any]:
         """
         Synthesize multiple extracted contents into section content.
@@ -520,6 +521,9 @@ Rate relevance from 0 (not relevant) to 1 (highly relevant)."""
             section_description: Description of what the section should cover
             extracted_contents: List of extracted content from sources
             requirements: Original research requirements
+            figure_brief: The figures chosen for this section before it is
+                written (number, title, what each shows, its values). Empty
+                = the prompt is exactly the one without figures.
 
         Returns:
             Dictionary with synthesized content and metadata
@@ -547,6 +551,7 @@ Key Points:
         length_rule = self._length_rule()
         if length_rule:
             length_rule = ("7. " if self.language == "ja" else "6. ") + length_rule + "\n"
+        figure_block = self._figure_block(figure_brief)
 
         if self.language == "ja":
             # Japanese: write prose directly (no JSON wrapping), metadata after a delimiter
@@ -558,7 +563,7 @@ Key Points:
 
 【情報源】
 {sources_text}
-
+{figure_block}
 {JA_STYLE_GUIDE}
 
 【執筆ルール】
@@ -581,7 +586,7 @@ Research Requirements: {requirements if requirements else "Comprehensive analysi
 
 Available Sources:
 {sources_text}
-
+{figure_block}
 Write in {self.language}.
 
 Synthesize the information from these sources into well-written section content using continuous prose paragraphs. Avoid bullet points except for comparisons, specifications, or steps where enumeration is inherently appropriate.
@@ -654,6 +659,7 @@ After the body, output this delimiter followed by metadata:
         section_description: str,
         extracted_contents: List[ExtractedContent],
         requirements: str = "",
+        figure_brief: str = "",
     ) -> Dict[str, Any]:
         """
         Enhanced multi-pass content synthesis for better report quality.
@@ -668,6 +674,9 @@ After the body, output this delimiter followed by metadata:
             section_description: Description of what the section should cover
             extracted_contents: List of extracted content from sources
             requirements: Original research requirements
+            figure_brief: The section's figures (see
+                synthesize_section_content); given to the integration
+                pass, which writes the final body
 
         Returns:
             Dictionary with synthesized content and metadata
@@ -699,6 +708,11 @@ Key Points: {', '.join(ec.key_points[:3]) if ec.key_points else 'N/A'}
 
         if not outline:
             print(f"[WARNING] Outline generation failed, falling back to basic synthesis")
+            if figure_brief:
+                return self.synthesize_section_content(
+                    section_title, section_description, extracted_contents, requirements,
+                    figure_brief=figure_brief,
+                )
             return self.synthesize_section_content(
                 section_title, section_description, extracted_contents, requirements
             )
@@ -734,9 +748,10 @@ Key Points: {', '.join(ec.key_points[:3]) if ec.key_points else 'N/A'}
 
         # Phase 3: Integrate all content
         print(f"[DEBUG] Phase 3: Integrating {len(detailed_sections)} sections")
+        integrate_kw = {"figure_brief": figure_brief} if figure_brief else {}
         final_content, section_summary = self._integrate_content(
             section_title, section_description, detailed_sections, lang_instruction,
-            include_summary=True,
+            include_summary=True, **integrate_kw,
         )
 
         # Collect source references
@@ -863,6 +878,47 @@ Output JSON only:"""
 
     # smallest per-point request under an explicit budget
     MIN_POINT_CHARS = 120
+
+    # heading of the figure block of a writer prompt (figure first)
+    FIGURE_BLOCK_HEADING_JA = "【この章の図】"
+    FIGURE_BLOCK_HEADING_EN = "Figures of this section:"
+    # shortest paragraph that counts as the explanation of a figure
+    FIGURE_PARAGRAPH_MIN_CHARS = 150
+
+    def _figure_block(self, figure_brief: str, integrating: bool = False) -> str:
+        """The part of a writer prompt about the section's figures: the
+        brief (which figures, what each shows, its values) and the rule.
+        Empty brief = "" (the prompt is unchanged). ``integrating``: the
+        integration pass, whose other rules forbid adding anything."""
+        brief = (figure_brief or "").strip()
+        if not brief:
+            return ""
+        n = self.FIGURE_PARAGRAPH_MIN_CHARS
+        if self.language == "ja":
+            heading = self.FIGURE_BLOCK_HEADING_JA
+            lines = [
+                f"- 上に挙げた図それぞれについて、図番号（図N）を名指しして、その図が示す内容を説明する段落を1つ書く（1段落{n}字以上）。",
+                "- その段落で使う数値は、その図について挙げた値だけにする。挙げていない値を作らない。",
+                "- 上に挙げていない図には言及しない（新しい図番号を作らない）。",
+            ]
+            if integrating:
+                lines.append("- 図の段落は、挙げた値を使って書き加えてよい（下の統合ルール4の例外）。")
+            rule = "【図のルール】\n" + "\n".join(lines)
+        else:
+            heading = self.FIGURE_BLOCK_HEADING_EN
+            lines = [
+                f"- For every figure listed above, write one paragraph of at least {n} characters "
+                "that names the figure by its number (図N) and explains what it shows.",
+                "- In that paragraph use only the values listed for that figure. Do not invent values.",
+                "- Do not mention any figure that is not listed above (no new figure numbers).",
+            ]
+            if integrating:
+                lines.append("- The figure paragraphs may be added from the listed values "
+                             "(an exception to requirement 4 below).")
+            rule = "Figure rules:\n" + "\n".join(lines)
+        if heading not in brief:
+            brief = f"{heading}\n{brief}"
+        return f"\n{brief}\n\n{rule}\n"
 
     @contextmanager
     def section_target(self, chars: Optional[int]):
@@ -1015,8 +1071,11 @@ Write the content directly (no JSON):"""
         detailed_sections: List[Dict[str, str]],
         lang_instruction: str,
         include_summary: bool = False,
+        figure_brief: str = "",
     ) -> str:
-        """Integrate multiple content sections into cohesive text."""
+        """Integrate multiple content sections into cohesive text
+        (``figure_brief``: the section's figures; empty = the prompt is
+        exactly the one without figures)."""
         sections_text = "\n\n".join(
             f"### {s['title']}\n{s['content']}"
             for s in detailed_sections
@@ -1024,6 +1083,7 @@ Write the content directly (no JSON):"""
         length_rule = self._length_rule()
         if length_rule:
             length_rule = ("6. " if self.language == "ja" else "7. ") + length_rule + "\n"
+        figure_block = self._figure_block(figure_brief, integrating=True)
 
         if self.language == "ja":
             prompt = f"""以下は同じセクション「{section_title}」のために書かれた下書きの断片です。これらを、一人の書き手が最初から書き下ろしたような、一貫した流れを持つ本文に統合してください。
@@ -1032,7 +1092,7 @@ Write the content directly (no JSON):"""
 
 【下書き断片】
 {sections_text}
-
+{figure_block}
 {JA_STYLE_GUIDE}
 
 【統合ルール】
@@ -1049,7 +1109,7 @@ Description: {section_description}
 
 Content parts to integrate:
 {sections_text}
-
+{figure_block}
 {lang_instruction}
 
 Rewrite these draft fragments into one cohesive section that reads as if

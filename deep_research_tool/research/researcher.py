@@ -100,10 +100,15 @@ class ResearchSession:
     checkpoints: List[Dict[str, Any]] = field(default_factory=list)
     # artifacts that were ACTUALLY written at the last checkpoint
     saved_artifacts: Dict[str, str] = field(default_factory=dict)
+    # figure first (research every chapter, then write every chapter):
+    # chapters whose RESEARCH finished and whose body is not written yet.
+    # Their section_contents entry has the collected sources and an empty
+    # content; a resumed run writes them without researching them again.
+    researched_sections: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
-        return {
+        data = {
             "session_id": self.session_id,
             "query": self.query,
             "requirements": self.requirements,
@@ -122,6 +127,11 @@ class ResearchSession:
             "checkpoints": list(self.checkpoints),
             "saved_artifacts": dict(self.saved_artifacts),
         }
+        if self.researched_sections:
+            # only a two-phase run has the key (other sessions are saved
+            # exactly as before)
+            data["researched_sections"] = list(self.researched_sections)
+        return data
 
     def save(self, filepath: Path) -> None:
         """Save session to file ATOMICALLY (temp file + rename).
@@ -170,6 +180,7 @@ class ResearchSession:
         session.run_config = dict(data.get("run_config", {}) or {})
         session.checkpoints = list(data.get("checkpoints", []) or [])
         session.saved_artifacts = dict(data.get("saved_artifacts", {}) or {})
+        session.researched_sections = list(data.get("researched_sections", []) or [])
 
         return session
 
@@ -184,6 +195,12 @@ class ResearchSession:
         data = self.section_contents.get(section_id) or {}
         return bool((data.get("content") or "").strip()) and \
             not self.completed_sections
+
+    def is_section_researched(self, section_id: str) -> bool:
+        """True when the section's research finished in a two-phase run
+        and its collected sources are stored (written or not)."""
+        return section_id in self.researched_sections and \
+            isinstance(self.section_contents.get(section_id), dict)
 
 
 class _ImozuruSearch:
@@ -286,6 +303,7 @@ class Researcher:
         extraction_max_tokens: int = None,
         extraction_max_chunks: int = None,
         scale=None,
+        figure_first=None,
     ):
         """
         Initialize Researcher.
@@ -355,6 +373,12 @@ class Researcher:
                 None to keep the generated one.
             scale: report_scale.ScaleBudget of a neutral / saving run
                 (None = full: the classic loop, unchanged)
+            figure_first: the figure-first coordinator (an object with
+                prepare / pick / assign_numbers / brief / after_write /
+                summary_inputs). None = every chapter is researched and
+                written in one go, exactly as before. With one, every
+                chapter is researched first, the figures are planned,
+                and then every chapter is written with its figures.
         """
         self.llm = llm_client
         self.planning_llm = planning_llm or llm_client
@@ -427,6 +451,27 @@ class Researcher:
         self.refresh_fetched = bool(refresh_fetched)
         # sections to skip when resuming (already completed earlier)
         self._resume_skip: set = set()
+        # figure first (None = the one-phase loop). See set_figure_first.
+        self.figure_first = figure_first
+        # the report's claims ledger (claims_ledger.ClaimsLedger), built
+        # after the research phase of a two-phase run. A ledger set here
+        # BEFORE resume_research is used as it is (never recomputed).
+        self.claims_ledger = None
+        # two-phase run: True while chapters are researched without being
+        # written; the sources each chapter collected; the chapters this
+        # run writes; the writing targets handed to the coordinator
+        self._research_phase = False
+        self._section_parts: Dict[str, List[ExtractedContent]] = {}
+        self._write_sections: List[str] = []
+        self.figure_targets: Dict[str, int] = {}
+        # why the figure plan was given up (None = it was not)
+        self.figure_first_error: Optional[str] = None
+        # the part of the progress bar the section loop moves in (a
+        # two-phase run gives the research and the writing a part each)
+        self._loop_base, self._loop_span = 10.0, 70.0
+        # sections finished in the current phase (None = the count of
+        # completed sections, as in the one-phase loop)
+        self._phase_done: Optional[int] = None
 
         # Multilingual search settings
         self.multilingual_config = multilingual_config
@@ -605,6 +650,11 @@ class Researcher:
         # sections that already received their originals (once per
         # section: gap-fill rounds never add more)
         self._imozuru_served: set = set()
+
+    def set_figure_first(self, coordinator) -> None:
+        """Attach (or with None detach) the figure-first coordinator
+        before the research starts."""
+        self.figure_first = coordinator
 
     # ------------------------------------------------------------------
     # 芋づる式 (imozuru) pre-pass
@@ -841,6 +891,10 @@ class Researcher:
             research_id=self.session.session_id,
             output_dir=self.output_dir / "evidence",
         )
+        # a new run has no ledger yet (a resumed one may be handed its own)
+        self.claims_ledger = None
+        self._section_parts = {}
+        self.figure_first_error = None
 
         # 指定 URL (fetched now) and reference research are documents too;
         # nothing readable among the named URLs = no run
@@ -1080,9 +1134,14 @@ class Researcher:
                     section.section, count_body_chars(kept.get("content", "") or ""))
             self._report_progress(
                 f"Reusing completed section {section.section}. "
-                f"{section.title}", 10 + (section_idx / total_sections) * 70)
+                f"{section.title}",
+                self._loop_base + (section_idx / total_sections) * self._loop_span)
 
-        if workers > 1:
+        if self.figure_first is not None:
+            # figure first: research every chapter, plan the figures,
+            # then write every chapter with its figures
+            self._conduct_two_phase_loop(sections, queries_for, workers, _reuse)
+        elif workers > 1:
             print(f"[DEBUG] Researching up to {workers} sections concurrently")
             self._run_sections_parallel(sections, queries_for, workers, _reuse)
         else:
@@ -1168,9 +1227,11 @@ class Researcher:
         # sequential: the section index places the bar; concurrent: only
         # COMPLETED sections move it (several sections start at once)
         if self._sections_running:
-            base = 10 + (len(self.session.completed_sections) / total_sections) * 70
+            done = (len(self.session.completed_sections) if self._phase_done is None
+                    else self._phase_done)
+            base = self._loop_base + (done / total_sections) * self._loop_span
         else:
-            base = 10 + (section_idx / total_sections) * 70
+            base = self._loop_base + (section_idx / total_sections) * self._loop_span
         self._report_progress(
             f"Researching: {section.section}. {section.title}", base)
         section.status = "in_progress"
@@ -1308,6 +1369,343 @@ class Researcher:
                               f"{section.section} failed: {e}")
             raise failure
 
+    # ------------------------------------------------------------------
+    # figure first: research every chapter, then write every chapter
+    # ------------------------------------------------------------------
+
+    # where the two phases sit on the loop's 10–80 part of the bar:
+    # research 10–55, figure planning 55–57, writing 57–80
+    _RESEARCH_PHASE_BAR = (10.0, 45.0)
+    _FIGURE_PLAN_BAR = 55.0
+    _WRITE_PHASE_BAR = (57.0, 23.0)
+
+    def _conduct_two_phase_loop(self, sections, queries_for, workers, reuse) -> None:
+        """The section loop of a figure-first run.
+
+        1. research phase: every chapter is crawled, extracted, scored
+           and gap-filled; its sources are stored (checkpoint
+           "section_researched"), nothing is written
+        2. ``_after_research``: ledger, budget shares, the coordinator's
+           prepare / pick / assign_numbers
+        3. write phase: every chapter is written with its figure brief
+           (checkpoint "section_completed", as in the one-phase loop)
+
+        A resumed run reuses completed chapters verbatim and researched
+        chapters from their stored sources. Cancel and the scale's time
+        budget are checked between the steps.
+        """
+        total = len(sections)
+        session = self.session
+        self._section_parts = {}
+        to_research, to_write = [], []
+        try:
+            # ---- 1. research ------------------------------------------------
+            self._loop_base, self._loop_span = self._RESEARCH_PHASE_BAR
+            for idx, section in enumerate(sections):
+                sid = section.section
+                record = session.section_contents.get(sid) or {}
+                if sid in self._resume_skip:
+                    # written by the run this one resumes: kept verbatim;
+                    # its stored sources still count for the ledger
+                    reuse(section, idx)
+                    self._section_parts[sid] = self._parts_from_record(record)
+                elif session.is_section_researched(sid):
+                    # researched by the run this one resumes: only written
+                    self._section_parts[sid] = self._parts_from_record(record)
+                    to_write.append((idx, section))
+                    self._report_progress(
+                        f"Reusing researched section {sid}. {section.title}",
+                        self._loop_base + (idx / total) * self._loop_span)
+                else:
+                    to_research.append((idx, section))
+                    to_write.append((idx, section))
+
+            def _research(idx, section):
+                with llm_stage("extraction"):
+                    self._run_section(section, queries_for[section.section], idx, total)
+
+            self._research_phase = True
+            try:
+                self._run_phase(to_research, workers, _research,
+                                self._mark_researched, "Researched", total,
+                                done=total - len(to_research))
+            finally:
+                self._research_phase = False
+
+            # ---- 2. ledger, shares, figures --------------------------------
+            self._write_sections = [s.section for _i, s in to_write]
+            self._report_progress("Planning figures...", self._FIGURE_PLAN_BAR)
+            self.current_activity = {"phase": "figures"}
+            parts_by_section = {s.section: self._section_parts.get(s.section, [])
+                                for s in sections}
+            self._after_research(parts_by_section)
+
+            # ---- 3. writing -------------------------------------------------
+            self._loop_base, self._loop_span = self._WRITE_PHASE_BAR
+
+            def _write(idx, section):
+                with llm_stage("writing"):
+                    self._write_researched(section, idx, total)
+
+            self._run_phase(to_write, workers, _write, self._complete_section,
+                            "Completed", total, done=total - len(to_write))
+        finally:
+            self._research_phase = False
+            self._phase_done = None
+            self._loop_base, self._loop_span = 10.0, 70.0
+
+    def _run_phase(self, pending, workers, work, finish, label, total, done=0) -> None:
+        """Run ``work(idx, section)`` for every pending chapter of one
+        phase, ``workers`` at a time, and ``finish(section)`` (the
+        checkpoint) on this thread as each one returns. Sequential when
+        ``workers`` is 1. A cancel or an error stops new chapters and
+        propagates once the running ones returned; chapters that
+        finished meanwhile are still checkpointed."""
+        if not pending:
+            return
+        span = self._loop_span / total
+        if workers <= 1 or len(pending) <= 1:
+            self._sections_running = []
+            self._phase_done = None
+            for idx, section in pending:
+                self._section_slice = (self._loop_base + idx / total * self._loop_span, span)
+                # no NEW chapter starts after a cancel was accepted
+                self._check_cancel()
+                work(idx, section)
+                finish(section)
+            return
+
+        from concurrent.futures import as_completed
+        from ..utils.concurrency import ContextThreadPoolExecutor
+
+        self._phase_done = done
+        self._section_slice = (self._loop_base + done / total * self._loop_span, span)
+
+        def _work(idx, section):
+            self._check_cancel()
+            with self._activity_lock:
+                self._sections_running.append(section.section)
+            try:
+                work(idx, section)
+            finally:
+                with self._activity_lock:
+                    if section.section in self._sections_running:
+                        self._sections_running.remove(section.section)
+            return section
+
+        failure: Optional[BaseException] = None
+        finished: set = set()
+        futures: Dict[Any, TableOfContentsItem] = {}
+        with ContextThreadPoolExecutor(
+                max_workers=min(workers, len(pending))) as ex:
+            futures = {ex.submit(_work, idx, s): s for idx, s in pending}
+            try:
+                for fut in as_completed(futures):
+                    section = fut.result()   # re-raises cancel / errors
+                    finish(section)
+                    finished.add(section.section)
+                    done += 1
+                    self._phase_done = done
+                    at = self._loop_base + done / total * self._loop_span
+                    self._section_slice = (at, span)
+                    self._report_progress(
+                        f"{label} section {section.section}. "
+                        f"{section.title} ({done}/{total})", at)
+            except BaseException as e:
+                failure = e
+                for f in futures:
+                    f.cancel()
+        self._phase_done = None
+        if failure is not None:
+            for fut, section in futures.items():
+                if fut.done() and not fut.cancelled() and fut.exception() is None \
+                        and section.section not in finished:
+                    try:
+                        finish(fut.result())
+                    except Exception as e:
+                        print(f"[Research] checkpoint of finished section "
+                              f"{section.section} failed: {e}")
+            raise failure
+
+    def _mark_researched(self, section: TableOfContentsItem) -> None:
+        """Checkpoint after a chapter's research: its sources, the
+        evidence and the stage are on disk before the next one starts."""
+        if section.section not in self.session.researched_sections:
+            self.session.researched_sections.append(section.section)
+        self._checkpoint("section_researched",
+                         f"section {section.section} researched")
+
+    def _store_researched(self, section: TableOfContentsItem,
+                          parts: List[ExtractedContent]) -> None:
+        """Research phase: finish the chapter's research (scoring; under
+        a scale also the gap-fill round) and store its sources instead of
+        writing. The entry has an EMPTY content, so nothing takes the
+        chapter for written."""
+        sid = section.section
+        parts = parts if parts is not None else []
+        if parts:
+            if self.scale is not None:
+                self._scale_prepare_section(section, parts)
+            else:
+                # (without a scale the gap-fill rounds judge the written
+                # text, so they stay with the writing)
+                self._score_importance(section, parts)
+                parts.sort(key=lambda p: (p.importance_score or p.relevance_score),
+                           reverse=True)
+        self._section_parts[sid] = parts
+        from ..report.web_images import order_for_storage
+        self.session.section_contents[sid] = {
+            "title": section.title,
+            "content": "",
+            "summary": "",
+            "confidence": "medium" if parts else "low",
+            "sources": [ec.source_url for ec in parts],
+            "images": order_for_storage(
+                [img for ec in parts for img in ec.images], 12),
+            "gaps": [],
+            "extracted_content": [self._extracted_record(ec) for ec in parts],
+        }
+        section.sources = [ec.source_url for ec in parts]
+        print(f"[DEBUG] Section {sid} researched: {len(parts)} parts stored")
+
+    @staticmethod
+    def _parts_from_record(record: Dict[str, Any]) -> List[ExtractedContent]:
+        """The sources of a chapter as a saved session stores them."""
+        parts = []
+        for ec in (record or {}).get("extracted_content") or []:
+            if not isinstance(ec, dict):
+                continue
+            parts.append(ExtractedContent(
+                source_url=ec.get("url", "") or "",
+                source_title=ec.get("title", "") or "",
+                raw_content=ec.get("raw_content", "") or "",
+                processed_content=ec.get("content", "") or "",
+                key_points=list(ec.get("key_points") or []),
+                images=list(ec.get("images") or []),
+                relevance_score=float(ec.get("relevance_score") or 0.0),
+                importance_score=float(ec.get("importance_score") or 0.0),
+                extraction_notes="restored",
+            ))
+        return parts
+
+    def _coordinator_catalogs(self):
+        """The chapter catalogs, when the coordinator has them
+        (``catalogs``: a {chapter id: catalog} attribute or a method
+        returning one). None when it has none (yet)."""
+        source = getattr(self.figure_first, "catalogs", None)
+        if callable(source):
+            try:
+                source = source()
+            except Exception as e:
+                print(f"[FigureFirst] catalogs unavailable: {e}")
+                source = None
+        return source or None
+
+    def _hand_over_ledger(self) -> None:
+        setter = getattr(self.figure_first, "set_ledger", None)
+        if callable(setter):
+            setter(self.claims_ledger)
+
+    def _after_research(self, parts_by_section: Dict[str, List[ExtractedContent]]) -> None:
+        """Between the two phases (no chapter is being researched or
+        written): build the claims ledger, reweight the chapters' shares
+        of the body budget, fix the writing targets, then let the
+        coordinator plan the figures: prepare -> pick per chapter ->
+        assign_numbers.
+
+        A failure of the figure plan never stops the report: it is
+        reported and the chapters are written without figures."""
+        from ..claims_ledger import build_ledger
+
+        coord = self.figure_first
+        self._check_cancel()
+        built_here = self.claims_ledger is None
+        if built_here:
+            self.claims_ledger = build_ledger(
+                parts_by_section, self.evidence_locker, self._coordinator_catalogs())
+        if self.scale is not None:
+            self.scale.time_exceeded("figure planning")
+            self.scale.reweight_shares(self.claims_ledger.weights())
+        targets: Dict[str, int] = {}
+        for sid in self._write_sections:
+            parts = parts_by_section.get(sid) or []
+            if self.scale is not None:
+                targets[sid] = int(self.scale.set_target(
+                    sid, parts, self.importance_threshold)) if parts else 0
+            else:
+                targets[sid] = int(self.content_extractor._section_size()) if parts else 0
+        self.figure_targets = targets
+        self.figure_first_error = None
+        try:
+            with llm_stage("figures"):
+                self._hand_over_ledger()
+                coord.prepare(self.session, self.evidence_locker, parts_by_section, targets)
+                if built_here and not self.claims_ledger.numeric():
+                    # the catalogs exist only once the coordinator has
+                    # extracted the numbers: the numeric claims are added
+                    # now (statement claims keep their ids; the shares
+                    # stay as they were handed over)
+                    catalogs = self._coordinator_catalogs()
+                    if catalogs:
+                        self.claims_ledger = build_ledger(
+                            parts_by_section, self.evidence_locker, catalogs)
+                        self._hand_over_ledger()
+                for sid in self._write_sections:
+                    self._check_cancel()
+                    if self.scale is not None:
+                        self.scale.time_exceeded(f"figure pick {sid}")
+                    coord.pick(sid)
+                coord.assign_numbers()
+        except RunCancelled:
+            raise
+        except Exception as e:
+            self.figure_first_error = f"{type(e).__name__}: {e}"
+            print(f"[FigureFirst] figure planning failed: {e}")
+            ResearchWarnings.get_instance().add(
+                ResearchWarnings.MEDIUM, "FigureFirst",
+                f"図の事前計画に失敗したため、本文は図の指定なしで執筆しました。Error: {e}")
+        self._checkpoint("figures_planned", "figure plan ready")
+
+    def _figure_brief(self, section_id: str) -> str:
+        if self.figure_first is None or self.figure_first_error:
+            return ""
+        try:
+            return str(self.figure_first.brief(section_id) or "")
+        except Exception as e:
+            print(f"[FigureFirst] no brief for section {section_id}: {e}")
+            return ""
+
+    def _write_researched(self, section: TableOfContentsItem,
+                          section_idx: int, total_sections: int) -> None:
+        """Write phase: one chapter from its stored sources, with its
+        figure brief; the coordinator then checks the text."""
+        sid = section.section
+        self._set_activity(section, section_idx, total_sections, phase="write")
+        if self._sections_running:
+            base = self._loop_base + ((self._phase_done or 0) / total_sections) * self._loop_span
+        else:
+            base = self._loop_base + (section_idx / total_sections) * self._loop_span
+        self._report_progress(f"Writing: {sid}. {section.title}", base)
+        section.status = "in_progress"
+        if self.scale is not None:
+            # (recorded only: the chapter is written all the same)
+            self.scale.time_exceeded(f"writing {sid}")
+        parts = self._section_parts.get(sid) or []
+        self._generate_and_save_section_content(
+            section, parts, figure_brief=self._figure_brief(sid), prepared=True)
+        if self.figure_first_error:
+            return
+        text = (self.session.section_contents.get(sid) or {}).get("content", "") or ""
+        try:
+            demoted = self.figure_first.after_write(sid, text) or []
+            if demoted:
+                print(f"[FigureFirst] Section {sid}: {len(demoted)} figure(s) "
+                      f"without a paragraph moved to the appendix")
+        except RunCancelled:
+            raise
+        except Exception as e:
+            print(f"[FigureFirst] after_write failed for section {sid}: {e}")
+
     def _process_section_with_fast_crawler(
         self,
         section: TableOfContentsItem,
@@ -1334,10 +1732,10 @@ class Researcher:
         # Progress callback for fast crawler
         def fast_progress(msg: str, current: int, total: int):
             # inside this section's slice (never into the next section's)
-            span = 70 / total_sections
+            span = self._loop_span / total_sections
             self._report_progress(
                 f"{section.section}: {msg}",
-                10 + (section_idx / total_sections) * 70
+                self._loop_base + (section_idx / total_sections) * self._loop_span
                 + (current / max(total, 1)) * span * 0.8
             )
 
@@ -1438,10 +1836,10 @@ class Researcher:
         section_content_parts: List[ExtractedContent] = list(extra_parts or [])
 
         def ai_progress(msg: str, current: int, total: int):
-            span = 70 / total_sections
+            span = self._loop_span / total_sections
             self._report_progress(
                 f"{section.section}: {msg}",
-                10 + (section_idx / total_sections) * 70
+                self._loop_base + (section_idx / total_sections) * self._loop_span
                 + (current / max(total, 1)) * span * 0.8
             )
 
@@ -1764,10 +2162,17 @@ class Researcher:
         self,
         section: TableOfContentsItem,
         section_content_parts: List[ExtractedContent],
+        figure_brief: str = "",
+        prepared: bool = False,
     ) -> None:
         """
         Immediately generate and save content for a section.
         This is called right after research for each section completes.
+
+        Two-phase run (figure first): during the research phase the parts
+        are scored and STORED instead of written (_store_researched); the
+        write phase calls this again with ``prepared=True`` (scoring and
+        the scale's gap-fill are done) and the section's ``figure_brief``.
 
         Before synthesis, every collected part is scored for importance
         (relevance to the overall research purpose) and the scores are
@@ -1776,23 +2181,34 @@ class Researcher:
         information and fetch additional sources (revisiting sites is
         allowed when the query differs).
         """
+        if self._research_phase:
+            self._store_researched(section, section_content_parts)
+            return
         print(f"[DEBUG] Generating content for section {section.section}...")
+        # only a section with figures passes the brief on (every other
+        # call is the one made before figure first existed)
+        brief_kw = {"figure_brief": figure_brief} if figure_brief else {}
 
         if section_content_parts:
             scaled = self.scale is not None
-            if scaled:
+            if scaled and prepared:
+                synthesized = self._scale_write_prepared(
+                    section, section_content_parts, **brief_kw)
+            elif scaled:
                 # report scale: quota-based gap-fill BEFORE the one writing
                 # pass, written to min(share, what the evidence supports)
                 synthesized = self._scale_write_section(section, section_content_parts)
             else:
-                self._score_importance(section, section_content_parts)
-                section_content_parts.sort(
-                    key=lambda p: (p.importance_score or p.relevance_score),
-                    reverse=True,
-                )
+                if not prepared:
+                    self._score_importance(section, section_content_parts)
+                    section_content_parts.sort(
+                        key=lambda p: (p.importance_score or p.relevance_score),
+                        reverse=True,
+                    )
 
                 self._set_phase(section, "write")
-                synthesized = self._synthesize_parts(section, section_content_parts)
+                synthesized = self._synthesize_parts(
+                    section, section_content_parts, **brief_kw)
 
             # Gap-fill: re-search when high-importance information is thin
             # (LLM calls of a round count as gap-fill, re-writing included)
@@ -1848,7 +2264,8 @@ class Researcher:
                         key=lambda p: (p.importance_score or p.relevance_score),
                         reverse=True,
                     )
-                    synthesized = self._synthesize_parts(section, section_content_parts)
+                    synthesized = self._synthesize_parts(
+                        section, section_content_parts, **brief_kw)
             finally:
                 # popped on an exception too: the label is sticky
                 pop_llm_stage(gap_stage)
@@ -1876,15 +2293,7 @@ class Researcher:
                     [img for ec in section_content_parts for img in ec.images], 12),
                 "gaps": synthesized.get("information_gaps", []),
                 "extracted_content": [
-                    {
-                        "title": ec.source_title,
-                        "url": ec.source_url,
-                        "content": ec.processed_content,
-                        "raw_content": ec.raw_content,
-                        "key_points": ec.key_points,
-                        "relevance_score": ec.relevance_score,
-                    }
-                    for ec in section_content_parts
+                    self._extracted_record(ec) for ec in section_content_parts
                 ],
             }
 
@@ -1916,6 +2325,23 @@ class Researcher:
             if self.scale is not None:
                 self.scale.set_target(section.section, [])
                 self._scale_record_section(section, placeholder)
+
+    def _extracted_record(self, ec: ExtractedContent) -> Dict[str, Any]:
+        """One source as the session stores it. A two-phase run also
+        keeps the importance and the images, so a resumed run can write
+        the chapter from the stored sources."""
+        record = {
+            "title": ec.source_title,
+            "url": ec.source_url,
+            "content": ec.processed_content,
+            "raw_content": ec.raw_content,
+            "key_points": ec.key_points,
+            "relevance_score": ec.relevance_score,
+        }
+        if self.figure_first is not None:
+            record["importance_score"] = ec.importance_score
+            record["images"] = list(ec.images or [])
+        return record
 
     def _collect_local_parts(
         self,
@@ -2066,10 +2492,16 @@ class Researcher:
         section: TableOfContentsItem,
         section_content_parts: List[ExtractedContent],
         single_pass: bool = False,
+        figure_brief: str = "",
     ) -> Dict[str, Any]:
         """Run the configured synthesis mode over the collected parts
-        (``single_pass``: one writer call whatever the mode)."""
+        (``single_pass``: one writer call whatever the mode;
+        ``figure_brief``: the section's figures, figure first only)."""
         with llm_stage("writing"):
+            if figure_brief:
+                return self.timings.call('synthesis', self._synthesize_parts_impl,
+                                         section, section_content_parts, single_pass,
+                                         figure_brief)
             return self.timings.call('synthesis', self._synthesize_parts_impl,
                                      section, section_content_parts, single_pass)
 
@@ -2122,6 +2554,13 @@ class Researcher:
         """Score, gap-fill when the section is under half its quota (one
         round, never after the time budget), then write ONCE to
         min(the section's share, what its evidence supports)."""
+        self._scale_prepare_section(section, parts)
+        return self._scale_write_prepared(section, parts)
+
+    def _scale_prepare_section(self, section: TableOfContentsItem,
+                               parts: List[ExtractedContent]) -> None:
+        """The research half: the single crawl step of one-pass crawl
+        modes, importance scoring, and the one gap-fill round."""
         sid = section.section
         rec = self.scale.section(sid)
         if rec is not None and rec.crawl_steps == 0:
@@ -2156,6 +2595,14 @@ class Researcher:
                     parts.extend(fresh)
                     score()
 
+    def _scale_write_prepared(self, section: TableOfContentsItem,
+                              parts: List[ExtractedContent],
+                              figure_brief: str = "") -> Dict[str, Any]:
+        """The writing half: fix the target from the evidence (and the
+        section's share, which a figure-first run has reweighted by now)
+        and write once."""
+        sid = section.section
+        rec = self.scale.section(sid)
         target = self.scale.set_target(sid, parts, self.importance_threshold)
         print(f"[Scale] Section {sid}: {rec.distinct_evidence if rec else '?'} distinct "
               f"evidence -> target {target:,} chars")
@@ -2167,9 +2614,11 @@ class Researcher:
                     "confidence_level": "low", "no_evidence": True,
                     "information_gaps": [f"All content for section '{section.title}'"]}
         self._set_phase(section, "write")
+        brief_kw = {"figure_brief": figure_brief} if figure_brief else {}
         with self.content_extractor.section_target(target):
             return self._synthesize_parts(
-                section, parts, single_pass=bool(rec is not None and rec.minimal_pass))
+                section, parts, single_pass=bool(rec is not None and rec.minimal_pass),
+                **brief_kw)
 
     def _scale_record_section(self, section: TableOfContentsItem, content: str) -> None:
         """Record the written size and, for a section cut by time or thin
@@ -2181,7 +2630,11 @@ class Researcher:
             ResearchWarnings.get_instance().add(
                 ResearchWarnings.MEDIUM, "ReportScale", note)
 
-    def _synthesize_parts_impl(self, section, section_content_parts, single_pass=False):
+    def _synthesize_parts_impl(self, section, section_content_parts, single_pass=False,
+                               figure_brief=""):
+        # the brief is passed only when there is one: without figures the
+        # writer is called exactly as before
+        brief_kw = {"figure_brief": figure_brief} if figure_brief else {}
         if self.use_enhanced_synthesis and not single_pass:
             print(f"[DEBUG] Using enhanced multi-pass synthesis")
             return self.content_extractor.synthesize_section_content_enhanced(
@@ -2189,12 +2642,14 @@ class Researcher:
                 section_description=section.description,
                 extracted_contents=section_content_parts,
                 requirements=self.session.requirements,
+                **brief_kw,
             )
         return self.content_extractor.synthesize_section_content(
             section_title=section.title,
             section_description=section.description,
             extracted_contents=section_content_parts,
             requirements=self.session.requirements,
+            **brief_kw,
         )
 
     def _needs_gap_fill(
@@ -2602,22 +3057,32 @@ Return JSON:
                 f"Summary: {content.get('summary', '')[:200]}"
             )
 
+        # figure first: the summary call also picks the key numbers and
+        # the key figure BY ID (the program writes values and sources).
+        # Without candidates the three pieces are empty and the prompt is
+        # exactly the one before.
+        key_numbers, key_figures = self._summary_candidates()
+        key_block, key_rule, key_json = self._summary_key_prompt(key_numbers, key_figures)
+        # a figure-first run always stores key_numbers / key_figure_id
+        # (empty when there was nothing to choose from)
+        keyed = self.figure_first is not None or self.claims_ledger is not None
+
         if self.language == "ja":
             summary_prompt = f"""【調査テーマ】{self.session.query}
 【調査要件】{self.session.requirements}
 
 【各セクションの要約】
 {chr(10).join(sections_summary)}
-
+{key_block}
 上記をもとに、報告書の冒頭に置くエグゼクティブサマリーを作成してください。
 
 要件:
 - executive_summary は600〜900字程度。常体（である調）の自然な日本語で、翻訳調を避け、段落として流れるように書く（箇条書きにしない）。文末表現が単調に繰り返されないよう変化をつける。
 - 全セクションを横断する主要な発見 → 結論 → 今後の調査課題、の順で論じる。
 - key_findings は本文と重複してよいが、各項目は体言止めか短文で簡潔に。
-
+{key_rule}
 JSONで出力:
-{{"executive_summary": "...", "key_findings": ["..."], "recommendations": ["..."], "overall_confidence": "high/medium/low"}}
+{{"executive_summary": "...", "key_findings": ["..."], "recommendations": ["..."], "overall_confidence": "high/medium/low"{key_json}}}
 
 JSONのみを出力:"""
         else:
@@ -2625,7 +3090,7 @@ JSONのみを出力:"""
 
 Section Summaries:
 {chr(10).join(sections_summary)}
-
+{key_block}
 Requirements: {self.session.requirements}
 
 Write in {self.language}.
@@ -2636,9 +3101,9 @@ Include:
 2. Main conclusions
 3. Recommendations for further research
 4. Confidence level assessment
-
+{key_rule}
 Return as JSON:
-{{"executive_summary": "...", "key_findings": [...], "recommendations": [...], "overall_confidence": "high/medium/low"}}"""
+{{"executive_summary": "...", "key_findings": [...], "recommendations": [...], "overall_confidence": "high/medium/low"{key_json}}}"""
 
         with llm_stage("summary"):
             response = self.writing_llm.generate(summary_prompt)
@@ -2646,6 +3111,8 @@ Return as JSON:
         try:
             synthesis = extract_json_from_response(response.content)
             self.session.section_contents["_executive_summary"] = synthesis
+            if keyed:
+                self._resolve_summary_keys(synthesis, key_numbers, key_figures)
         except (json.JSONDecodeError, ValueError) as _sum_err:
             ResearchWarnings.get_instance().add(
                 ResearchWarnings.HIGH,
@@ -2660,6 +3127,122 @@ Return as JSON:
                 "recommendations": [],
                 "overall_confidence": "low",
             }
+            if keyed:
+                self._resolve_summary_keys(
+                    self.session.section_contents["_executive_summary"],
+                    key_numbers, key_figures)
+
+    # how many key numbers the summary shows, and how many are offered
+    SUMMARY_KEY_NUMBERS_MIN = 3
+    SUMMARY_KEY_NUMBERS_MAX = 5
+    SUMMARY_KEY_NUMBER_CANDIDATES = 8
+
+    def _summary_candidates(self):
+        """(key number candidates, figure candidates) of a figure-first
+        run: up to 8 numbers of the claims ledger, most important first,
+        and the figures the coordinator chose, each with an id. Both
+        empty without a coordinator and a ledger."""
+        if self.figure_first is None and self.claims_ledger is None:
+            return [], []
+        inputs: Dict[str, Any] = {}
+        if self.figure_first is not None and not self.figure_first_error:
+            try:
+                inputs = dict(self.figure_first.summary_inputs() or {})
+            except Exception as e:
+                print(f"[FigureFirst] summary inputs unavailable: {e}")
+        numbers: List[Dict[str, Any]] = []
+        if self.claims_ledger is not None:
+            try:
+                numbers = list(self.claims_ledger.key_numbers(
+                    self.SUMMARY_KEY_NUMBER_CANDIDATES))
+            except Exception as e:
+                print(f"[FigureFirst] key numbers unavailable: {e}")
+        if not numbers:
+            # a coordinator may offer its own list (same fields)
+            numbers = [dict(n) for n in inputs.get("key_numbers") or []
+                       if isinstance(n, dict)][:self.SUMMARY_KEY_NUMBER_CANDIDATES]
+        numbers = [n for n in numbers if n.get("id")]
+        figures = [dict(f) for f in inputs.get("figures") or []
+                   if isinstance(f, dict) and f.get("id")]
+        return numbers, figures
+
+    def _summary_key_prompt(self, numbers, figures):
+        """(candidate block, rule line, JSON keys) added to the summary
+        prompt; three empty strings when there is nothing to choose."""
+        if not numbers and not figures:
+            return "", "", ""
+        ja = self.language == "ja"
+        lines: List[str] = []
+        if numbers:
+            lines.append("【主要な数値の候補】" if ja else "Key number candidates:")
+            for n in numbers:
+                shown = n.get("text") or " ".join(
+                    str(x) for x in (n.get("label"), n.get("value"), n.get("unit")) if x not in (None, ""))
+                source = n.get("source") or n.get("source_url") or ""
+                tail = (f"（出典: {source}）" if ja else f" (source: {source})") if source else ""
+                lines.append(f"- {n['id']}: {shown}{tail}")
+        if figures:
+            lines.append("【図の候補】" if ja else "Figure candidates:")
+            for f in figures:
+                number = f.get("number")
+                head = (f"図{number} " if number else "")
+                title = str(f.get("title") or f.get("shows") or "")
+                lines.append(f"- {f['id']}: {head}{title}".rstrip())
+        block = "\n" + "\n".join(lines) + "\n"
+        lo, hi = self.SUMMARY_KEY_NUMBERS_MIN, self.SUMMARY_KEY_NUMBERS_MAX
+        rules, keys = [], ""
+        if numbers:
+            rules.append(
+                f"- key_number_ids には、上の数値の候補から要約の要点となるものを{lo}〜{hi}個、IDで選ぶ"
+                f"（値や出典は書き写さない。候補にないIDは書かない）。" if ja else
+                f"5. key_number_ids: choose {lo}-{hi} of the key number candidates above BY ID "
+                f"(do not copy values or sources; no id that is not listed).")
+            keys += ', "key_number_ids": ["..."]'
+        if figures:
+            rules.append(
+                "- key_figure_id には、上の図の候補から要約に最もふさわしい図を1つ、IDで選ぶ"
+                "（候補にないIDは書かない）。" if ja else
+                "6. key_figure_id: choose the ONE figure candidate above that fits the summary "
+                "best, BY ID (no id that is not listed).")
+            keys += ', "key_figure_id": "..."'
+        return block, "\n".join(rules) + "\n", keys
+
+    def _resolve_summary_keys(self, synthesis, numbers, figures) -> None:
+        """Turn the reply's ids into the stored result: ``key_numbers``
+        (value, unit, label, source — written by the program) and
+        ``key_figure_id``. Unknown ids are dropped; too few numbers are
+        filled up by importance (the candidates' order)."""
+        if not isinstance(synthesis, dict):
+            return
+        by_id = {str(n["id"]): n for n in numbers}
+        picked: List[str] = []
+        raw = synthesis.pop("key_number_ids", None)
+        for cid in (raw if isinstance(raw, list) else []):
+            cid = str(cid).strip()
+            if cid in by_id and cid not in picked:
+                picked.append(cid)
+        picked = picked[:self.SUMMARY_KEY_NUMBERS_MAX]
+        for n in numbers:
+            if len(picked) >= min(self.SUMMARY_KEY_NUMBERS_MIN, len(by_id)):
+                break
+            if str(n["id"]) not in picked:
+                picked.append(str(n["id"]))
+        synthesis["key_numbers"] = [{
+            "id": cid,
+            "label": by_id[cid].get("label", ""),
+            "value": by_id[cid].get("value"),
+            "unit": by_id[cid].get("unit", ""),
+            "source": by_id[cid].get("source", ""),
+            "source_url": by_id[cid].get("source_url", ""),
+            "text": by_id[cid].get("text", ""),
+        } for cid in picked]
+        figure_ids = [str(f["id"]) for f in figures]
+        chosen = str(synthesis.get("key_figure_id") or "").strip()
+        if chosen not in figure_ids:
+            # no (valid) choice: the best-scored figure, else the first
+            ranked = sorted(figures, key=lambda f: -float(f.get("score") or 0.0))
+            chosen = str(ranked[0]["id"]) if ranked else ""
+        synthesis["key_figure_id"] = chosen or None
 
     def get_session(self) -> Optional[ResearchSession]:
         """Get current research session."""

@@ -212,6 +212,7 @@ class ReportGeneratorV2:
         progress_callback: Callable[[str, int, int], None] = None,
         target_pages: Optional[int] = None,
         target_characters: Optional[int] = None,
+        figure_placement: str = "inline",
     ):
         """
         Initialize ReportGeneratorV2.
@@ -228,9 +229,16 @@ class ReportGeneratorV2:
             progress_callback: Progress callback function
             target_pages: Target page count (approximate, 1 page ≈ 1500 chars ja / 500 words en)
             target_characters: Target character count (overrides target_pages if set)
+            figure_placement: "inline" (default) or "page_top" — numbered figures
+                at the top of pages in the PDF (Word: before the paragraph that
+                refers to them); HTML and Markdown stay inline
         """
         self.llm = llm_client
         self.language = language
+        from .. import figure_layout
+        self.figure_placement = figure_layout.normalize_placement(figure_placement)
+        # what the reader should be told about the layout (run notes)
+        self.layout_notes: List[str] = []
         self._chapter_target_chars = None
         self.writing_style = writing_style
         self.target_audience = target_audience
@@ -1200,6 +1208,7 @@ Output only the polished body (no preamble, no JSON, no code block):"""
         from reportlab.lib.utils import ImageReader
         from reportlab.platypus import (Image as RLImage, KeepTogether, Paragraph,
                                         SimpleDocTemplate, Spacer, Table, TableStyle)
+        from .. import figure_layout
         from ..generator import ReportGenerator, _paragraph
         from ...utils.fonts import register_japanese_font
 
@@ -1228,7 +1237,24 @@ Output only the polished body (no preamble, no JSON, no code block):"""
         caption_style = ParagraphStyle("V2Caption", parent=body_style, fontSize=9, leading=12,
                                        textColor=colors.HexColor("#555555"), spaceBefore=2,
                                        spaceAfter=12)
-        doc = SimpleDocTemplate(str(filepath), pagesize=A4)
+        blocks = self._pdf_blocks(text)
+        # figures at the top of pages: numbered figures only (they carry an
+        # anchor line in the Markdown), never while rebuilding without images
+        page_top = (getattr(self, "figure_placement", "inline") == "page_top"
+                    and not self._pdf_safe_mode
+                    and any(kind == "anchor" for kind, _p in blocks))
+        pdf_layout = figure_layout.pdf_classes() if page_top else None
+        if page_top:
+            top_title_style = ParagraphStyle("V2FigTopTitle", parent=fig_title_style,
+                                             spaceBefore=0, keepWithNext=0)
+            doc = pdf_layout["doc"](
+                str(filepath), pagesize=A4,
+                block_builder=figure_layout.pdf_top_block_builder(
+                    top_title_style, caption_style,
+                    lambda markup, style: _paragraph(Paragraph, markup, style)))
+        else:
+            doc = SimpleDocTemplate(str(filepath), pagesize=A4)
+        appendix_titles = set(figure_layout.APPENDIX_HEADING.values())
 
         def esc(s) -> str:
             return ("" if s is None else str(s)).replace("&", "&amp;").replace(
@@ -1258,29 +1284,58 @@ Output only the polished body (no preamble, no JSON, no code block):"""
                 w, h = w * 8.0 * inch / h, 8.0 * inch
             return RLImage(str(path), width=w, height=h)
 
-        blocks = self._pdf_blocks(text)
         story: list = []
+        pending_anchor = None           # the anchor line of the next figure title
+        in_appendix = False
+        flushed = False
         i = 0
         while i < len(blocks):
             kind, payload = blocks[i]
-            if kind == "image":
+            if kind == "anchor":
+                pending_anchor = payload
+            elif kind == "image":
                 img = None
                 try:
                     img = image(payload[1])
                 except Exception as e:
                     logger.warning(f"[ReportGeneratorV2] image skipped in PDF: {e}")
                 group = []
-                # the figure's title paragraph directly above it
+                # the figure's title paragraph directly above it (a numbered
+                # appendix figure has its 'what it shows' line in between)
                 if story and getattr(story[-1], "_v2_fig_title", False):
                     group.append(story.pop())
-                if img is not None:
-                    group.append(img)
-                    self.pdf_images_embedded += 1
+                elif (len(story) >= 2 and getattr(story[-2], "_v2_fig_anchor", None)
+                      and getattr(story[-1], "_v2_para", False)):
+                    shows = story.pop()
+                    group += [story.pop(), shows]
+                anchored = getattr(group[0], "_v2_fig_anchor", None) if group else None
+                captions = []
                 # its caption lines directly below it
                 while i + 1 < len(blocks) and blocks[i + 1][0] == "caption":
                     i += 1
-                    group.append(_paragraph(Paragraph, "<br/>".join(inline(c) for c in blocks[i][1]),
-                                            caption_style))
+                    captions.append("<br/>".join(inline(c) for c in blocks[i][1]))
+                if page_top and img is not None and anchored and not in_appendix and len(group) == 1:
+                    # queued for the top of a page: a marker goes before the
+                    # paragraph that names the figure
+                    number = int(anchored.split("-")[1])
+                    spec = figure_layout.FigureSpec(
+                        number, group[0]._v2_markup, Path(payload[1].strip()), "<br/>".join(captions))
+                    at = len(story)
+                    for k in range(len(story) - 1, -1, -1):
+                        if getattr(story[k], "_v2_heading", False):
+                            break
+                        if number in getattr(story[k], "_v2_refs", ()):
+                            at = k
+                            break
+                    keep = at > 0 and figure_layout._keeps_with_next(story[at - 1])  # noqa: SLF001
+                    story.insert(at, pdf_layout["mark"]([spec], keep_with_next=keep))
+                    self.pdf_images_embedded += 1
+                    i += 1
+                    continue
+                if img is not None:
+                    group.append(img)
+                    self.pdf_images_embedded += 1
+                group += [_paragraph(Paragraph, c, caption_style) for c in captions]
                 if img is not None:
                     story.append(KeepTogether(group))
                 else:                              # no image (safe mode): the text stays
@@ -1289,10 +1344,24 @@ Output only the polished body (no preamble, no JSON, no code block):"""
                 story.append(_paragraph(Paragraph, inline(payload), title_style))
             elif kind == "heading":
                 level, txt = payload
-                story.append(_paragraph(Paragraph, inline(txt), h_styles[min(max(level, 1), 3)]))
+                if page_top and level <= 1:
+                    in_appendix = txt.strip() in appendix_titles
+                    if not flushed and (in_appendix or re.match(
+                            r"(?i)^(?:参考文献|引用文献|References|用語集|Glossary)\s*$", txt.strip())):
+                        # figures still queued go to the top of a new page,
+                        # before the back matter
+                        story.append(pdf_layout["flush"]())
+                        flushed = True
+                p = _paragraph(Paragraph, inline(txt), h_styles[min(max(level, 1), 3)])
+                p._v2_heading = True
+                story.append(p)
             elif kind == "fig_title":
                 p = _paragraph(Paragraph, f"<b>{inline(payload)}</b>", fig_title_style)
                 p._v2_fig_title = True
+                if pending_anchor:
+                    p._v2_fig_anchor = pending_anchor
+                    p._v2_markup = f"<b>{inline(payload)}</b>"
+                    pending_anchor = None
                 story.append(p)
             elif kind == "table":
                 header, *rows = payload
@@ -1308,12 +1377,19 @@ Output only the polished body (no preamble, no JSON, no code block):"""
                 story.append(_paragraph(Paragraph, "<br/>".join(inline(c) for c in payload),
                                         caption_style))
             else:                                  # para: its lines as written
-                story.append(_paragraph(Paragraph, "<br/>".join(inline(l) for l in payload),
-                                        body_style))
+                p = _paragraph(Paragraph, "<br/>".join(inline(l) for l in payload), body_style)
+                p._v2_para = True
+                if page_top:
+                    p._v2_refs = tuple(figure_layout.refs_in("\n".join(payload)))
+                story.append(p)
             i += 1
         if not story:
             story.append(Paragraph("", body_style))
+        if page_top and not flushed:
+            story.append(pdf_layout["flush"]())
         doc.build(story)
+        if page_top:
+            self.pdf_figures_on_top = int(getattr(doc, "figures_on_top", 0) or 0)
 
     @staticmethod
     def _pdf_blocks(text: str) -> List[Tuple[str, Any]]:
@@ -1326,6 +1402,8 @@ Output only the polished body (no preamble, no JSON, no code block):"""
         para: List[str] = []
         table: List[List[str]] = []
         fig_title_re = re.compile(r"^\*\*((?:図\d+|Figure \d+\.?)(?:[\s　].*)?)\*\*$")
+        # '<a id="fig-N"></a>': the anchor line above a numbered figure
+        anchor_re = re.compile(r'^<a id="(fig-\d+)"></a>$')
 
         def flush_para():
             if para:
@@ -1353,6 +1431,10 @@ Output only the polished body (no preamble, no JSON, no code block):"""
                 # (an HTML comment — '<!-- Chart not found: … -->' — is not text)
                 flush_para()
                 prev_blank = prev_blank or not s
+                continue
+            if anchor_re.match(s):
+                flush_para()
+                blocks.append(("anchor", anchor_re.match(s).group(1)))
                 continue
             after_blank, prev_blank = prev_blank, False
             m = re.match(r"^(#{1,6})\s+(.*)$", s)
@@ -1445,6 +1527,17 @@ Output only the polished body (no preamble, no JSON, no code block):"""
         # Layer 1: Pre-sanitize the entire markdown content
         markdown_content = _sanitize_for_xml(markdown_content)
 
+        # numbered figures (anchor lines in the Markdown), page_top: Word
+        # cannot pin a figure to the top of a page, so each figure goes
+        # right before the paragraph that refers to it — and the run says so
+        from .. import figure_layout
+        if getattr(self, "figure_placement", "inline") == "page_top" and re.search(
+                r'(?m)^<a id="fig-\d+"></a>\s*$', markdown_content):
+            markdown_content = figure_layout.markdown_figures_before_refs(markdown_content)
+            note = figure_layout.word_page_top_note(self.language)
+            if note not in self.layout_notes:
+                self.layout_notes.append(note)
+
         doc = Document()
         lines = markdown_content.split("\n")
         i = 0
@@ -1453,8 +1546,8 @@ Output only the polished body (no preamble, no JSON, no code block):"""
             line = lines[i]
             stripped = line.strip()
 
-            # Empty line
-            if not stripped:
+            # Empty line (or the anchor line of a numbered figure: no text)
+            if not stripped or figure_layout.MD_ANCHOR_RE.match(stripped):
                 i += 1
                 continue
 
@@ -1535,6 +1628,8 @@ Output only the polished body (no preamble, no JSON, no code block):"""
                     break
                 # Check for image reference
                 if re.match(r'!\[([^\]]*)\]\(([^)]+)\)', l):
+                    break
+                if figure_layout.MD_ANCHOR_RE.match(l):
                     break
                 para_lines.append(_sanitize_for_xml(l))
                 i += 1
@@ -1725,11 +1820,18 @@ ul, ol {{ padding-left: 1.5em; }}
     def _markdown_to_html(markdown_text: str) -> str:
         """Simple markdown to HTML conversion."""
         import html as _html
+        from .. import figure_layout
         lines = markdown_text.split("\n")
         html_lines = []
         in_list = False
         list_type = None
         table: list = []                 # pipe-table rows being collected
+        # numbered figures: '<a id="fig-N"></a>' above the title line gives
+        # the title its id; 図N in the text then links to it
+        anchors: Dict[int, str] = {}
+        pending_anchor = None
+        in_figure = False                # inside an anchored figure's block
+        figure_image = False             # … and past its image
 
         def flush_table():
             if not table:
@@ -1763,9 +1865,20 @@ ul, ol {{ padding-left: 1.5em; }}
                 html_lines.append("")
                 continue
 
+            anchor_match = figure_layout.MD_ANCHOR_RE.match(stripped)
+            if anchor_match:
+                if in_list:
+                    html_lines.append(f"</{list_type}>")
+                    in_list = False
+                    list_type = None
+                pending_anchor = anchor_match.group(1)
+                in_figure = figure_image = False
+                continue
+
             # Headings
             heading_match = re.match(r'^(#{1,6})\s+(.*)', stripped)
             if heading_match:
+                in_figure = figure_image = False
                 if in_list:
                     html_lines.append(f"</{list_type}>")
                     in_list = False
@@ -1807,6 +1920,7 @@ ul, ol {{ padding-left: 1.5em; }}
             # An image on its own line (inserted figures and charts)
             img_match = re.match(r'^!\[(.*)\]\((.+)\)$', stripped)
             if img_match:
+                figure_image = in_figure
                 html_lines.append(
                     f'<figure><img src="{_html.escape(img_match.group(2).strip())}" '
                     f'alt="{_html.escape(img_match.group(1))}" style="max-width:100%"></figure>')
@@ -1814,10 +1928,24 @@ ul, ol {{ padding-left: 1.5em; }}
             # Apply inline formatting
             formatted = re.sub(r'\*\*([^*]+)\*\*', r'<strong>\1</strong>', stripped)
             formatted = re.sub(r'\*([^*]+)\*', r'<em>\1</em>', formatted)
+            if pending_anchor:
+                # the title line of a numbered figure
+                anchors[int(pending_anchor.split("-")[1])] = pending_anchor
+                html_lines.append(f'<p id="{pending_anchor}" class="figure-title">{formatted}</p>')
+                pending_anchor = None
+                in_figure, figure_image = True, False
+                continue
+            if in_figure and stripped.startswith("*") and stripped.endswith("*") \
+                    and not stripped.startswith("**"):
+                html_lines.append(f'<p class="figure-caption">{formatted}</p>')
+                continue
+            if figure_image:
+                in_figure = figure_image = False
             html_lines.append(f"<p>{formatted}</p>")
 
         flush_table()
         if in_list:
             html_lines.append(f"</{list_type}>")
 
-        return "\n".join(html_lines)
+        page = "\n".join(html_lines)
+        return figure_layout.link_refs_html(page, anchors) if anchors else page
