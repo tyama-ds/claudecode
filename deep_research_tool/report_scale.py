@@ -22,6 +22,7 @@ engine ``ScaleSettings.from_config`` resolves to ``full``.
 import math
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
@@ -64,7 +65,8 @@ STOP_QUOTA = "quota"
 STOP_SATURATED = "saturated"
 STOP_TIME = "time"
 STOP_EXHAUSTED = "exhausted"
-STOP_REASONS = (STOP_QUOTA, STOP_SATURATED, STOP_TIME, STOP_EXHAUSTED)
+STOP_REUSED = "reused"                 # kept from an earlier run, not researched
+STOP_REASONS = (STOP_QUOTA, STOP_SATURATED, STOP_TIME, STOP_EXHAUSTED, STOP_REUSED)
 
 # stage labels of the LLM call counts in the budget file
 LLM_STAGES = ("plan", "extraction", "scoring", "writing", "gap_fill",
@@ -72,7 +74,15 @@ LLM_STAGES = ("plan", "extraction", "scoring", "writing", "gap_fill",
 
 SCALE_LABELS_JA = {"full": "フル", "neutral": "ニュートラル", "timesaver": "時間節約"}
 STOP_LABELS_JA = {STOP_QUOTA: "必要な根拠数に到達", STOP_SATURATED: "新しい根拠が出なくなった",
-                  STOP_TIME: "時間の目安を超えた", STOP_EXHAUSTED: "調査回数を使い切った"}
+                  STOP_TIME: "時間の目安を超えた", STOP_EXHAUSTED: "調査回数を使い切った",
+                  STOP_REUSED: "前回の調査の章をそのまま使用"}
+
+
+def no_evidence_text(language: str = "ja") -> str:
+    """The whole text of a section whose research found no evidence."""
+    if str(language or "ja").lower().startswith("ja"):
+        return "この章については、根拠となる情報が見つかりませんでした。"
+    return "No supporting evidence was found for this section."
 
 
 def normalize_scale(value) -> str:
@@ -129,7 +139,12 @@ class ScaleSettings:
 
     def writing_target(self, share_chars: int, distinct_evidence: int) -> int:
         """min(the section's share, what its evidence supports) — never
-        padded; at least a short paragraph when there is any evidence."""
+        padded. With any evidence at all: at least a short paragraph
+        (MIN_SECTION_TARGET_CHARS). With NO evidence: 0 — nothing is
+        written by the LLM; the section is the one-line statement of
+        ``no_evidence_text``."""
+        if int(distinct_evidence) <= 0:
+            return 0
         target = min(int(share_chars), self.supported_chars(distinct_evidence))
         return max(min(MIN_SECTION_TARGET_CHARS, int(share_chars)), target)
 
@@ -162,13 +177,18 @@ def apply_report_scale(config) -> ScaleSettings:
     ``full`` (and any external engine) changes nothing. Otherwise the
     existing knobs are only ever TIGHTENED (a smaller value the user set
     is kept). The values it replaces are remembered on the config and put
-    back by the next call, so calling it twice — or after the scale
-    changed — gives the same result as calling it once.
+    back by the next call (unless the setting was changed in between), so
+    calling it twice — or after the scale changed — gives the same result
+    as calling it once.
     """
     # what an earlier call tightened is put back first, so the scale of a
     # config may change (a re-research inherits its original's scale)
-    for (part, name), value in (getattr(config, "_scale_saved", None) or {}).items():
-        setattr(getattr(config, part), name, value)
+    # — only where the value is still the one the scale set: a setting the
+    # user changed afterwards is theirs and stays
+    for (part, name), (old, set_to) in (getattr(config, "_scale_saved", None) or {}).items():
+        target = getattr(config, part)
+        if getattr(target, name) == set_to:
+            setattr(target, name, old)
     config._scale_saved = {}
     settings = ScaleSettings.from_config(config)
     if not settings.active:
@@ -177,7 +197,7 @@ def apply_report_scale(config) -> ScaleSettings:
 
     def tighten(part: str, name: str, value) -> None:
         target = getattr(config, part)
-        config._scale_saved[(part, name)] = getattr(target, name)
+        config._scale_saved[(part, name)] = (getattr(target, name), value)
         setattr(target, name, value)
 
     # the body may not pass 1.2 x the budget, whatever a later stage does
@@ -248,9 +268,14 @@ class SectionBudget:
         self.gap_fill = False
         self.minimal_pass = False        # started after the time budget
         self.crawl_steps = 0
+        # kept from an earlier run (resume / revision): not researched in
+        # this run, so it has no evidence counts and is never "thin"
+        self.reused = False
 
     @property
     def thin(self) -> bool:
+        if self.reused:
+            return False
         return self.distinct_evidence < self.quota * THIN_QUOTA_SHARE
 
     def to_dict(self) -> Dict[str, Any]:
@@ -267,6 +292,7 @@ class SectionBudget:
             "gap_fill": self.gap_fill,
             "minimal_pass": self.minimal_pass,
             "thin": self.thin,
+            "reused": self.reused,
             "crawl_steps": self.crawl_steps,
         }
 
@@ -275,11 +301,19 @@ class ScaleBudget:
     """The ledger of one scaled run (thread-safe)."""
 
     def __init__(self, settings: ScaleSettings,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 elapsed_minutes: float = 0.0):
+        """``elapsed_minutes``: the time an interrupted run already used
+        (a resumed run continues its clock instead of starting again)."""
         self.settings = settings
         self._clock = clock
         self._started = clock()
+        self._carried_seconds = max(0.0, float(elapsed_minutes or 0.0)) * 60.0
+        self._paused_seconds = 0.0
+        self._pause_depth = 0
+        self._pause_began = 0.0
         self._lock = threading.Lock()
+        self._pause_lock = threading.Lock()
         self._sections: Dict[str, SectionBudget] = {}
         self._order: List[str] = []
         self.skipped_stages: List[str] = []
@@ -288,7 +322,31 @@ class ScaleBudget:
     # -- time ---------------------------------------------------------------
 
     def elapsed_minutes(self) -> float:
-        return max(0.0, (self._clock() - self._started) / 60.0)
+        """Minutes of work so far: the time carried over from the run
+        this one resumes, plus this run's, minus the time it was paused
+        (waiting for a person)."""
+        now = self._clock()
+        with self._pause_lock:
+            paused = self._paused_seconds
+            if self._pause_depth:
+                paused += now - self._pause_began
+        return max(0.0, (now - self._started - paused + self._carried_seconds) / 60.0)
+
+    @contextmanager
+    def paused(self):
+        """Stop the clock while waiting for a person (plan review): that
+        time is not the run's work and does not count against the budget."""
+        with self._pause_lock:
+            if self._pause_depth == 0:
+                self._pause_began = self._clock()
+            self._pause_depth += 1
+        try:
+            yield
+        finally:
+            with self._pause_lock:
+                self._pause_depth -= 1
+                if self._pause_depth == 0:
+                    self._paused_seconds += self._clock() - self._pause_began
 
     def time_exceeded(self, where: str = "") -> bool:
         """True once a timesaver run passed its time budget (checked
@@ -398,13 +456,27 @@ class ScaleBudget:
         if rec is not None:
             rec.actual_chars = int(chars)
 
+    def mark_reused(self, section_id: str, chars: Optional[int] = None) -> None:
+        """A section kept from an earlier run (resume / revision): it is
+        listed with its size, without evidence counts, and gets no note."""
+        rec = self.section(section_id)
+        if rec is None:
+            return
+        rec.reused = True
+        rec.stop_reason = STOP_REUSED
+        if chars is not None:
+            rec.actual_chars = int(chars)
+
     def section_note(self, section_id: str) -> Optional[str]:
         """The Japanese note of a section cut by time or thin on evidence
         (None when there is nothing to say)."""
         rec = self.section(section_id)
-        if rec is None:
+        if rec is None or rec.reused:
             return None
         label = f"{rec.section_id}. {rec.title}"
+        if rec.distinct_evidence <= 0 and rec.stop_reason != STOP_TIME:
+            return (f"「{label}」は根拠となる情報が見つからなかったため、"
+                    f"その旨だけを記しています（目安 {rec.quota} 件）。")
         if rec.stop_reason == STOP_TIME:
             return (f"「{label}」は時間の目安（約{self.settings.time_budget_minutes:g}分）を"
                     f"超えたため、調査を最小限で打ち切りました（根拠 {rec.distinct_evidence} 件）。")

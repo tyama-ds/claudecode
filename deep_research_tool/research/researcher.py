@@ -2,6 +2,7 @@
 Researcher - Main research orchestration module.
 """
 
+import contextlib
 import json
 import threading
 import os
@@ -919,9 +920,13 @@ class Researcher:
                         )
 
                 try:
-                    reviewed = self.plan_review_callback(
-                        self.session.research_plan, _revise
-                    )
+                    # report scale: waiting for a person is not the run's
+                    # work — the time budget's clock stops meanwhile
+                    with (self.scale.paused() if self.scale is not None
+                          else contextlib.nullcontext()):
+                        reviewed = self.plan_review_callback(
+                            self.session.research_plan, _revise
+                        )
                     if reviewed is not None:
                         self.session.research_plan = reviewed
                         self._report_progress(
@@ -1066,6 +1071,13 @@ class Researcher:
             section.status = "completed"
             if section.section not in self.session.completed_sections:
                 self.session.completed_sections.append(section.section)
+            if self.scale is not None:
+                # report scale: listed with its size, no evidence counts,
+                # never reported as thin
+                from ..report.finalization import count_body_chars
+                kept = (self.session.section_contents.get(section.section) or {})
+                self.scale.mark_reused(
+                    section.section, count_body_chars(kept.get("content", "") or ""))
             self._report_progress(
                 f"Reusing completed section {section.section}. "
                 f"{section.title}", 10 + (section_idx / total_sections) * 70)
@@ -1785,63 +1797,68 @@ class Researcher:
             # Gap-fill: re-search when high-importance information is thin
             # (LLM calls of a round count as gap-fill, re-writing included)
             gap_stage = push_llm_stage("gap_fill", sticky=True)
-            for round_num in range(0 if scaled else self.max_gap_fill_rounds):
-                if not self._needs_gap_fill(section_content_parts, synthesized):
-                    break
+            try:
+                for round_num in range(0 if scaled else self.max_gap_fill_rounds):
+                    if not self._needs_gap_fill(section_content_parts, synthesized):
+                        break
 
-                gaps = synthesized.get("information_gaps", []) or []
-                print(f"[GapFill] Section {section.section}: insufficient "
-                      f"high-importance sources, round {round_num + 1} "
-                      f"(gaps: {gaps[:3]})")
-                self._set_phase(section, "gapfill", round=round_num + 1)
+                    gaps = synthesized.get("information_gaps", []) or []
+                    print(f"[GapFill] Section {section.section}: insufficient "
+                          f"high-importance sources, round {round_num + 1} "
+                          f"(gaps: {gaps[:3]})")
+                    self._set_phase(section, "gapfill", round=round_num + 1)
 
-                gathered_summary = "\n".join(
-                    f"- {p.source_title}: {p.processed_content[:200]}"
-                    for p in section_content_parts[:8]
-                )
-                follow_up_queries = self.query_generator.generate_follow_up_queries(
-                    section, gathered_summary, gaps,
-                )[:self.max_queries_per_iteration]
+                    gathered_summary = "\n".join(
+                        f"- {p.source_title}: {p.processed_content[:200]}"
+                        for p in section_content_parts[:8]
+                    )
+                    follow_up_queries = self.query_generator.generate_follow_up_queries(
+                        section, gathered_summary, gaps,
+                    )[:self.max_queries_per_iteration]
 
-                if not follow_up_queries:
-                    break
+                    if not follow_up_queries:
+                        break
 
-                new_parts = self._collect_additional_parts(
-                    section, follow_up_queries,
-                    exclude_urls={self._normalize_url(p.source_url)
-                                  for p in section_content_parts})
-                if not new_parts:
-                    print(f"[GapFill] No new sources found for section {section.section}")
-                    break
+                    new_parts = self._collect_additional_parts(
+                        section, follow_up_queries,
+                        exclude_urls={self._normalize_url(p.source_url)
+                                      for p in section_content_parts})
+                    if not new_parts:
+                        print(f"[GapFill] No new sources found for section {section.section}")
+                        break
 
-                # Deduplicate against already-collected parts (same URL AND
-                # same content = duplicate; same URL with different detail is
-                # kept, so re-crawled pages with new content survive)
-                seen = {
-                    (p.source_url, p.processed_content[:100])
-                    for p in section_content_parts
-                }
-                fresh = [
-                    p for p in new_parts
-                    if (p.source_url, p.processed_content[:100]) not in seen
-                ]
-                if not fresh:
-                    break
+                    # Deduplicate against already-collected parts (same URL AND
+                    # same content = duplicate; same URL with different detail is
+                    # kept, so re-crawled pages with new content survive)
+                    seen = {
+                        (p.source_url, p.processed_content[:100])
+                        for p in section_content_parts
+                    }
+                    fresh = [
+                        p for p in new_parts
+                        if (p.source_url, p.processed_content[:100]) not in seen
+                    ]
+                    if not fresh:
+                        break
 
-                print(f"[GapFill] Added {len(fresh)} new sources")
-                section_content_parts.extend(fresh)
-                self._score_importance(section, section_content_parts)
-                section_content_parts.sort(
-                    key=lambda p: (p.importance_score or p.relevance_score),
-                    reverse=True,
-                )
-                synthesized = self._synthesize_parts(section, section_content_parts)
-            pop_llm_stage(gap_stage)
+                    print(f"[GapFill] Added {len(fresh)} new sources")
+                    section_content_parts.extend(fresh)
+                    self._score_importance(section, section_content_parts)
+                    section_content_parts.sort(
+                        key=lambda p: (p.importance_score or p.relevance_score),
+                        reverse=True,
+                    )
+                    synthesized = self._synthesize_parts(section, section_content_parts)
+            finally:
+                # popped on an exception too: the label is sticky
+                pop_llm_stage(gap_stage)
 
             content = synthesized.get("content", "")
             print(f"[DEBUG] Generated content length: {len(content)} chars")
 
-            if not content or len(content) < 50:
+            if synthesized.get("no_evidence"):
+                pass    # report scale: the one-line statement is the section
+            elif not content or len(content) < 50:
                 # Fallback: create content from raw extracted parts
                 print(f"[WARNING] Synthesis returned empty, using fallback")
                 content = self._create_fallback_content(section, section_content_parts)
@@ -1881,6 +1898,10 @@ class Researcher:
             # No content extracted - generate placeholder with explanation
             print(f"[WARNING] No content extracted for section {section.section}")
             placeholder = self._create_placeholder_content(section)
+            if self.scale is not None:
+                # report scale: one line saying that nothing was found
+                from ..report_scale import no_evidence_text
+                placeholder = no_evidence_text(self.language)
 
             self.session.section_contents[section.section] = {
                 "title": section.title,
@@ -1894,7 +1915,7 @@ class Researcher:
             section.content = placeholder
             if self.scale is not None:
                 self.scale.set_target(section.section, [])
-                self._scale_record_section(section, "")
+                self._scale_record_section(section, placeholder)
 
     def _collect_local_parts(
         self,
@@ -2138,6 +2159,13 @@ class Researcher:
         target = self.scale.set_target(sid, parts, self.importance_threshold)
         print(f"[Scale] Section {sid}: {rec.distinct_evidence if rec else '?'} distinct "
               f"evidence -> target {target:,} chars")
+        if target <= 0:
+            # no evidence at all: the section is one line saying so — no
+            # writer call, nothing padded
+            from ..report_scale import no_evidence_text
+            return {"content": no_evidence_text(self.language), "summary": "",
+                    "confidence_level": "low", "no_evidence": True,
+                    "information_gaps": [f"All content for section '{section.title}'"]}
         self._set_phase(section, "write")
         with self.content_extractor.section_target(target):
             return self._synthesize_parts(
@@ -2674,6 +2702,18 @@ Return as JSON:
                 output_dir=self.output_dir / "evidence",
             )
 
+        if self.scale is not None and self.session.research_plan is not None \
+                and self.session.state == ResearchState.COMPLETED:
+            # report scale: nothing is researched again — every chapter is
+            # listed as kept (with its size, never as thin on evidence)
+            from ..report.finalization import count_body_chars
+            flat = self.session.research_plan.table_of_contents.get_flat_sections()
+            self.scale.plan_sections([(s.section, s.title) for s in flat])
+            for s in flat:
+                kept = self.session.section_contents.get(s.section) or {}
+                self.scale.mark_reused(
+                    s.section, count_body_chars(kept.get("content", "") or ""))
+
         # Continue research: COMPLETED sections are reused verbatim, only
         # the unfinished ones are processed, and the resumed result is
         # persisted with the same atomic checkpoint as a fresh run
@@ -2764,6 +2804,11 @@ Return as JSON:
         if self.session is None:
             return saved
         self.session.stage = stage
+        if self.scale is not None:
+            # report scale: the time used so far — a resumed run continues
+            # this clock instead of getting a fresh time budget
+            self.run_config["scale_elapsed_minutes"] = round(
+                self.scale.elapsed_minutes(), 2)
         self.session.run_config = dict(self.run_config)
         self.session.checkpoints.append({
             "stage": stage,

@@ -1711,9 +1711,11 @@ class FinalizationRunner:
             instruction += (f"　正しい出典候補: {hint}" if lang_ja
                             else f" Replacement citation: {hint}")
         if self.no_expand and mode != "hedge":
-            instruction += ("　修正後の文は元の文より長くしないこと。" if lang_ja
-                            else " The corrected sentence must not be longer "
-                                 "than the original.")
+            # report scale: a correction may need a few more characters
+            # (a longer figure, a qualifier) but is not a place to add text
+            instruction += ("　訂正に必要な範囲を超えて文を長くしないこと。" if lang_ja
+                            else " Do not make the sentence longer than the "
+                                 "correction needs.")
         prompt = (
             f"{'あなたはレポート編集者です。対象は一文のみです。' if lang_ja else 'You are a report editor. ONE sentence only.'}\n\n"
             f"{'【エビデンス】' if lang_ja else '[EVIDENCE]'}\n{evidence_text}\n\n"
@@ -1825,16 +1827,30 @@ class FinalizationRunner:
         lang_ja = self.language == "ja"
         if mode == "rewrite" and self.no_expand:
             # report scale: fix the issues within the current length
-            from .finalization import count_body_chars as _count
+            from .finalization import (FinalizationController,
+                                       count_body_chars as _count)
             now = _count(text)
+            # statements judged wrong must be corrected even when the
+            # correct wording is a little longer: a small allowance
+            room = FinalizationController.correction_allowance(
+                now, len(FinalizationController.correction_issues(issues, sid)))
+            limit_ja = (f"修正後の本文は約{now + room:,}字以内（現在は約{now:,}字。誤りの訂正に必要な分だけ"
+                        f"長くしてよい）に収めること。" if room else
+                        f"修正後の本文は現在の長さ（約{now:,}字）を超えないこと。")
+            limit_en = (f"Keep the revised text within about {now + room:,} characters (it is about "
+                        f"{now:,} now; it may grow only as far as correcting the wrong statements needs): "
+                        if room else
+                        f"The revised text must NOT be longer than it is now (about {now:,} characters): ")
             instruction = (
                 "既存のエビデンスだけを使い、以下の不足点を解消するように本文を修正・再構成してください。"
-                f"修正後の本文は現在の長さ（約{now:,}字）を超えないこと。"
+                f"{limit_ja}"
+                "誤りと指摘された記述は必ず訂正する。"
                 "加筆する場合は重要度の低い記述を削って長さを保つか、短くする。"
                 "外部の新しい情報を創作しない。[SOURCE N] は上記の番号のみ使用し、既存の引用は維持する。"
                 if lang_ja else
                 "Using ONLY the evidence above, revise/restructure the text to fix the issues. "
-                f"The revised text must NOT be longer than it is now (about {now:,} characters): "
+                f"{limit_en}"
+                "always correct the statements reported as wrong; "
                 "when adding, cut low-importance detail, or shorten. Do not invent facts. "
                 "Use only the [SOURCE N] numbers listed; keep existing citations.")
         elif mode == "rewrite":

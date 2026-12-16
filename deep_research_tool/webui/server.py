@@ -2308,6 +2308,17 @@ class WebUIHandler(BaseHTTPRequestHandler):
             if mode_error is not None:
                 self._send_json(mode_error, 400)
                 return
+            # レポートの規模: a verify-only run works on a report that
+            # exists — neither the recommended scale nor this request's may
+            # reach it (a body budget would compress a report that was not
+            # made under one). The tool reads the scale from the saved
+            # session; here only the original run's is recorded for display.
+            for key in ("report_scale", "report_scale_chosen",
+                        "scale_body_chars", "scale_time_budget_minutes"):
+                job_params.pop(key, None)
+            original_scale = ((rec or {}).get("params_summary") or {}).get("report_scale")
+            if original_scale in ("neutral", "timesaver"):
+                job_params["report_scale"] = original_scale
             label = (rec or {}).get("query") if rec else Path(spec["report_path"]).name
             user_query = (params.get("query") or "").strip()
             # the job's display label; verify_report gets the USER's topic
@@ -2416,7 +2427,8 @@ class WebUIHandler(BaseHTTPRequestHandler):
             # chooses one
             # (a run recorded without one was a full run: a body budget
             # must never be applied to the kept chapters of a full report)
-            if not base_params.get("report_scale"):
+            scale_inherited = not base_params.get("report_scale")
+            if scale_inherited:
                 base_params["report_scale"] = (
                     (rec or {}).get("params_summary") or {}).get("report_scale") or "full"
             urls = normalize_urls(params.get("urls") or [])
@@ -2448,6 +2460,8 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 mode_request,
                 keep=("feedback", "parent_job_id", "plan_review",
                       "plan_review_timeout", "enable_verification", "run_mode"))
+            if scale_inherited:
+                base_params.pop("report_scale_chosen", None)   # inherited, not chosen
             if mode_error is not None:
                 self._send_json(mode_error, 400)
                 return

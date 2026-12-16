@@ -182,6 +182,59 @@ def _ledger(tmp_path, params_summary):
     return NoRunManager(output_dir=str(tmp_path))
 
 
+class TestVerifyOnly:
+    """検証のみ works on a report that exists: no scale may be injected."""
+
+    def test_the_recommended_scale_never_reaches_a_verify_only_job(self, ui_server, tmp_path):
+        manager = _ledger(tmp_path, {"provider": "openai"})          # a full run
+        ui_server.job_manager = manager
+        for body in ({"use_recommended": True, "openai_api_key": "sk-test"},
+                     {"use_recommended": True, "provider": "local",
+                      "local_base_url": "http://127.0.0.1:11434"},
+                     {"use_recommended": True, "openai_api_key": "sk-test", "report_scale": "timesaver"},
+                     {"openai_api_key": "sk-test", "report_scale": "neutral", "scale_body_chars": 5000}):
+            status, data = _post(ui_server, "/api/verify", dict(body, job_id="job-a"))
+            assert status == 202, data
+            p = manager.launched[-1]
+            assert p["verify"] and "report_scale" not in p and "scale_body_chars" not in p, body
+            assert "report_scale_chosen" not in p
+            assert "report_scale" not in build_config_kwargs(p)       # = the config default: full
+
+    def test_the_scale_of_the_original_run_is_only_recorded(self, ui_server, tmp_path):
+        manager = _ledger(tmp_path, {"provider": "openai", "report_scale": "neutral"})
+        ui_server.job_manager = manager
+        status, data = _post(ui_server, "/api/verify", {
+            "job_id": "job-a", "use_recommended": True, "provider": "local",
+            "local_base_url": "http://127.0.0.1:11434"})
+        assert status == 202, data
+        assert manager.launched[-1]["report_scale"] == "neutral"     # not the local "timesaver"
+
+
+class TestChosenFlag:
+    def test_only_a_scale_of_the_request_is_recorded_as_chosen(self):
+        base = {"query": "x", "provider": "openai", "use_recommended": True}
+        assert "report_scale_chosen" not in apply_recommended(dict(base))
+        assert apply_recommended(dict(base, report_scale="full"))["report_scale_chosen"] is True
+        # the flag cannot be sent without a scale, nor with an unknown one
+        assert "report_scale_chosen" not in apply_recommended(dict(base, report_scale_chosen=True))
+        assert "report_scale_chosen" not in apply_recommended(
+            dict(base, report_scale="huge", report_scale_chosen=True))
+        assert "report_scale_chosen" not in build_config_kwargs(
+            apply_recommended(dict(base, report_scale="neutral")))
+
+    def test_an_inherited_scale_is_not_a_choice(self, ui_server, tmp_path):
+        manager = _ledger(tmp_path, {"report_scale": "timesaver", "provider": "openai"})
+        ui_server.job_manager = manager
+        body = {"job_id": "job-a", "feedback": "市場規模を補足", "openai_api_key": "sk-test",
+                "use_recommended": True}
+        assert _post(ui_server, "/api/feedback", dict(body))[0] == 202
+        p = manager.launched[-1]
+        assert p["report_scale"] == "timesaver" and "report_scale_chosen" not in p
+        assert _post(ui_server, "/api/feedback", dict(body, report_scale="neutral"))[0] == 202
+        p = manager.launched[-1]
+        assert p["report_scale"] == "neutral" and p["report_scale_chosen"] is True
+
+
 class TestInheritance:
     FEEDBACK = {"job_id": "job-a", "feedback": "市場規模を補足", "openai_api_key": "sk-test"}
 
@@ -286,7 +339,9 @@ def _open(browser, ui_server, init_script=None):
         page.add_init_script(init_script)
     sent = _capture_research(page)
     page.goto(_url(ui_server, "/"), wait_until="networkidle")
-    page.wait_for_timeout(500)
+    # ready = the presets arrived and the cards show the mode's default
+    page.wait_for_function(
+        "typeof PRESETS !== 'undefined' && !!PRESETS && !!radioValue('report_scale')")
     return page, errors, sent
 
 
@@ -309,7 +364,9 @@ def test_the_default_follows_the_mode_and_the_provider(ui_server):
         page.click("#uiModeToggle [data-set-mode=pro]")
         assert page.is_visible("#reportScale")
         assert page.evaluate("radioValue('report_scale')") == "full"
-        assert "規模" in page.inner_text("#summaryStrip")
+        assert "規模" not in page.inner_text("#summaryStrip")      # full looks as before
+        _pick(page, "neutral")
+        assert "規模: ニュートラル" in page.inner_text("#summaryStrip")
         page.click("#uiModeToggle [data-set-mode=simple]")
         assert page.evaluate("radioValue('report_scale')") == want
         assert errors == [], errors
@@ -333,15 +390,28 @@ def test_both_modes_send_the_scale(ui_server):
         assert set(body) <= set(page.evaluate("PRESETS.simple_keys")) | {"use_recommended"}
         assert page.evaluate("localStorage.getItem('drt_report_scale')") == "timesaver"
         assert "時間節約" in page.inner_text("#summaryStrip")
-        # pro: the same cards; always sent for the built-in engine
-        page.click("#uiModeToggle [data-set-mode=pro]")
+        # the choice survives a reload of the simple mode
+        page.reload(wait_until="networkidle")
+        page.wait_for_function("typeof PRESETS !== 'undefined' && !!PRESETS && scaleChosen === 'timesaver'")
         assert page.evaluate("radioValue('report_scale')") == "timesaver"
-        _pick(page, "full")
+        page.fill("#query", "全固体電池の市場動向")
+        # pro: the same cards, but a choice belongs to its mode — フル again
+        page.click("#uiModeToggle [data-set-mode=pro]")
+        assert page.evaluate("radioValue('report_scale')") == "full"
+        assert page.evaluate("scaleChosen") is None
+        assert page.evaluate("localStorage.getItem('drt_report_scale')") is None
         body = _start(page, sent)
         assert body["report_scale"] == "full" and "use_recommended" not in body
-        assert page.evaluate("localStorage.getItem('drt_report_scale')") == "timesaver"   # a pro choice is not kept
         _pick(page, "neutral")
         assert _start(page, sent)["report_scale"] == "neutral"
+        assert page.evaluate("localStorage.getItem('drt_report_scale')") is None   # a pro choice is not kept
+        # back in the simple mode: the recommended scale, nothing sent
+        page.click("#uiModeToggle [data-set-mode=simple]")
+        want = page.evaluate("PRESETS.recommended_params[simpleProvider()].report_scale")
+        assert page.evaluate("radioValue('report_scale')") == want
+        assert "report_scale" not in _start(page, sent)
+        page.click("#uiModeToggle [data-set-mode=pro]")
+        _pick(page, "neutral")
         # an external engine / 検証のみ: not sent
         assert page.evaluate("reportScaleAvailable('builtin', 'research_verify')") is True
         assert page.evaluate("reportScaleAvailable('gpt-researcher', 'research_verify')") is False
@@ -375,6 +445,64 @@ def test_the_result_panel_and_the_history_show_the_scale(ui_server):
         assert page.evaluate("renderScale(null)") == ""
         assert page.evaluate("renderScale({scale: 'full'})") == ""
         assert page.evaluate("sc => scaleCutText(sc)", SCALE_RESULT) == "時間で打ち切り 2章"
+        assert errors == [], errors
+    finally:
+        browser.close()
+        pw.stop()
+
+
+def test_duplicating_a_simple_run_does_not_turn_its_scale_into_a_choice(ui_server):
+    """A simple run records the scale it resolved to. Duplicating it must
+    not pin that scale: the cards keep following the recommendation, and
+    the pro mode still starts at フル."""
+    pw, browser = _browser()
+    try:
+        page, errors, sent = _open(browser, ui_server)
+        want = page.evaluate("PRESETS.recommended_params[simpleProvider()].report_scale")
+        other = "timesaver" if want == "neutral" else "neutral"
+        # resolved by the server, not chosen
+        page.evaluate("p => applyParamsToSimple(p, 'テーマ')",
+                      {"report_scale": other, "source_mode": "web", "ui_mode": "simple"})
+        assert page.evaluate("scaleChosen") is None
+        assert page.evaluate("radioValue('report_scale')") == want
+        page.click("#uiModeToggle [data-set-mode=pro]")
+        assert page.evaluate("radioValue('report_scale')") == "full"
+        assert page.evaluate("collectParams().report_scale") == "full"
+        page.click("#uiModeToggle [data-set-mode=simple]")
+        # chosen by hand in the original run: a choice again
+        page.evaluate("p => applyParamsToSimple(p, 'テーマ')",
+                      {"report_scale": other, "report_scale_chosen": True, "source_mode": "web"})
+        assert page.evaluate("scaleChosen") == other
+        assert page.evaluate("simpleParams().report_scale") == other
+        # ... and still not carried into the other mode
+        page.click("#uiModeToggle [data-set-mode=pro]")
+        assert page.evaluate("scaleChosen") is None
+        assert page.evaluate("radioValue('report_scale')") == "full"
+        assert errors == [], errors
+    finally:
+        browser.close()
+        pw.stop()
+
+
+def test_a_full_run_has_no_scale_row_anywhere(ui_server):
+    pw, browser = _browser()
+    try:
+        page, errors, sent = _open(browser, ui_server)
+        for ps in ({"research_preset": "standard"}, {"research_preset": "standard", "report_scale": "full"}):
+            assert "規模" not in page.evaluate("ps => historyParams(ps, {})", ps), ps
+        assert "規模" in page.evaluate("ps => historyParams(ps, {})", {"report_scale": "neutral"})
+        # a kept chapter of a resumed / revised run is not a thin one
+        reused = dict(SCALE_RESULT, time_exceeded=False, stop_reasons={"reused": 1, "quota": 1}, sections=[
+            {"section": "1", "title": "前回の章", "quota": 45, "distinct_evidence": 0, "actual_chars": 4000,
+             "stop_reason": "reused", "thin": False, "reused": True},
+            SCALE_RESULT["sections"][0]])
+        html = page.evaluate("sc => renderScale(sc)", reused)
+        assert "前回の調査の章をそのまま使用" in html and "根拠が少ない／打ち切った章" not in html
+        assert page.evaluate("sc => scaleCutText(sc)", reused) == ""
+        # simple summary: a chosen フル adds no 規模 chip
+        page.evaluate("chooseReportScale('full', true)")
+        page.evaluate("updateSummaryStrip()")
+        assert "規模 " not in page.inner_text("#summaryStrip").split("レポートの規模")[0]
         assert errors == [], errors
     finally:
         browser.close()

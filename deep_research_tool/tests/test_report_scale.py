@@ -949,3 +949,498 @@ class TestInheritance:
         assert error is None and params["report_scale"] == "neutral"       # the recommended one
         params, error = resolve_ui_mode(dict(conn, report_scale="timesaver", **base))
         assert error is None and params["report_scale"] == "timesaver"
+
+
+# ===========================================================================
+# Review fixes (one regression test per finding)
+# ===========================================================================
+
+def _saved_session(tmp_path, run_config=None, body_chars=800):
+    """A finished research on disk (session + evidence), with the given
+    recorded run_config."""
+    from deep_research_tool.tests.test_verify_only import _saved_research
+    path = _saved_research(tmp_path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["run_config"] = dict(run_config or {})
+    if body_chars != 800:
+        data["section_contents"]["1"]["content"] = fi.long_body(
+            "1", "市場シェア", fi.CLAIM_SENTENCE, chars=body_chars)
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+class TestVerifyOnlyTakesTheScaleOfTheReport:
+    """Finding 1: 検証のみ in the simple mode got the recommended scale, so a
+    report that was never scaled was compressed to the scale's hard max."""
+
+    def _verify(self, tmp_path, run_config, body_chars=800, **tool_kw):
+        ResearchWarnings.reset()
+        session_path = _saved_session(tmp_path, run_config, body_chars)
+        edits = []
+
+        def edit(prompt):
+            edits.append(prompt)
+            return f"## 1. 市場シェア\n\n{fi.CLAIM_SENTENCE} [SOURCE 1]。"
+
+        llm = fi.make_llm().on("edit", edit)
+        tool = fi.build_tool(tmp_path / "out", llm, fi.FakeSearch(), **tool_kw)
+        rs.apply_report_scale(tool.config)            # what DeepResearchTool.__init__ does
+        built = []
+        real = tool._build_finalization_runner
+
+        def spy(*a, **k):
+            built.append(real(*a, **k))
+            return built[-1]
+
+        tool._build_finalization_runner = spy
+        result = tool.verify_report(session_path=str(session_path))
+        return tool, result, built, edits
+
+    @pytest.mark.parametrize("scale", ["neutral", "timesaver"])
+    def test_an_unscaled_report_is_verified_as_full(self, tmp_path, scale):
+        # the request (the simple mode's recommended settings) says 1,000
+        # chars: hard max 1,200 — the 3,000-char report must stay as it is
+        tool, result, built, edits = self._verify(
+            tmp_path, {}, body_chars=3000, report_scale=scale, scale_body_chars=1000)
+        rc = tool.config.research
+        assert rc.report_scale == "full" and tool.config.report.hard_max_body_chars is None
+        assert built and all(r.no_expand is False for r in built)
+        assert tool.scale_budget is None and "scale" not in result
+        assert edits == []                                           # nothing was compressed
+        body = tool.finalization_outcome["chapters"]["1"]
+        assert count_body_chars(body) >= 2500
+        assert rc.verification_profile != "fast" or scale != "timesaver"   # timesaver knobs undone
+
+    def test_a_scaled_report_keeps_its_own_scale_and_budgets(self, tmp_path):
+        tool, result, built, edits = self._verify(
+            tmp_path, {"report_scale": "neutral", "scale_body_chars": 60000})
+        rc = tool.config.research
+        assert (rc.report_scale, rc.scale_body_chars) == ("neutral", 60000)
+        assert tool.config.report.hard_max_body_chars == 72000
+        assert built and all(r.no_expand is True for r in built)
+        assert tool.scale_budget is None                             # no research: no ledger
+
+    def test_an_external_report_file_is_full(self, tmp_path):
+        report = tmp_path / "report.md"
+        report.write_text("# レポート\n\n## 1. 市場シェア\n\n" + fi.long_body(
+            "1", "市場シェア", fi.CLAIM_SENTENCE, chars=1500), encoding="utf-8")
+        tool = fi.build_tool(tmp_path / "out", fi.make_llm(), fi.FakeSearch(),
+                             report_scale="neutral", scale_body_chars=1000)
+        rs.apply_report_scale(tool.config)
+        tool._seed_evidence_for_report = lambda *a, **k: 0
+        tool.verify_report(report_path=str(report), query="A社の市場シェア")
+        assert tool.config.research.report_scale == "full"
+        assert tool.config.report.hard_max_body_chars is None
+
+    def test_the_cli_verify_command_has_no_scale(self):
+        import deep_research_tool.cli as cli_module
+        names = {p.name for p in cli_module.verify.params}
+        assert not {n for n in names if "scale" in n}
+
+
+class TestCorrectionsAreApplied:
+    """Finding 2: with zero tolerance a correction a few characters longer
+    was rejected and the wrong figure stayed."""
+
+    def _issue(self, kind=None, section="1"):
+        from deep_research_tool.report.finalization import (ISSUE_CONTRADICTED,
+                                                            VerificationIssue)
+        return VerificationIssue(section_id=section, claim_id="C-1", type=kind or ISSUE_CONTRADICTED,
+                                 severity="critical", claim="市場規模は100億円である",
+                                 reason="根拠は約120.5億円", search_queries=["q"])
+
+    def _controller(self, **kw):
+        return FinalizationController(verify_fn=lambda ch: verdict(100),
+                                      validate_citations_fn=lambda s, t: True, no_expand=True, **kw)
+
+    def test_a_slightly_longer_correction_of_a_wrong_figure_is_applied(self):
+        before = "国内の市場規模は100億円である [SOURCE 1]。" + "市場は拡大している。" * 20
+        after = before.replace("100億円", "約120.5億円")
+        assert count_body_chars(after) > count_body_chars(before)
+        ctrl = self._controller()
+        chapters = {"1": before}
+        assert ctrl._apply_edit(chapters, "1", after) is False              # not a correction
+        assert ctrl._apply_edit(chapters, "1", after, issues=[self._issue()]) is True
+        assert "約120.5億円" in chapters["1"]
+
+    def test_the_allowance_is_small_and_only_for_corrections(self):
+        from deep_research_tool.report.finalization import ISSUE_INSUFFICIENT_EXPLANATION
+        before = "国内の市場規模は100億円である [SOURCE 1]。" * 10
+        ctrl = self._controller()
+        much = before + "大幅な加筆。" * 100
+        assert ctrl._apply_edit({"1": before}, "1", much, issues=[self._issue()]) is False
+        # an expansion request is not a correction: no growth at all
+        longer = before + "補足。"
+        assert ctrl._apply_edit({"1": before}, "1", longer,
+                                issues=[self._issue(ISSUE_INSUFFICIENT_EXPLANATION)]) is False
+        # an issue of another section gives this one no allowance
+        assert ctrl._apply_edit({"1": before}, "1", longer,
+                                issues=[self._issue(section="2")]) is False
+        n = count_body_chars(before)
+        assert FinalizationController.correction_allowance(n, 0) == 0
+        assert FinalizationController.correction_allowance(n, 1) == 120
+        assert FinalizationController.correction_allowance(n, 5) == 300
+        assert FinalizationController.correction_allowance(10000, 1) == 500
+
+    def test_the_report_level_hard_maximum_still_bounds_it(self):
+        before = "国内の市場規模は100億円である [SOURCE 1]。" * 10
+        after = before.replace("100億円", "約120.5億円", 1)
+        total = count_body_chars(before)
+        tight = self._controller(hard_max_body_chars=total + 2, fit_ceiling_chars=total + 2)
+        assert tight._apply_edit({"1": before}, "1", after, issues=[self._issue()]) is False
+        roomy = self._controller(hard_max_body_chars=total + 500, fit_ceiling_chars=total + 500)
+        assert roomy._apply_edit({"1": before}, "1", after, issues=[self._issue()]) is True
+
+    def test_the_rewrite_after_verification_research_corrects_the_figure(self):
+        before = "国内の市場規模は100億円である [SOURCE 1]。" + "市場は拡大している。" * 20
+        fixed = before.replace("100億円", "約120.5億円")
+        state = {"n": 0}
+
+        def verify_fn(chapters):
+            state["n"] += 1
+            wrong = "100億円" in chapters["1"]
+            v = verdict(count_body_chars(chapters["1"]), [self._issue()] if wrong else [])
+            v.metrics.claim_support_score = 0.4 if wrong else 1.0
+            v.metrics.unsupported_critical_claims = 1 if wrong else 0
+            return v
+
+        ctrl = FinalizationController(
+            verify_fn=verify_fn, validate_citations_fn=lambda s, t: True, no_expand=True,
+            research_fn=lambda issues, queries: {"new_sources": 1, "changed_sections": ["1"]},
+            rewrite_fn=lambda sid, issues: fixed)
+        out = ctrl.run({"1": before})
+        assert "約120.5億円" in out["chapters"]["1"] and out["decision"] == "accept"
+
+    def test_the_editor_is_told_the_allowance(self):
+        text = (Path(rs.__file__).parent / "report" / "finalization_runner.py").read_text(encoding="utf-8")
+        assert "誤りと指摘された記述は必ず訂正する" in text and "correction_allowance" in text
+        assert "元の文より長くしないこと" not in text
+
+
+class TestResumedRunsKeepTheirLedger:
+    """Finding 3: a resumed / revised run listed every kept chapter as thin
+    and a timesaver resume got a fresh 40 minutes."""
+
+    def test_reused_sections_are_marked_and_never_thin(self):
+        b = rs.ScaleBudget(settings(body_chars=30000), clock=FakeClock())
+        b.plan_sections([("1", "前回の章"), ("2", "新しい章")])
+        b.mark_reused("1", 4200)
+        rec = b.section("1")
+        assert rec.reused is True and rec.thin is False and rec.stop_reason == "reused"
+        assert b.section_note("1") is None
+        d = b.to_dict()
+        assert d["sections"][0]["reused"] is True and d["sections"][0]["thin"] is False
+        assert d["sections"][0]["actual_chars"] == 4200
+        assert d["sections"][1]["reused"] is False
+        assert d["stop_reasons"] == {"reused": 1}
+        assert rs.STOP_LABELS_JA["reused"]
+
+    def _resume(self, tmp_path, drop_second=True):
+        r, session, llm, search, budget = run_scaled(tmp_path)
+        saved = r._checkpoint("research")
+        path = Path(saved["session"])
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert data["run_config"]["scale_elapsed_minutes"] == 0     # persisted with the session
+        if drop_second:
+            data["state"] = "researching"
+            data["completed_sections"] = ["1"]
+            data["section_contents"].pop("2")
+            path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        ResearchWarnings.reset()
+        budget2 = rs.ScaleBudget(settings(body_chars=1000), clock=FakeClock())
+        r2 = Researcher(llm_client=ScaleLLM(), search_client=FakeSearchClient(), output_dir=tmp_path,
+                        scale=budget2, source_mode=ResearchSourceMode.WEB,
+                        crawl_mode=CrawlMode.STANDARD, use_enhanced_synthesis=False,
+                        filter_mode="none", max_queries_per_iteration=2, max_pages_per_query=2,
+                        section_workers=1)
+        r2.resume_research(path)
+        return budget2
+
+    def test_a_resumed_run_lists_the_kept_chapter_as_reused(self, tmp_path):
+        budget = self._resume(tmp_path)
+        first, second = budget.sections()
+        assert first.reused is True and first.thin is False and first.stop_reason == "reused"
+        assert first.actual_chars and first.actual_chars > 0 and first.evidence_found == 0
+        assert second.reused is False and second.stop_reason == "quota"
+        notes = [w for w in ResearchWarnings.get_instance().get_all() if w.get("source") == "ReportScale"]
+        assert notes == []                                           # no 根拠が少ない for the kept chapter
+
+    def test_a_finished_session_resumed_lists_every_chapter_as_reused(self, tmp_path):
+        budget = self._resume(tmp_path, drop_second=False)
+        assert [r.reused for r in budget.sections()] == [True, True]
+        assert all(not r.thin and r.actual_chars for r in budget.sections())
+
+    def test_the_clock_continues_on_resume(self, tmp_path):
+        clock = FakeClock()
+        b = rs.ScaleBudget(settings("timesaver", time_budget_minutes=40), clock=clock,
+                           elapsed_minutes=35)
+        assert b.elapsed_minutes() == 35 and b.time_exceeded("x") is False
+        clock.advance_minutes(6)
+        assert b.elapsed_minutes() == 41 and b.time_exceeded("x") is True
+
+    def _resume_tool(self, tmp_path, run_config, **tool_kw):
+        ResearchWarnings.reset()
+        session_path = _saved_session(tmp_path, run_config)
+        tool = fi.build_tool(tmp_path, fi.make_llm(), fi.FakeSearch(), **tool_kw)
+        rs.apply_report_scale(tool.config)
+        clock = FakeClock()
+        tool.scale_clock = clock
+        seen = {}
+        from deep_research_tool.research.researcher import ResearchSession
+
+        class Resumed(fi.FakeResearcher):
+            resume_plan = None
+
+            def resume_research(self, path, **kw):
+                return self.session
+
+        def factory(**kw):
+            seen.update(kw)
+            return Resumed(ResearchSession.load(session_path),
+                           fi.make_locker(tmp_path, fi.SUPPORTED_EVIDENCE))
+
+        with fi.patch("deep_research_tool.main.Researcher", new=factory):
+            tool.run(query="市場調査", resume_from=str(session_path))
+        return tool, seen
+
+    def test_a_resumed_tool_run_takes_the_recorded_scale_and_time(self, tmp_path):
+        tool, seen = self._resume_tool(tmp_path, {
+            "report_scale": "timesaver", "scale_body_chars": 20000,
+            "scale_time_budget_minutes": 40, "scale_elapsed_minutes": 35.5})
+        budget = tool.scale_budget
+        assert seen["scale"] is budget and budget.settings.scale == "timesaver"
+        assert budget.settings.body_chars == 20000
+        assert budget.elapsed_minutes() == pytest.approx(35.5)       # not a fresh 40 minutes
+
+    def test_a_resumed_full_run_stays_full_whatever_the_request_says(self, tmp_path):
+        tool, seen = self._resume_tool(tmp_path, {}, report_scale="neutral")
+        assert tool.scale_budget is None and seen["scale"] is None
+        assert tool.config.research.report_scale == "full"
+
+    def test_a_revision_starts_its_own_clock(self, tmp_path):
+        from deep_research_tool import revision
+        src = Path(revision.__file__).read_text(encoding="utf-8")
+        assert 'session.run_config.pop("scale_elapsed_minutes", None)' in src
+
+
+class TestOptionalStagesAfterTheBudget:
+    """Finding 4: only section starts, extra verification rounds and the
+    chart-number cap reacted to the time budget."""
+
+    def _tool(self, tmp_path, minutes, scale="timesaver"):
+        ResearchWarnings.reset()
+        tool = fi.build_tool(tmp_path, fi.make_llm(), fi.FakeSearch(), report_scale=scale)
+        clock = FakeClock()
+        settings_ = rs.apply_report_scale(tool.config)
+        tool.scale_budget = rs.ScaleBudget(settings_, clock=clock) if settings_.active else None
+        clock.advance_minutes(minutes)
+        return tool
+
+    def test_the_gate_skips_and_says_so_once(self, tmp_path):
+        tool = self._tool(tmp_path, 41)
+        for stage in ("deep_think", "fermi", "table_extraction", "web_image_collection"):
+            assert tool._scale_time_skip(stage) is True
+            assert tool._scale_time_skip(stage) is True
+        assert tool.scale_budget.skipped_stages == [
+            "deep_think", "fermi", "table_extraction", "web_image_collection"]
+        notes = [w["message"] for w in ResearchWarnings.get_instance().get_all()
+                 if w.get("source") == "ReportScale"]
+        assert len(notes) == 4 and all("時間の目安（約40分）を超えたため" in n for n in notes)
+        assert any("DeepThink" in n for n in notes) and any("フェルミ推定" in n for n in notes)
+
+    def test_nothing_is_skipped_in_time_or_without_a_time_budget(self, tmp_path):
+        assert self._tool(tmp_path, 39)._scale_time_skip("deep_think") is False
+        assert self._tool(tmp_path / "n", 999, "neutral")._scale_time_skip("fermi") is False
+        full = self._tool(tmp_path / "f", 999, "full")
+        assert full.scale_budget is None and full._scale_time_skip("fermi") is False
+
+    def _run(self, tmp_path, minutes_spent):
+        clock = FakeClock()
+        calls = []
+        ResearchWarnings.reset()
+        llm = (CountingLLM().on("extract", fi.default_extract).on("judge", fi.support_if_evidence)
+               .on("coverage", fi.all_answered_coverage))
+        tool = fi.build_tool(tmp_path, llm, fi.FakeSearch(), report_scale="timesaver",
+                             deep_think=True, fermi_estimation=True, auto_figures=True,
+                             numerical_extraction=False)
+        tool.scale_clock = clock
+        tool.deep_think_processor = object()
+        tool._apply_deep_think = lambda session, **k: (calls.append("deep_think") or (session, {}))
+        tool._run_fermi_estimation = lambda **k: (calls.append("fermi") or (None, ""))
+        import deep_research_tool.main as main_module
+
+        class Generator:
+            def __init__(self, **kw):
+                pass
+
+            def generate_figures_and_tables(self, **kw):
+                calls.append(("figures", kw["include_images"], kw["include_tables"]))
+                raise RuntimeError("stop here")           # the stage reports and goes on
+
+        plan = fi.make_plan([("1", "市場シェア", "A社のシェアを明らかにする")])
+        session = fi.make_session(plan, {"1": {
+            "title": "市場シェア", "content": fi.long_body("1", "市場シェア", fi.CLAIM_SENTENCE),
+            "evidence": fi.SUPPORTED_EVIDENCE}})
+        locker = fi.make_locker(tmp_path, fi.SUPPORTED_EVIDENCE)
+        with fi.patch("deep_research_tool.main.Researcher",
+                      new=lambda **kw: LedgerResearcher(session, locker, kw.get("scale"),
+                                                        clock, minutes_spent)), \
+                fi.patch.object(main_module, "FigureTableGenerator", Generator):
+            result = tool.run(query="市場調査")
+        return calls, result
+
+    def test_a_run_past_its_budget_drops_the_optional_stages(self, tmp_path):
+        calls, result = self._run(tmp_path, 45)
+        assert "deep_think" not in calls and "fermi" not in calls
+        assert ("figures", False, False) in calls        # no table extraction, no Web images
+        skipped = result["scale"]["skipped_stages"]
+        for stage in ("deep_think", "fermi", "table_extraction", "web_image_collection"):
+            assert stage in skipped, stage
+        assert result["scale"]["time_exceeded"] is True
+
+    def test_a_run_in_time_keeps_them(self, tmp_path):
+        calls, result = self._run(tmp_path, 5)
+        assert "deep_think" in calls and "fermi" in calls
+        assert ("figures", True, True) in calls
+        assert not {"deep_think", "fermi", "table_extraction", "web_image_collection"} \
+            & set(result["scale"]["skipped_stages"])
+
+    def test_waiting_for_the_plan_review_does_not_count(self):
+        clock = FakeClock()
+        b = rs.ScaleBudget(settings("timesaver", time_budget_minutes=40), clock=clock)
+        clock.advance_minutes(10)
+        with b.paused():
+            clock.advance_minutes(120)                    # a person reads the plan
+            assert b.elapsed_minutes() == 10
+            with b.paused():                              # nested waits count once
+                clock.advance_minutes(5)
+        assert b.elapsed_minutes() == 10 and b.time_exceeded("x") is False
+        clock.advance_minutes(31)
+        assert b.elapsed_minutes() == 41 and b.time_exceeded("x") is True
+
+    def test_the_research_loop_pauses_the_clock_for_the_review(self, tmp_path):
+        clock = FakeClock()
+        budget = rs.ScaleBudget(settings("timesaver", body_chars=1000, time_budget_minutes=40),
+                                clock=clock)
+        ResearchWarnings.reset()
+
+        def review(plan, revise):
+            clock.advance_minutes(90)                     # the wait for a person
+            return None
+
+        r = Researcher(llm_client=ScaleLLM(), search_client=FakeSearchClient(), output_dir=tmp_path,
+                       scale=budget, source_mode=ResearchSourceMode.WEB,
+                       crawl_mode=CrawlMode.STANDARD, use_enhanced_synthesis=False,
+                       filter_mode="none", max_queries_per_iteration=2, max_pages_per_query=2,
+                       section_workers=1, plan_review_callback=review)
+        r.conduct_research(query="炭素繊維の市場調査", requirements="目次は2章構成でよい")
+        assert clock.t == 90 * 60 and budget.elapsed_minutes() == 0
+        assert all(not rec.minimal_pass for rec in budget.sections())
+        assert budget.time_exceeded_at is None
+
+
+class TestSmallFixes:
+
+    def test_equal_scales_still_take_the_budgets_of_the_original(self):
+        """Finding 7: a neutral 60,000 report was revised against 30,000."""
+        snap = {"report_scale": "neutral", "scale_body_chars": 60000, "scale_time_budget_minutes": 90}
+        for mode in ("add", "revise"):
+            config = cfg(report_scale="neutral")
+            assert inherit_report_scale(config, dict(snap), mode) is True
+            assert config.research.scale_body_chars == 60000
+            assert config.research.scale_time_budget_minutes == 90
+            rs.apply_report_scale(config)
+            assert config.report.hard_max_body_chars == 72000
+            assert inherit_report_scale(config, dict(snap), mode) is False      # nothing left to change
+        # research from scratch with a scale chosen now keeps that run's budgets
+        config = cfg(report_scale="neutral")
+        assert inherit_report_scale(config, dict(snap), "full") is False
+        assert config.research.scale_body_chars == 30000
+
+    def test_the_restore_keeps_what_the_user_changed_afterwards(self):
+        """Finding 11: timesaver -> max_iterations=5 by hand -> full gave 3."""
+        config = cfg(report_scale="timesaver")
+        original = knobs(cfg())
+        rs.apply_report_scale(config)
+        assert config.research.max_iterations == 1
+        config.research.max_iterations = 5                 # the user's own edit
+        config.research.report_scale = "full"
+        rs.apply_report_scale(config)
+        assert config.research.max_iterations == 5
+        untouched = {k: v for k, v in knobs(config).items() if k != ("research", "max_iterations")}
+        assert untouched == {k: v for k, v in original.items() if k != ("research", "max_iterations")}
+
+    def test_no_evidence_means_no_padding(self, tmp_path):
+        """Finding 12: zero evidence gave a 300-character target."""
+        s = settings()
+        assert s.writing_target(5000, 0) == 0
+        assert s.writing_target(5000, 1) == rs.MIN_SECTION_TARGET_CHARS
+        b = rs.ScaleBudget(s, clock=FakeClock())
+        b.plan_sections([("1", "空の章")])
+        assert b.set_target("1", []) == 0
+        note = b.section_note("1")
+        assert "根拠となる情報が見つからなかった" in note and "水増し" not in note
+        assert rs.no_evidence_text("ja") == "この章については、根拠となる情報が見つかりませんでした。"
+        assert "No supporting evidence" in rs.no_evidence_text("en")
+
+    def test_a_section_without_evidence_is_one_line_and_no_writer_call(self, tmp_path):
+        class NoResults(FakeSearchClient):
+            def search(self, query, max_results=10):
+                self.search_calls += 1
+                return []
+
+        ResearchWarnings.reset()
+        llm = ScaleLLM()
+        budget = rs.ScaleBudget(settings(body_chars=1000), clock=FakeClock())
+        r = Researcher(llm_client=llm, search_client=NoResults(), output_dir=tmp_path, scale=budget,
+                       source_mode=ResearchSourceMode.WEB, crawl_mode=CrawlMode.STANDARD,
+                       use_enhanced_synthesis=False, filter_mode="none", max_gap_fill_rounds=0,
+                       max_queries_per_iteration=2, max_pages_per_query=2, section_workers=1)
+        session = r.conduct_research(query="炭素繊維の市場調査", requirements="目次は2章構成でよい")
+        for rec in budget.sections():
+            assert rec.distinct_evidence == 0 and rec.target_chars == 0
+            content = session.section_contents[rec.section_id]["content"]
+            assert content == rs.no_evidence_text("ja")
+            assert rec.actual_chars == count_body_chars(content) < 40
+        assert not [p for p in llm.calls if "===SECTION_META===" in p]      # the writer was not asked
+        notes = [w["message"] for w in ResearchWarnings.get_instance().get_all()
+                 if w.get("source") == "ReportScale"]
+        assert len(notes) == 2 and all("その旨だけを記しています" in n for n in notes)
+
+    def test_sources_without_any_evidence_are_not_written_up_either(self, tmp_path):
+        budget = rs.ScaleBudget(settings(body_chars=1000), clock=FakeClock())
+        r = Researcher(llm_client=FakeLLM(), search_client=FakeSearchClient(), output_dir=tmp_path,
+                       scale=budget, use_enhanced_synthesis=False, filter_mode="none",
+                       max_gap_fill_rounds=0)
+        budget.plan_sections([("1", "章")])
+        r._score_importance = lambda *a, **k: None
+        r._set_phase = lambda *a, **k: None
+        r._synthesize_parts = lambda *a, **k: pytest.fail("the writer must not be called")
+        section = TableOfContentsItem(section="1", title="章", description="d")
+        empty = [SimpleNamespace(importance_score=0.0, relevance_score=0.0, source_url="u",
+                                 processed_content="  ", key_points=[], source_title="t")]
+        out = r._scale_write_section(section, empty)
+        assert out["content"] == rs.no_evidence_text("ja") and out["no_evidence"] is True
+        assert budget.section("1").target_chars == 0
+
+    def test_the_sticky_gap_fill_label_is_popped_on_an_exception(self, tmp_path):
+        from deep_research_tool.utils.timing import current_llm_stage
+        r = Researcher(llm_client=FakeLLM(), search_client=FakeSearchClient(), output_dir=tmp_path,
+                       use_enhanced_synthesis=False, filter_mode="none", max_gap_fill_rounds=1)
+        r.session = SimpleNamespace(section_contents={}, query="q")
+        r._score_importance = lambda *a, **k: None
+        r._synthesize_parts = lambda *a, **k: {"content": "本文" * 40}
+        r._set_phase = lambda *a, **k: None
+
+        def boom(*a, **k):
+            assert current_llm_stage() == "gap_fill"
+            raise RuntimeError("search failed")
+
+        r._needs_gap_fill = boom
+        section = TableOfContentsItem(section="1", title="章", description="d")
+        parts = [SimpleNamespace(importance_score=0.9, relevance_score=0.9, source_url="u",
+                                 processed_content="p", key_points=["k"], images=[],
+                                 source_title="t", raw_content="r")]
+        with pytest.raises(RuntimeError):
+            r._generate_and_save_section_content(section, parts)
+        assert current_llm_stage() is None                 # not left on for the calls that follow

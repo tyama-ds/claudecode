@@ -216,8 +216,12 @@ def apply_recommended(params: Dict[str, Any],
     # user choose (a valid value wins; anything else = the recommended one)
     chosen_scale = str(out.pop("report_scale", "") or "").strip().lower()
     out.update(recommended_params(provider, out.get("source_mode")))
+    out.pop("report_scale_chosen", None)
     if chosen_scale in REPORT_SCALES:
         out["report_scale"] = chosen_scale
+        # recorded with the run: the page tells a scale the user chose
+        # from the recommended one it merely resolved to
+        out["report_scale_chosen"] = True
     for key in keep:
         if key in params:
             out[key] = params[key]

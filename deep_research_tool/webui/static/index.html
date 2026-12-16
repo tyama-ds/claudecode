@@ -4434,8 +4434,15 @@ function flagOn(v) { return v === true || v === "true" || v === 1 || v === "1"; 
 const REPORT_SCALE_LABELS = {timesaver: '時間節約', neutral: 'ニュートラル', full: 'フル'};
 const REPORT_SCALE_KEY = 'drt_report_scale';   // the choice, for the 自動調査 page
 const STOP_REASON_LABELS = {quota: '必要な根拠数に到達', saturated: '新しい根拠が出なくなった',
-  time: '時間の目安を超えた', exhausted: '調査回数を使い切った'};
+  time: '時間の目安を超えた', exhausted: '調査回数を使い切った', reused: '前回の調査の章をそのまま使用'};
 let scaleChosen = null;
+// a choice made in the simple mode survives a reload (the 自動調査 page reads
+// the same key, so both pages agree); the pro mode keeps none
+try {
+  const savedScale = localStorage.getItem(REPORT_SCALE_KEY);
+  if (uiMode === 'simple' && REPORT_SCALE_LABELS[savedScale]) scaleChosen = savedScale;
+  else if (savedScale !== null) localStorage.removeItem(REPORT_SCALE_KEY);
+} catch (e) { /* storage unavailable */ }
 function reportScaleAvailable(engine, runMode) {
   return (engine || 'builtin') === 'builtin' && runMode !== 'verify_only';
 }
@@ -4460,6 +4467,13 @@ function chooseReportScale(value, byUser) {
       else localStorage.removeItem(REPORT_SCALE_KEY);
     } catch (e) { /* storage unavailable */ }
   }
+  syncReportScale();
+}
+// forget the choice (mode switch): the cards go back to the mode's default
+// and the 自動調査 page to the recommended scale
+function forgetReportScale() {
+  scaleChosen = null;
+  try { localStorage.removeItem(REPORT_SCALE_KEY); } catch (e) { /* storage unavailable */ }
   syncReportScale();
 }
 // the scale the next run uses (the simple mode: the shown value, which is
@@ -4641,7 +4655,8 @@ function updateSummaryStrip() {
   }
   if ($('imozuru').checked && imozuruAvailable(source, radioValue('research_engine'), radioValue('run_mode')))
     items.push(['芋づる式', 'ON（原文をたどる）']);
-  if (reportScaleAvailable(radioValue('research_engine'), radioValue('run_mode')))
+  // レポートの規模: a full run looks exactly as before (no row)
+  if (shownReportScale() !== 'full' && reportScaleAvailable(radioValue('research_engine'), radioValue('run_mode')))
     items.push(['規模', REPORT_SCALE_LABELS[shownReportScale()] || shownReportScale()]);
   items.push(['再利用', $('cache_reuse').checked ? ($('refresh_fetched').checked ? 'ON（鮮度優先で更新確認）' : 'ON') : 'OFF']);
   items.push(['計画確認', $('plan_review').checked ? ($('plan_review_mode').value === 'auto60' ? '60秒で自動開始' : '操作を待つ') : 'なし']);
@@ -4982,9 +4997,10 @@ function historyParams(ps, res) {
   // ledger, else the recorded parameter), and whether sections were cut
   const sc = (res.scale && typeof res.scale === 'object') ? res.scale : null;
   const scaleName = (sc && sc.scale) || (ext ? '' : ps.report_scale);
-  if (scaleName && (scaleName !== 'full' || ps.report_scale)) {
+  // (a full run has no 規模 row: it looks exactly as before)
+  if (scaleName && scaleName !== 'full') {
     const cut = sc ? scaleCutText(sc) : '';
-    add('規模', (REPORT_SCALE_LABELS[scaleName] || scaleName) + (cut ? `（${cut}）` : ''), scaleName !== 'full');
+    add('規模', (REPORT_SCALE_LABELS[scaleName] || scaleName) + (cut ? `（${cut}）` : ''), true);
   }
   const chars = Number(ps.preferred_body_chars) || 0;
   // the setting, then (when known) what the body actually came to
@@ -5411,7 +5427,7 @@ function renderSimpleSummary() {
     b(SIMPLE_FORMAT_LABELS[radioValue('simple_output_format')] || 'Word'),
     b(radioValue('simple_language') === 'en' ? 'English' : '日本語'),
     `資料 ${b(LABELS.source_mode[source] || source)}`];
-  if (scale) runItems.push(`規模 ${b(REPORT_SCALE_LABELS[scale] || scale)}`);
+  if (scale && scale !== 'full') runItems.push(`規模 ${b(REPORT_SCALE_LABELS[scale] || scale)}`);
   if (source === 'local' || source === 'hybrid') runItems.push(`ファイル ${b(uploadedDocs.filter(x => x.readable).length + '件')}`);
   if (source === 'urls' || source === 'urls_web') {
     runItems.push(`URL ${b($('source_urls').value.split('\n').map(s => s.trim()).filter(Boolean).length + '件')}`);
@@ -5501,7 +5517,10 @@ function applyParamsToSimple(p, query) {
     $('url_crawl_depth').checked = p.url_crawl_depth === true || Number(p.url_crawl_depth) > 0;
   if (Array.isArray(p.preferred_domains)) $('preferred_domains').value = p.preferred_domains.join(', ');
   $('imozuru').checked = flagOn(p.imozuru);      // not recorded = the run did not use it
-  chooseReportScale(p.report_scale || null);     // not recorded = the recommended scale
+  // a simple run records the scale it resolved to; only one the user
+  // chose by hand is a choice — otherwise the cards follow the
+  // recommendation of the provider again
+  chooseReportScale(flagOn(p.report_scale_chosen) ? p.report_scale : null);
   if (Object.prototype.hasOwnProperty.call(SIMPLE_FORMAT_LABELS, p.output_format)) setRadio('simple_output_format', p.output_format);
   if (p.language === 'ja' || p.language === 'en') setRadio('simple_language', p.language);
   applyModeVisibility(); updateSummaryStrip(); renderDelegationNotice();
@@ -5652,6 +5671,9 @@ function setUiMode(mode, opts = {}) {
     clearFieldErrors();
     $('formError').className = 'banner';
     $('formError').textContent = '';
+    // レポートの規模: a choice belongs to the mode it was made in — the
+    // pro mode starts at フル, the simple mode at the recommended scale
+    forgetReportScale();
   }
   applyModeVisibility(); updateSummaryStrip(); renderDelegationNotice();
 }

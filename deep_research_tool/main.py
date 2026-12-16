@@ -1618,8 +1618,24 @@ class DeepResearchTool:
         # --- report scale (neutral / timesaver; None = full) -------------
         # the ledger of the body / evidence / time budgets; its clock
         # starts here, at the start of the run
+        # A resumed run (also the re-research of a revision, which resumes a
+        # prepared session) works on chapters that already exist: it takes
+        # the scale those were made with (absent = full), never this
+        # request's, and its clock continues where the interrupted run
+        # stopped instead of starting a fresh time budget.
+        carried_minutes = 0.0
+        if resume_from:
+            recorded = self._recorded_run_config(resume_from)
+            if recorded is not None:
+                from .revision import inherit_report_scale
+                inherit_report_scale(self.config, recorded, "add")
+                try:
+                    carried_minutes = max(0.0, float(recorded.get("scale_elapsed_minutes") or 0))
+                except (TypeError, ValueError):
+                    carried_minutes = 0.0
         scale_settings = apply_report_scale(self.config)
-        self.scale_budget = (ScaleBudget(scale_settings, clock=self.scale_clock)
+        self.scale_budget = (ScaleBudget(scale_settings, clock=self.scale_clock,
+                                         elapsed_minutes=carried_minutes)
                              if scale_settings.active else None)
         # --- page / extraction reuse cache (local disk, under output) ----
         from .research.fetch_cache import FetchCache
@@ -1900,6 +1916,8 @@ class DeepResearchTool:
             if self._skip_stage("deep_think", progress_callback,
                                 require=str(self._stage_json_path("deep_think"))):
                 deep_think_results = self._load_stage_json("deep_think")
+            elif self._scale_time_skip("deep_think"):
+                pass        # report scale: past the time budget
             else:
                 session, deep_think_results = self.stage_timings.call("deep_think", self._apply_deep_think,
                     session=session,
@@ -2027,6 +2045,8 @@ class DeepResearchTool:
             if isinstance(saved_fermi, dict):
                 fermi_results = saved_fermi.get("results")
                 fermi_markdown = saved_fermi.get("markdown") or ""
+            elif self._scale_time_skip("fermi"):
+                pass        # report scale: past the time budget
             else:
                 if progress_callback:
                     progress_callback("Running Fermi estimation...", 0)
@@ -2670,6 +2690,43 @@ class DeepResearchTool:
             **({"scale": scale_summary} if scale_summary is not None else {}),
         }
 
+    @staticmethod
+    def _recorded_run_config(session_path) -> Optional[Dict[str, Any]]:
+        """The run_config a saved session recorded ({} when it has none;
+        None when the file cannot be read)."""
+        try:
+            data = json.loads(Path(session_path).read_text(encoding="utf-8"))
+            recorded = data.get("run_config") if isinstance(data, dict) else None
+            return dict(recorded) if isinstance(recorded, dict) else {}
+        except Exception:
+            return None
+
+    # optional stages a timesaver run drops once its time budget is
+    # exceeded: ledger name -> what the report's warnings call it
+    _SCALE_OPTIONAL_STAGES = {
+        "deep_think": "DeepThink（深掘り考察）",
+        "fermi": "フェルミ推定",
+        "table_extraction": "表の抽出",
+        "web_image_collection": "Web 画像の収集",
+    }
+
+    def _scale_time_skip(self, stage: str) -> bool:
+        """True when ``stage`` (an optional one) must be skipped because a
+        timesaver run is past its time budget; recorded in the ledger and
+        in the report's warnings. Asked right before the stage starts."""
+        budget = getattr(self, "scale_budget", None)
+        if budget is None or not budget.time_exceeded(stage):
+            return False
+        if stage not in budget.skipped_stages:
+            label = self._SCALE_OPTIONAL_STAGES.get(stage, stage)
+            print(f"[Scale] time budget exceeded: skipping {stage}")
+            ResearchWarnings.get_instance().add(
+                ResearchWarnings.MEDIUM, "ReportScale",
+                f"時間の目安（約{budget.settings.time_budget_minutes:g}分）を超えたため、"
+                f"{label}を省きました。")
+        budget.skip_stage(stage)
+        return True
+
     def _write_scale_budget(self, session, gen_result, run_token_stats) -> Optional[Dict[str, Any]]:
         """Write ``budget_<session>.json`` (scale, budgets, per-section
         quota / evidence / target / actual size / stop reason, measured
@@ -2792,6 +2849,19 @@ class DeepResearchTool:
                 pass
         self._resuming = False
         self.run_state = None
+        # report scale: a verify-only run works on a report that exists.
+        # It takes the scale that report was made with — the saved
+        # session's recorded run_config; absent, or an external report
+        # file = full — never the recommended settings or this request's:
+        # a body budget must not compress a report that was not made
+        # under one. No ledger: nothing is researched here.
+        from .revision import inherit_report_scale
+        inherit_report_scale(
+            self.config,
+            (self._recorded_run_config(session_path) or {}) if session_path else {},
+            "add")
+        apply_report_scale(self.config)
+        self.scale_budget = None
         try:
             self.search_client.concurrency_limiter = run_limits
         except Exception:
@@ -4851,6 +4921,15 @@ Output only the text (no JSON, no heading):"""
         use_spec = (self.config.report.chart_engine == "spec"
                     and numerical_store is not None)
         self.charts_html_path = None
+        # report scale "timesaver", time budget exceeded: the table
+        # extraction (LLM) and the Web image collection (downloads) are
+        # optional — they are not asked for; charts keep their small cap
+        include_images = bool(self.config.report.auto_figures_include_images)
+        include_tables = bool(self.config.report.auto_figures_include_tables)
+        if include_images and self._scale_time_skip("web_image_collection"):
+            include_images = False
+        if include_tables and self._scale_time_skip("table_extraction"):
+            include_tables = False
         try:
             if use_spec:
                 # images / tables as before; charts from the per-chapter
@@ -4859,8 +4938,8 @@ Output only the text (no JSON, no heading):"""
                     session=session,
                     evidence_locker=evidence_locker,
                     recommendations=[],
-                    include_images=self.config.report.auto_figures_include_images,
-                    include_tables=self.config.report.auto_figures_include_tables,
+                    include_images=include_images,
+                    include_tables=include_tables,
                     demoted_tables=[],
                 )
                 if self.config.report.auto_figures_include_charts:
@@ -4871,8 +4950,8 @@ Output only the text (no JSON, no heading):"""
                     session=session,
                     evidence_locker=evidence_locker,
                     recommendations=chart_recommendations,
-                    include_images=self.config.report.auto_figures_include_images,
-                    include_tables=self.config.report.auto_figures_include_tables,
+                    include_images=include_images,
+                    include_tables=include_tables,
                     demoted_tables=demoted_tables,
                 )
             else:
@@ -4880,8 +4959,8 @@ Output only the text (no JSON, no heading):"""
                 collection = generator.generate_figures_and_tables(
                     session=session,
                     evidence_locker=evidence_locker,
-                    include_images=self.config.report.auto_figures_include_images,
-                    include_tables=self.config.report.auto_figures_include_tables,
+                    include_images=include_images,
+                    include_tables=include_tables,
                     include_charts=self.config.report.auto_figures_include_charts,
                 )
         except Exception as e:

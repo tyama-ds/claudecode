@@ -441,6 +441,9 @@ def build_revised_session(parent: ResearchSession, rp: RevisionPlan, *, k: int =
             }
     session.completed_sections = kept
     session.run_config = dict(parent.run_config or {})
+    # report scale: the re-research is a run of its own — its time budget
+    # starts at zero, not where the original run's clock stopped
+    session.run_config.pop("scale_elapsed_minutes", None)
     session.run_config.update({
         "parent_session_id": parent.session_id,
         "revision_mode": rp.mode,
@@ -453,15 +456,19 @@ def build_revised_session(parent: ResearchSession, rp: RevisionPlan, *, k: int =
 
 def inherit_report_scale(config, parent_run_config: Optional[Dict[str, Any]],
                          mode: str = "add") -> bool:
-    """Give a re-research the report scale of the original run.
+    """Give a run that works on an existing report the report scale that
+    report was made with.
 
-    add / revise keep chapters of the original as they are, so the
-    original's scale always applies (a snapshot without one = full: a body
-    budget must never compress the kept chapters of a full report).
+    add / revise (and a resumed run, a verify-only run: anything that
+    keeps chapters as they are): the original's scale and its body / time
+    budgets ALWAYS apply — a snapshot without a scale = full, because a
+    body budget must never compress the chapters of a report that was not
+    made under one, and a 60,000-character neutral report must not be
+    revised against the default 30,000.
     full (research from scratch): the settings win when they choose
-    neutral / timesaver, otherwise the original's scale is taken over.
-    The original's body and time budgets come with its scale. Returns
-    True when the config was changed."""
+    neutral / timesaver, otherwise the original's scale and budgets are
+    taken over.
+    Returns True when the config was changed."""
     rc = getattr(config, "research", None)
     if rc is None:
         return False
@@ -472,15 +479,16 @@ def inherit_report_scale(config, parent_run_config: Optional[Dict[str, Any]],
     current = str(getattr(rc, "report_scale", "full") or "full")
     if mode == "full" and current != "full":
         return False
-    if current == scale:
-        return False
+    changed = current != scale
     rc.report_scale = scale
-    for name in ("scale_body_chars", "scale_time_budget_minutes"):
-        value = snapshot.get(name)
-        if scale != "full" and isinstance(value, int) \
-                and not isinstance(value, bool) and value > 0:
-            setattr(rc, name, value)
-    return True
+    if scale != "full":
+        for name in ("scale_body_chars", "scale_time_budget_minutes"):
+            value = snapshot.get(name)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0 \
+                    and getattr(rc, name, None) != value:
+                setattr(rc, name, value)
+                changed = True
+    return changed
 
 
 def seed_locker(parent_evidence_path: Optional[Path], session_id: str,

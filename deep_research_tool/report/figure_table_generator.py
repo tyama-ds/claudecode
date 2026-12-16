@@ -25,7 +25,12 @@ from urllib.parse import urlparse, urljoin
 
 import requests
 from ..utils.concurrency import ContextThreadPoolExecutor
+from ..utils.url_guard import check_public_http_url
 from . import web_images
+
+
+class BlockedUrl(Exception):
+    """A URL (or a redirect target) that is not a public http(s) address."""
 
 
 class FigureType(str, Enum):
@@ -407,6 +412,9 @@ class FigureTableGenerator:
         # sections are processed in parallel.
         import threading as _threading
         self._image_dedup_lock = _threading.Lock()
+        # why the last download of this thread gave nothing (blocked_url,
+        # too_large); sections are processed in parallel
+        self._download_state = _threading.local()
         self._used_image_urls = set()
         self._used_image_hashes = set()
 
@@ -467,7 +475,8 @@ class FigureTableGenerator:
         return not self._inspect_downloaded_image(image_path, image_data, has_caption)[0]
 
     def _inspect_downloaded_image(self, image_path, image_data,
-                                  has_caption: bool = False) -> Tuple[str, Dict[str, Any]]:
+                                  has_caption: bool = False,
+                                  figure_context: bool = False) -> Tuple[str, Dict[str, Any]]:
         """(reason code or '', properties) for a downloaded image.
 
         Logos rarely announce themselves in the URL; the reliable signal is
@@ -483,7 +492,8 @@ class FigureTableGenerator:
                 return web_images.REASON_DOWNLOAD, {}
         except Exception:
             return web_images.REASON_DOWNLOAD, {}
-        return web_images.inspect_image_bytes(raw, has_caption=has_caption)
+        return web_images.inspect_image_bytes(
+            raw, has_caption=has_caption, figure_context=figure_context)
 
     def _section_image_limit(self, section_data: Dict[str, Any]) -> int:
         """Upper bound of web images for a section: proportional to its
@@ -502,7 +512,10 @@ class FigureTableGenerator:
         check-then-add race would let the same image through twice.
         """
         import hashlib
-        key = (src or "").split("?")[0].split("#")[0]
+        # the query string is part of the address ('/_next/image?url=a.png'
+        # and '?url=b.png' are two pictures); the same picture under two
+        # addresses is caught by the content hash
+        key = (src or "").split("#")[0]
         try:
             raw = image_data if image_data else (
                 Path(image_path).read_bytes() if image_path else b"")
@@ -1087,23 +1100,92 @@ class FigureTableGenerator:
             out[sid] = texts
         return out
 
+    # redirect hops followed (each one checked) for pages and images
+    MAX_REDIRECTS = 5
+
+    def _guarded_get(self, url: str, headers: Dict[str, str], timeout):
+        """GET for addresses that come from web pages (evidence URLs,
+        <img src>): http(s) only and never the local machine, the private
+        network or a metadata service. Redirects are followed by hand so
+        that EVERY hop is checked before it is requested; a refused hop
+        raises BlockedUrl. A host that cannot be resolved here is refused
+        too. The body is not read yet (see _read_limited)."""
+        current = url
+        visited = set()
+        for _hop in range(self.MAX_REDIRECTS + 1):
+            ok, why = check_public_http_url(current)
+            if not ok:
+                raise BlockedUrl(f"{why}: {current[:120]}")
+            if current in visited:
+                raise requests.exceptions.TooManyRedirects(f"redirect loop at {current[:120]}")
+            visited.add(current)
+            with self._leaf_permit():
+                response = requests.get(
+                    current,
+                    timeout=timeout,
+                    headers=headers,
+                    proxies=self.proxies,
+                    verify=self.verify_ssl,
+                    allow_redirects=False,
+                    stream=True,
+                )
+            location = (getattr(response, "headers", None) or {}).get("Location")
+            if getattr(response, "status_code", 200) in (301, 302, 303, 307, 308) and location:
+                try:
+                    response.close()
+                except Exception:
+                    pass
+                current = urljoin(current, str(location).strip())
+                continue
+            return response
+        raise requests.exceptions.TooManyRedirects(
+            f"more than {self.MAX_REDIRECTS} redirects from {url[:120]}")
+
+    @staticmethod
+    def _read_limited(response, max_bytes: int) -> Optional[bytes]:
+        """The response body, or None when it is larger than max_bytes
+        (declared or actual): reading stops at the limit."""
+        try:
+            declared = int((getattr(response, "headers", None) or {}).get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            declared = 0
+        try:
+            if declared > max_bytes:
+                return None
+            try:
+                chunks, total = [], 0
+                for chunk in response.iter_content(65536):
+                    total += len(chunk)
+                    if total > max_bytes:
+                        return None
+                    chunks.append(chunk)
+                return b"".join(chunks)
+            except TypeError:
+                # a response object without a chunk iterator
+                content = response.content
+                if isinstance(content, (bytes, bytearray)) and len(content) <= max_bytes:
+                    return bytes(content)
+                return None
+        finally:
+            try:
+                response.close()
+            except Exception:
+                pass
+
     def _fetch_page_html(self, url: str):
         """HTML of an evidence page (bytes), or None."""
         try:
-            with self._leaf_permit():
-                response = requests.get(
-                    url,
-                    timeout=(5, 20),
-                    headers={
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                        "Accept-Language": "en-US,en;q=0.9,ja;q=0.8",
-                    },
-                    proxies=self.proxies,
-                    verify=self.verify_ssl,
-                )
+            response = self._guarded_get(
+                url,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "en-US,en;q=0.9,ja;q=0.8",
+                },
+                timeout=(5, 20),
+            )
             response.raise_for_status()
-            return response.content
+            return self._read_limited(response, web_images.MAX_PAGE_DOWNLOAD_BYTES)
         except Exception as e:
             import logging
             logging.getLogger(__name__).info(
@@ -1124,15 +1206,20 @@ class FigureTableGenerator:
                 f"Web images: page not parsed {url[:80]}: {e}")
             return []
 
-    def _gather_image_candidates(self, evidence_locker,
-                                 sections: Dict[str, Any]) -> List[Dict[str, Any]]:
+    def _gather_image_candidates(self, evidence_locker, sections: Dict[str, Any],
+                                 profiles: Optional[Dict[str, Dict[str, float]]] = None,
+                                 ) -> List[Dict[str, Any]]:
         """All image candidates of the report, each tagged with the
         section whose research found its page (`_origin`).
 
         Stored images come first. A section whose stored images hold
-        fewer usable candidates than its limit gets its evidence pages
+        fewer ACCEPTABLE candidates than its limit gets its evidence pages
         re-fetched (at most MAX_EVIDENCE_PAGES, each page once per report).
+        Acceptable = passes the reject rules and matches a section; an
+        image that only has a short alt (sessions saved by an older
+        version) does not stop the re-fetch.
         """
+        profiles = profiles or {}
         pool: List[Dict[str, Any]] = []
         covered_pages: set = set()
         to_fetch: List[Tuple[str, str, str]] = []
@@ -1156,7 +1243,8 @@ class FigureTableGenerator:
                         cand["reject_reason"] = reason
                         if detail:
                             cand["reject_detail"] = detail
-                    else:
+                    elif web_images.best_section(
+                            cand, profiles, self.image_min_score, origin=sid)[0] is not None:
                         usable += 1
                 pool.append(cand)
             if usable >= self._section_image_limit(data):
@@ -1227,9 +1315,9 @@ class FigureTableGenerator:
             entry.update({k: v for k, v in extra.items() if v not in (None, "", {})})
             return entry
 
-        pool = self._gather_image_candidates(evidence_locker, sections)
         profiles = web_images.build_section_profiles(
             self._section_profile_texts(session, evidence_locker, sections))
+        pool = self._gather_image_candidates(evidence_locker, sections, profiles)
 
         # one entry per image address: the instance with the best score
         ranked: Dict[str, Tuple[Dict[str, Any], str, Dict[str, Any]]] = {}
@@ -1242,7 +1330,7 @@ class FigureTableGenerator:
             if reason:
                 rejected_rec.append(_reject(cand, reason, score=detail.get("score")))
                 continue
-            key = (cand.get("src") or "").split("?")[0].split("#")[0]
+            key = (cand.get("src") or "").split("#")[0]
             prev = ranked.get(key)
             if prev is None or detail["score"] > prev[2]["score"]:
                 if prev is not None:
@@ -1269,30 +1357,34 @@ class FigureTableGenerator:
                 page_url = cand.get("page_url", "")
                 image_path, image_data = self._download_image(src, referer=page_url or None)
                 if not (image_path or image_data):
-                    rej.append(_reject(cand, web_images.REASON_DOWNLOAD, section=sid))
+                    why = getattr(self._download_state, "reason", "") or web_images.REASON_DOWNLOAD
+                    rej.append(_reject(cand, why, section=sid))
                     continue
                 reason, props = self._inspect_downloaded_image(
-                    image_path, image_data, has_caption=bool(cand.get("figcaption")))
+                    image_path, image_data, has_caption=bool(cand.get("figcaption")),
+                    figure_context=web_images.says_figure(cand))
                 if not reason and not self._register_image(src, image_path, image_data):
                     reason = web_images.REASON_DUPLICATE
                 if reason:
                     rej.append(_reject(cand, reason, section=sid, properties=props))
                     continue
                 base_caption = web_images.caption_base(cand)
-                page_title = cand.get("page_title", "")
+                # text taken from the page can never add markup to the report
+                page_title = web_images.plain_text(cand.get("page_title", ""), 120)
                 title = base_caption or (
                     "参考図" if self.language == "ja" else "Reference figure")
                 figures.append(Figure(
                     figure_id=f"fig_{sid}_{len(figures) + 1}",
                     figure_type=FigureType.IMAGE,
                     title=title,
-                    caption=self._image_caption(base_caption, page_title, page_url or src),
+                    caption=web_images.plain_text(
+                        self._image_caption(base_caption, page_title, page_url or src)),
                     source_url=src,
                     source_title=page_title,
                     section_id=sid,
                     image_path=image_path,
                     image_data=image_data,
-                    alt_text=cand.get("alt", "") or base_caption,
+                    alt_text=web_images.plain_text(cand.get("alt", "")) or base_caption,
                     width=props.get("width"),
                     height=props.get("height"),
                 ))
@@ -1358,7 +1450,13 @@ class FigureTableGenerator:
         url: str,
         referer: str = None,
     ) -> Tuple[Optional[Path], Optional[bytes]]:
-        """Download an image from URL or decode a base64 data URI."""
+        """Download an image from URL or decode a base64 data URI.
+
+        The address comes from a web page: it is fetched through
+        _guarded_get (public http(s) hosts only, every redirect hop
+        checked) and at most MAX_IMAGE_DOWNLOAD_BYTES are read. Why a
+        download gave nothing is left in self._download_state.reason."""
+        self._download_state.reason = ""
         # Handle base64 data URIs (data:image/png;base64,...)
         if url.startswith('data:'):
             return self._decode_data_uri(url)
@@ -1384,14 +1482,7 @@ class FigureTableGenerator:
         last_exception = None
         for attempt in range(max_retries):
             try:
-                with self._leaf_permit():
-                    response = requests.get(
-                        url,
-                        timeout=(5, 10),
-                        headers=headers,
-                        proxies=self.proxies,
-                        verify=self.verify_ssl,
-                    )
+                response = self._guarded_get(url, headers=headers, timeout=(5, 10))
                 if response.status_code in (429, 503) and attempt < max_retries - 1:
                     wait = 2 ** attempt
                     print(f"[FigureTableGenerator] HTTP {response.status_code} for {url}, retrying in {wait}s...")
@@ -1399,6 +1490,11 @@ class FigureTableGenerator:
                     continue
                 response.raise_for_status()
                 break
+            except BlockedUrl as e:
+                import logging
+                logging.getLogger(__name__).info(f"Web images: address refused ({e})")
+                self._download_state.reason = web_images.REASON_BLOCKED_URL
+                return None, None
             except requests.exceptions.ConnectionError as e:
                 last_exception = e
                 if attempt < max_retries - 1:
@@ -1440,7 +1536,10 @@ class FigureTableGenerator:
                 return None, None
 
             # Validate that the content is actually an image by checking magic bytes
-            content = response.content
+            content = self._read_limited(response, web_images.MAX_IMAGE_DOWNLOAD_BYTES)
+            if content is None:
+                self._download_state.reason = web_images.REASON_TOO_LARGE
+                return None, None
             if len(content) < 8:
                 return None, None
 
@@ -2577,17 +2676,24 @@ Example: line"""
         figure whose image is there gets a number."""
         lines: List[str] = []
         shown = False
+        # a web image's title / caption is text from someone else's page:
+        # written as plain text (no brackets, tags or line breaks that
+        # Markdown would read as markup). Charts are written as before.
+        web = getattr(fig, "figure_type", None) == FigureType.IMAGE
+        title = web_images.plain_text(fig.title) if web else fig.title
         if fig.image_path:
             image_path = Path(fig.image_path) if not isinstance(fig.image_path, Path) else fig.image_path
             if image_path.exists():
                 counter[0] += 1
-                lines += [f'**{figure_heading(counter[0], fig.title, self.language)}**', '',
-                          f'![{fig.title}]({fig.image_path})', '']
+                lines += [f'**{figure_heading(counter[0], title, self.language)}**', '',
+                          f'![{title}]({fig.image_path})', '']
                 shown = True
             else:
                 lines += [f'<!-- {missing_note} not found: {fig.image_path} -->']
         caption = figure_caption_lines(fig) if shown else \
             ([str(fig.caption).strip()] if str(fig.caption or "").strip() else [])
+        if web:
+            caption = [web_images.plain_text(c) for c in caption]
         lines += [f'*{c}*' for c in caption]
         return lines
 
