@@ -4472,8 +4472,12 @@ function applyModeVisibility() {
   // the simple mode always runs the built-in loop with verification: the
   // pro form's hidden run mode / engine never change what it shows
   const simple = uiMode === 'simple';
-  $('startBtn').textContent = simple ? '🚀 調査を開始' : runMode === 'verify_only' ? '🔍 検証を開始' :
+  const startLabel = simple ? '🚀 調査を開始' : runMode === 'verify_only' ? '🔍 検証を開始' :
     (runMode === 'research_only' ? '🚀 調査を開始（検証なし）' : '🚀 調査を開始');
+  // written only when it changes: replacing the text node while the button
+  // is being pressed (a field's change event fires on that press) can
+  // swallow the click
+  if ($('startBtn').textContent !== startLabel) $('startBtn').textContent = startLabel;
   // --- research engine: an external engine plans / searches / writes by
   // itself, from the Web only — local documents and the plan review are
   // shown greyed with the reason, never silently ignored

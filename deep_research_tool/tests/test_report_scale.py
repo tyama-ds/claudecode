@@ -513,7 +513,13 @@ class TestResearchLoop:
             assert "777" in extractor._length_rule()
         assert extractor._target() == default
         # the research loop writes each section under its own target
-        r, session, llm, search, budget = run_scaled(tmp_path)
+        ResearchWarnings.reset()
+        budget = rs.ScaleBudget(settings(body_chars=1000), clock=FakeClock())
+        r = Researcher(llm_client=ScaleLLM(), search_client=FakeSearchClient(),
+                       output_dir=tmp_path, scale=budget,
+                       source_mode=ResearchSourceMode.WEB, crawl_mode=CrawlMode.STANDARD,
+                       use_enhanced_synthesis=False, filter_mode="none",
+                       max_queries_per_iteration=2, max_pages_per_query=2, section_workers=1)
         seen = []
         real = r.content_extractor.synthesize_section_content
 
@@ -521,18 +527,9 @@ class TestResearchLoop:
             seen.append(r.content_extractor._target())
             return real(*a, **k)
 
-        r2, s2, llm2, search2, budget2 = None, None, None, None, None
-        ResearchWarnings.reset()
-        budget2 = rs.ScaleBudget(settings(body_chars=1000), clock=FakeClock())
-        r2 = Researcher(llm_client=ScaleLLM(), search_client=FakeSearchClient(),
-                        output_dir=tmp_path / "b", scale=budget2,
-                        source_mode=ResearchSourceMode.WEB, crawl_mode=CrawlMode.STANDARD,
-                        use_enhanced_synthesis=False, filter_mode="none",
-                        max_queries_per_iteration=2, max_pages_per_query=2, section_workers=1)
-        real = r2.content_extractor.synthesize_section_content
-        r2.content_extractor.synthesize_section_content = spy
-        r2.conduct_research(query="炭素繊維の市場調査", requirements="目次は2章構成でよい")
-        assert seen == [rec.target_chars for rec in budget2.sections()] == [500, 500]
+        r.content_extractor.synthesize_section_content = spy
+        r.conduct_research(query="炭素繊維の市場調査", requirements="目次は2章構成でよい")
+        assert seen == [rec.target_chars for rec in budget.sections()] == [500, 500]
 
     def test_timesaver_gives_late_sections_one_minimal_pass(self, tmp_path):
         clock = FakeClock()
