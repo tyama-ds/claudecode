@@ -423,9 +423,6 @@ class FigureTableGenerator:
     MAX_ASPECT_RATIO = web_images.MAX_WIDE_RATIO
     MIN_IMAGE_BYTES = web_images.MIN_IMAGE_BYTES
 
-    # `max_images_per_section` equal to this is the configuration default,
-    # i.e. "not set": the bound then follows the section's body length
-    DEFAULT_MAX_IMAGES_SENTINEL = 2
     DEFAULT_CHARS_PER_IMAGE = 1000
     # bound used when a section's body length is not known
     FALLBACK_MAX_IMAGES = 2
@@ -492,8 +489,6 @@ class FigureTableGenerator:
         """Upper bound of web images for a section: proportional to its
         body length, capped by an explicitly set maximum."""
         explicit = self.max_images_per_section
-        if explicit is not None and int(explicit) == self.DEFAULT_MAX_IMAGES_SENTINEL:
-            explicit = None
         content = section_data.get("content") if isinstance(section_data, dict) else None
         body_chars = len(content) if isinstance(content, str) and content.strip() else None
         return web_images.image_limit(

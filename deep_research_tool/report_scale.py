@@ -58,6 +58,7 @@ TIMESAVER_IMOZURU_LIMITS = {"imozuru_max_rounds": 2, "imozuru_max_sources": 6,
 TIME_EXCEEDED_QUOTA_FACTOR = 0.5       # reduced quota of a minimal pass
 TIME_EXCEEDED_QUERIES = 1              # queries of a minimal pass
 TIME_EXCEEDED_NUMERIC_EVIDENCE = 12    # chart number extraction cap
+TIMESAVER_NUMERIC_EVIDENCE = 24        # the same cap in a timed run, before the budget is exceeded
 
 STOP_QUOTA = "quota"
 STOP_SATURATED = "saturated"

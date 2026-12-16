@@ -861,10 +861,10 @@ class ReportConfig:
     auto_figures_include_images: bool = True  # Include images from web sources
     auto_figures_include_tables: bool = True  # Include extracted tables
     auto_figures_include_charts: bool = True  # Include generated charts
-    # Upper bound of web images per section. 2 is the "not set" default:
-    # the bound then follows the section's body length (see
-    # auto_figures_image_chars_per_image); any other value caps it.
-    auto_figures_max_images: int = 2
+    # Upper bound of web images per section. None = the bound follows the
+    # section's body length (see auto_figures_image_chars_per_image);
+    # a number caps it.
+    auto_figures_max_images: Optional[int] = None
     # One web image allowed per this many body characters of a section
     # (at least 1). An upper bound, never a target.
     auto_figures_image_chars_per_image: int = 1000
@@ -1423,7 +1423,7 @@ def create_config(
     auto_figures_include_images: bool = True,
     auto_figures_include_tables: bool = True,
     auto_figures_include_charts: bool = True,
-    auto_figures_max_images: int = 2,
+    auto_figures_max_images: Optional[int] = None,
     # Numerical data extraction parameters
     numerical_extraction: bool = True,
     numerical_llm_extraction: bool = True,

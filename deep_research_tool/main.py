@@ -4225,6 +4225,8 @@ class DeepResearchTool:
             output_dir=figures_dir,
             language=self.config.research.language,
             max_images_per_section=self.config.report.auto_figures_max_images,
+            image_min_score=self.config.report.auto_figures_image_min_score,
+            image_chars_per_image=self.config.report.auto_figures_image_chars_per_image,
             proxies=self.config.proxy.get_proxies_dict(),
             verify_ssl=self.config.proxy.verify_ssl,
             chart_library=self.config.report.chart_library,
@@ -4835,6 +4837,8 @@ Output only the text (no JSON, no heading):"""
             output_dir=figures_dir,
             language=self.config.research.language,
             max_images_per_section=self.config.report.auto_figures_max_images,
+            image_min_score=self.config.report.auto_figures_image_min_score,
+            image_chars_per_image=self.config.report.auto_figures_image_chars_per_image,
             proxies=proxies,
             verify_ssl=self.config.proxy.verify_ssl,
             chart_library=self.config.report.chart_library,
@@ -5471,6 +5475,11 @@ Output only the text (no JSON, no heading):"""
 
         MAX_NUMERIC_EVIDENCE = 80
         scale_budget = getattr(self, "scale_budget", None)
+        if scale_budget is not None and scale_budget.settings.timed:
+            # report scale "timesaver": one LLM call per source read here
+            # would outnumber every other stage of the run
+            from .report_scale import TIMESAVER_NUMERIC_EVIDENCE
+            MAX_NUMERIC_EVIDENCE = TIMESAVER_NUMERIC_EVIDENCE
         if scale_budget is not None and scale_budget.time_exceeded("figures"):
             # report scale "timesaver", time budget exceeded: only a small
             # number of sources are read for chart numbers
@@ -6033,7 +6042,7 @@ def run_research(
     auto_figures_include_images: bool = True,
     auto_figures_include_tables: bool = True,
     auto_figures_include_charts: bool = True,
-    auto_figures_max_images: int = 2,
+    auto_figures_max_images: Optional[int] = None,
     # Format strictness
     strict_format: bool = False,
     # Fermi estimation parameters

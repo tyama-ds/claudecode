@@ -1268,8 +1268,8 @@ def verify(
 @click.option(
     "--max-images",
     type=int,
-    default=2,
-    help="Maximum images per section"
+    default=None,
+    help="Maximum images per section (default: 1 per 1,000 body characters)"
 )
 def add_figures(
     session_path: str,
@@ -1279,7 +1279,7 @@ def add_figures(
     include_tables: bool,
     include_charts: bool,
     provider: Optional[str],
-    max_images: int,
+    max_images: Optional[int],
 ):
     """
     Add figures and tables to an existing report.
@@ -1359,7 +1359,7 @@ def add_figures(
         console.print(f"  - Images: {'Yes' if include_images else 'No'}")
         console.print(f"  - Tables: {'Yes' if include_tables else 'No'}")
         console.print(f"  - Charts: {'Yes' if include_charts else 'No'}")
-        console.print(f"  - Max images per section: {max_images}")
+        console.print(f"  - Max images per section: {max_images if max_images is not None else '1 per 1,000 characters'}")
         console.print()
 
         # Create generator
