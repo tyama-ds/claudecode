@@ -710,6 +710,30 @@ body[data-ui-mode="simple"] #viewNew.sel { grid-template-columns: minmax(0, 640p
 .simple-rec .err { color: var(--error); }
 .field-missing { border-color: var(--error) !important; box-shadow: 0 0 0 3px color-mix(in srgb, var(--error) 22%, transparent); }
 .missing-msg { color: var(--error); font-size: 12px; margin-top: 4px; line-height: 1.5; }
+/* group heading + ⓘ (the long explanations live in the popover) */
+.ghead { display: flex; align-items: center; gap: 6px; margin: 14px 0 6px; }
+.ghead > label { margin: 0; }
+button.info { flex: none; position: relative; width: 18px; height: 18px; min-width: 0; padding: 0; border-radius: 50%;
+  border: 1.5px solid var(--muted); background: transparent; color: var(--muted); cursor: pointer;
+  font: italic 700 11px/1 Georgia, "Times New Roman", serif; letter-spacing: 0;
+  display: inline-flex; align-items: center; justify-content: center; }
+button.info::after { content: ""; position: absolute; inset: -7px; }   /* a larger target for a finger */
+button.info:hover:not(:disabled), button.info[aria-expanded="true"] { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
+.info-pop { position: fixed; left: 0; top: 0; z-index: 70; box-sizing: border-box; width: max-content; max-width: 380px;
+  overflow-y: auto; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--accent);
+  background: var(--card); color: var(--text); box-shadow: 0 10px 30px rgba(0,0,0,.28);
+  font-size: 12px; font-weight: 400; line-height: 1.65; text-align: left; pointer-events: none; }
+.info-pop.pinned { pointer-events: auto; }
+.info-pop[hidden] { display: none; }
+.info-pop .ttl { font-weight: 700; margin-bottom: 4px; }
+.info-pop ul { margin: 0; padding-left: 16px; }
+.info-pop li { margin: 2px 0; overflow-wrap: anywhere; }
+/* skill: optional add-ons, one checkbox each */
+.skill-list { display: grid; gap: 6px; }
+.skill-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.skill-row .check { margin: 0; }
+.skill-row .t { font-weight: 700; color: var(--text); }
+.skill-row .d { font-size: 11px; color: var(--muted); line-height: 1.5; }
 .mode-badge { display: inline-block; font-size: 11px; font-weight: 700; border-radius: 999px; padding: 0 8px; margin-left: 4px;
   border: 1px solid var(--border); color: var(--muted); vertical-align: 1px; }
 .mode-badge.simple { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
@@ -1085,23 +1109,22 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
   <div class="view sel" data-view="new" id="viewNew">
     <div class="view-col">
   <section class="card" id="presetCard" data-pro>
-    <h2><span class="n">💾</span>フォームの保存（プリセット）</h2>
+    <h2><span class="n">💾</span>フォームの保存（プリセット）<button type="button" class="info" data-info="form_presets" aria-label="説明" aria-expanded="false" aria-controls="infoPop">i</button></h2>
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
       <select id="formPresetSelect" aria-label="保存した設定プリセット" style="width:auto;min-width:180px"><option value="">— 保存した設定を読み込む —</option></select>
       <button type="button" class="secondary" id="formPresetSaveBtn">現在の設定を保存</button>
       <button type="button" class="secondary" id="formPresetDeleteBtn">選択中を削除</button>
     </div>
-    <p class="hint">下のフォームの内容（詳細設定を含む）をこのブラウザに保存して、次回呼び出せます。APIキーは含みません。</p>
   </section>
   <!-- ==================== 設定フォーム ==================== -->
   <section class="card" id="formCard">
-    <h2><span class="n">1</span>新規調査</h2>
+    <h2><span class="n">1</span>新規調査<button type="button" class="info" data-info="form" aria-label="説明" aria-expanded="false" aria-controls="infoPop">i</button></h2>
     <!-- シンプル → プロ: what the simple mode applied, now in the form -->
     <div class="banner" id="proSwitchNote" role="status" data-pro></div>
-    <p class="hint" data-simple style="margin-top:0">調査テーマを入れて開始すると、推奨設定で調査します。AI の接続（APIキー・ローカルLLMのURL）は右上の <b>⚙ 設定</b>、細かい設定は <b>プロ</b> モードで変えられます。</p>
+    <p class="hint" data-simple style="margin-top:0">調査テーマを入れて開始すると、推奨設定で調査します。</p>
 
     <!-- 0. 実行モード -->
-    <label id="runModeLabel" data-pro>実行モード</label>
+    <div class="ghead" data-pro><label id="runModeLabel">実行モード</label><button type="button" class="info" data-info="run_mode" aria-label="説明" aria-expanded="false" aria-controls="infoPop">i</button></div>
     <div class="mode-cards mode-cards-3" id="runModes" role="radiogroup" aria-labelledby="runModeLabel" data-pro>
       <label class="mode-card sel"><input type="radio" name="run_mode" value="research_verify" checked>
         <span class="t">検証入り調査</span><span class="d">　調査→執筆→根拠との照合と修正（既定）</span></label>
@@ -1117,7 +1140,7 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
       <input type="file" id="verifyReportFile" accept=".md,.markdown,.txt,.docx">
       <label for="verifyEvidenceFile">根拠 JSON（任意。このツールが出力した evidence_*.json）</label>
       <input type="file" id="verifyEvidenceFile" accept=".json">
-      <p class="hint">外部レポートは見出しごとに章として読み込みます。根拠が無い主張は Web を検索して根拠を集めてから判定し、修正した本文・検証レポートを出力します。LLM・検索・検証の設定は下の項目をそのまま使います（調査テーマは任意。空欄ならレポートの題名を使います）。</p>
+      <p class="hint">外部レポートは見出しごとに章として読み込みます（調査テーマは任意）。</p>
     </div>
 
     <!-- 0b. 調査エンジン（誰が調査するか） -->
@@ -1147,7 +1170,7 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
     <textarea id="requirements" data-pro placeholder="例: 経営層向けに簡潔に。直近5年の市場規模データを重視。主要3社の比較を必須。"></textarea>
 
     <!-- 2. どの資料を使うか -->
-    <label id="sourceLabel">使用する資料</label>
+    <div class="ghead"><label id="sourceLabel">使用する資料</label><button type="button" class="info" data-info="source" aria-label="説明" aria-expanded="false" aria-controls="infoPop">i</button></div>
     <div class="mode-cards mode-cards-auto" id="sourceModes" role="radiogroup" aria-labelledby="sourceLabel">
       <label class="mode-card sel"><input type="radio" name="source_mode" value="web" checked>
         <span class="t">Web only</span><span class="d">　Web を検索して集める</span></label>
@@ -1161,13 +1184,13 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
         <span class="t">Listed URLs + Web</span><span class="d">　入力した URL を優先し、足りない分だけ Web を検索する</span></label>
     </div>
     <div id="urlBox" style="display:none">
-      <label for="source_urls">指定 URL（1 行 1 つ。ページ・PDF・Word など）</label>
+      <div class="ghead"><label for="source_urls">指定 URL（1 行 1 つ。ページ・PDF・Word など）</label><button type="button" class="info" data-info="source_urls" aria-label="説明" aria-expanded="false" aria-controls="infoPop">i</button></div>
       <textarea id="source_urls" placeholder="https://www.example.go.jp/report/2026/&#10;https://www.example.com/ir/annual.pdf" aria-describedby="urlHint"></textarea>
       <div style="display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;margin-top:6px">
         <label class="check" style="margin:0"><input type="checkbox" id="url_crawl_depth"> 同一サイト内のリンク先も読む（1 段・最大 30 ページ）</label>
         <button type="button" class="secondary" id="urlPrecheckBtn">取得を確認</button>
       </div>
-      <p class="hint" id="urlHint">開始時にページを取得して「手元の資料」と同じ仕組みに登録します。取得できない URL は要確認事項に残し、1 件も読めなければ開始しません。</p>
+      <p class="hint" id="urlHint">開始時にページを取得します。1 件も読めなければ開始しません。</p>
       <div id="urlPrecheckResult" class="doclist" aria-live="polite"></div>
       <div id="preferredDomainsField" style="display:none">
         <label for="preferred_domains">優先する検索サイト（任意・ドメイン。カンマ区切り）</label>
@@ -1185,7 +1208,7 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
       <details style="margin-top:8px" data-pro>
         <summary>サーバー側のファイルパスを直接指定（詳細）</summary>
         <div class="body">
-          <p class="hint">この欄は<b>サーバーが動いているPC上のパス</b>です。ブラウザ端末のファイルは上のアップロードを使ってください。フォルダ指定可（pdf/docx/txt/md等を自動検出）。</p>
+          <div class="ghead" style="margin-top:0"><label for="local_documents">サーバーが動いている PC 上のパス（1 行 1 つ）</label><button type="button" class="info" data-info="server_paths" aria-label="説明" aria-expanded="false" aria-controls="infoPop">i</button></div>
           <textarea id="local_documents" placeholder="C:\docs\市場調査レポート.pdf&#10;/home/user/documents/"></textarea>
           <button type="button" class="secondary" id="precheckBtn">読み取り可否を確認</button>
           <div id="precheckResult" class="doclist" aria-live="polite"></div>
@@ -1193,16 +1216,18 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
       </details>
     </div>
 
-    <!-- 芋づる式 (imozuru): both modes; only with Web search and the built-in loop -->
-    <div id="imozuruBox" style="margin-top:10px">
-      <label class="check" style="margin:0"><input type="checkbox" id="imozuru" aria-describedby="imozuruHint"> 芋づる式（imozuru）で原文をたどる</label>
-      <p class="hint" id="imozuruHint">リンク・引用・著者をたどって原文を探し、取得した本文を保存して根拠に加えます。時間と LLM の呼び出しが増えます（既定の上限: 3 周・12 ページ・LLM は約 5 回＋章ごとに最大 2 回）。</p>
+    <!-- skill: optional add-ons to the research, one checkbox each. The rows
+         are rendered from SKILLS (renderSkills); today: imozuru (#imozuruBox
+         > #imozuru), in both modes, only with Web search and the built-in loop -->
+    <div id="skillGroup" style="margin-top:10px">
+      <div class="ghead"><label id="skillLabel">skill</label></div>
+      <div class="skill-list" id="skillList" role="group" aria-labelledby="skillLabel"></div>
     </div>
 
     <!-- レポートの規模 (report scale): both modes; built-in research engine only -->
     <div id="reportScale" style="margin-top:10px">
-      <label id="reportScaleLabel">レポートの規模</label>
-      <div class="mode-cards mode-cards-auto" id="reportScaleCards" role="radiogroup" aria-labelledby="reportScaleLabel" aria-describedby="reportScaleHint">
+      <div class="ghead"><label id="reportScaleLabel">レポートの規模</label><button type="button" class="info" data-info="scale" aria-label="説明" aria-expanded="false" aria-controls="infoPop">i</button></div>
+      <div class="mode-cards mode-cards-auto" id="reportScaleCards" role="radiogroup" aria-labelledby="reportScaleLabel" aria-describedby="reportScaleEngineNote">
         <label class="mode-card"><input type="radio" name="report_scale" value="saving">
           <span class="t">saving</span><span class="d">　約3万字・約40分で打ち切る</span></label>
         <label class="mode-card"><input type="radio" name="report_scale" value="neutral">
@@ -1210,7 +1235,7 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
         <label class="mode-card sel"><input type="radio" name="report_scale" value="pro" checked>
           <span class="t">pro</span><span class="d">　長文・長時間（従来どおり）</span></label>
       </div>
-      <p class="hint" id="reportScaleHint">saving と neutral は、章ごとに集める根拠の数を決め、根拠が少ない章は水増しせず短く書きます（要旨・参考文献・付録は約3万字に含みません）。内蔵の調査エンジンにだけ効きます。<span id="reportScaleEngineNote"></span></p>
+      <p class="hint" id="reportScaleEngineNote" aria-live="polite" style="display:none"></p>
     </div>
 
     <!-- シンプル: 出力形式と言語だけ（ほかは推奨設定） -->
@@ -1232,7 +1257,7 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
     </div>
 
     <!-- 3. どの仕上がりにするか -->
-    <label id="deliverableLabel" data-pro>仕上がり</label>
+    <div class="ghead" data-pro><label id="deliverableLabel">仕上がり</label><button type="button" class="info" data-info="deliverable" aria-label="説明" aria-expanded="false" aria-controls="infoPop">i</button></div>
     <div class="mode-cards mode-cards-3" id="deliverableModes" role="radiogroup" aria-labelledby="deliverableLabel" data-pro>
       <label class="mode-card"><input type="radio" name="deliverable" value="summary">
         <span class="t">要約</span><span class="d">　要点中心・約4,000字</span></label>
@@ -1254,7 +1279,7 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
     </div>
 
     <!-- 4. どこまで時間をかけるか -->
-    <label id="presetLabel" data-pro>調査全体のプリセット（時間のかけ方）　<span class="hint" style="display:inline">※検証モードのプリセットとは別です</span></label>
+    <div class="ghead" data-pro><label id="presetLabel">調査全体のプリセット（時間のかけ方）　<span class="hint" style="display:inline">※検証モードのプリセットとは別です</span></label><button type="button" class="info" data-info="research_preset" aria-label="説明" aria-expanded="false" aria-controls="infoPop">i</button></div>
     <div class="mode-cards mode-cards-3" id="presetModes" role="radiogroup" aria-labelledby="presetLabel" data-pro>
       <label class="mode-card"><input type="radio" name="research_preset" value="quick">
         <span class="t">短時間</span><span class="d">　最小限の収集・高速検証</span></label>
@@ -1287,8 +1312,7 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
     <div class="view-col" data-pro>
   <!-- ==================== 詳細設定（この調査の条件） ==================== -->
   <section class="card" id="advancedCard">
-    <h2><span class="n">🔧</span>詳細設定（この調査の条件）</h2>
-    <p class="hint">AIモデル・調査の深さ・取得・図表・検証・並列。左のフォームの仕上がりとプリセットで決まる値を、ここで個別に上書きできます。</p>
+    <h2><span class="n">🔧</span>詳細設定（この調査の条件）<button type="button" class="info" data-info="advanced" aria-label="説明" aria-expanded="false" aria-controls="infoPop">i</button></h2>
     <details id="advancedSettings">
       <summary>🔧 詳細設定（選択中のモードに関係する項目のみ表示）</summary>
       <div class="body">
@@ -1313,9 +1337,9 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
                   <label class="mode-card"><input type="radio" name="crawl_mode" value="ai_crawl_selenium">
                     <span class="t">AIクロール（ブラウザ）</span><span class="d">　ブラウザで開いて取得（JavaScript で表示するサイト向け）</span></label>
                 </div>
-                <label>⚙ 全体の並列ワーカー数（1〜16。LLM・通信の同時実行数の上限。DeepThink・図表などの個別ワーカー数はこの範囲内で機能タブから調整）</label>
+                <div class="ghead"><label for="parallel_max_workers">⚙ 全体の並列ワーカー数（1〜16）</label><button type="button" class="info" data-info="parallel_workers" aria-label="説明" aria-expanded="false" aria-controls="infoPop">i</button></div>
                 <input type="number" id="parallel_max_workers" value="8" min="1" max="16" step="1" style="width:100px">
-                <label for="research_section_workers">章の並列調査数（1〜8。複数の章を同時に調査・執筆。1 で従来どおり章を順番に処理。AIクロールとブラウザ検索では常に 1）</label>
+                <div class="ghead"><label for="research_section_workers">章の並列調査数（1〜8）</label><button type="button" class="info" data-info="section_workers" aria-label="説明" aria-expanded="false" aria-controls="infoPop">i</button></div>
                 <input type="number" id="research_section_workers" value="2" min="1" max="8" step="1" style="width:100px">
                 <div class="grid2">
                   <div data-crawl="aicrawl ai_crawl_selenium"><label for="ai_crawl_max_pages">最大取得ページ数 / 章</label><input type="number" id="ai_crawl_max_pages" value="15" min="3" max="50"></div>
@@ -1330,13 +1354,11 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
                     <option value="edge">Microsoft Edge</option>
                     <option value="firefox">Firefox</option>
                   </select>
-                  <label for="driver_path">WebDriverのパス（Selenium使用時。空欄=自動ダウンロードを試行）</label>
+                  <div class="ghead"><label for="driver_path">WebDriverのパス（Selenium使用時。空欄=自動ダウンロードを試行）</label><button type="button" class="info" data-info="driver_path" aria-label="説明" aria-expanded="false" aria-controls="infoPop">i</button></div>
                   <input type="text" id="driver_path" placeholder="C:\tools\msedgedriver.exe / /usr/local/bin/chromedriver">
-                  <p class="hint">社内ネットワーク等でドライバの自動ダウンロードが失敗する場合は、ブラウザのバージョンに合ったWebDriver（msedgedriver / chromedriver / geckodriver）を手動配置し、そのフルパスを指定してください。環境変数 SELENIUM_DRIVER_PATH でも指定できます。</p>
                 </div>
                 <div id="wafBox" data-crawl="standard fast_batch">
-                  <label class="check"><input type="checkbox" id="waf_mitigation" checked> WAF/ボット対策を有効化（標準・高速クロールのページ取得）</label>
-                  <p class="hint">ブラウザ風ヘッダ・接続の再利用・429/5xxの自動リトライ（Retry-After準拠）・同一ドメインへの待機・チャレンジページ検知＋再取得を行います。JSチャレンジ必須のサイトは Selenium系モードが必要です。</p>
+                  <div class="ghead" style="margin:12px 0 0"><label class="check" style="margin:0"><input type="checkbox" id="waf_mitigation" checked> WAF/ボット対策を有効化（標準・高速クロールのページ取得）</label><button type="button" class="info" data-info="waf" aria-label="説明" aria-expanded="false" aria-controls="infoPop">i</button></div>
                   <div><label for="per_domain_delay">同一ドメインへの待機秒数（0=無効。WAFのレート制限回避）</label>
                     <input type="number" id="per_domain_delay" value="1.0" min="0" max="10" step="0.5"></div>
                 </div>
@@ -1379,13 +1401,13 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
                 <label class="check"><input type="checkbox" id="include_images" checked> Webページの画像を含める</label>
                 <label class="check"><input type="checkbox" id="auto_figures" checked> 図表を自動生成してレポートに挿入する（数値データが少ないテーマでは生成されないことがあります）</label>
                 <label class="check"><input type="checkbox" id="v2_enable_polish" checked> 日本語の自然さを磨く推敲パス（V2）</label>
-                <label class="check"><input type="checkbox" id="live_report_word"> 🖋 Wordへライブ書き込み（このサーバーがWindows + Microsoft Word + pywin32 の場合のみ。Wordが起動し、章・グラフが順次書き込まれます）</label>
-                <p class="hint">検証前の内容には【草稿】マークが付き、最終確定時に検証済み本文へ自動で置き換わります。下の「ライブレポート」ペインはどの環境でも利用できます。</p>
+                <div class="ghead" style="margin:12px 0 0"><label class="check" style="margin:0"><input type="checkbox" id="live_report_word"> 🖋 Wordへライブ書き込み（Windows + Microsoft Word + pywin32 のサーバーのみ）</label><button type="button" class="info" data-info="live_word" aria-label="説明" aria-expanded="false" aria-controls="infoPop">i</button></div>
               </div>
             </details>
         <details>
               <summary>📏 文章量と最終検証の設定</summary>
               <div class="body">
+                <div class="ghead" style="margin-top:0"><label>文字数の制約</label><button type="button" class="info" data-info="length" aria-label="説明" aria-expanded="false" aria-controls="infoPop">i</button></div>
                 <div class="grid2">
                   <div>
                     <label>文章量モード</label>
@@ -1403,37 +1425,25 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
                   <div><label>許容幅（0〜0.99）</label>
                     <input type="number" id="length_tolerance" min="0" max="0.99" step="0.05" value="0.20"></div>
                 </div>
-                <p class="hint">下限・上限は明示した場合のみ絶対制約になります。下限未達でも水増しは行わず、追加調査または「調査上の限界」記載で対応します。上限超過が圧縮でも解消しない場合、レポートは警告付きの完了になります。</p>
               </div>
             </details>
         <details>
               <summary>🛡 検証モード（Verification）</summary>
               <div class="body">
-                <div class="mode-cards" id="verifyModes" style="flex-wrap:wrap">
+                <div class="ghead" style="margin-top:0"><label id="verifyLabel">検証モード</label><button type="button" class="info" data-info="verify" aria-label="説明" aria-expanded="false" aria-controls="infoPop">i</button></div>
+                <div class="mode-cards" id="verifyModes" role="radiogroup" aria-labelledby="verifyLabel" style="flex-wrap:wrap">
                   <label class="mode-card"><input type="radio" name="verification_profile" value="fast">
                     <span class="t">⚡ Fast</span>
-                    <span class="d">短時間で結果を確認したい場合。<br>
-                    速度: ◎ 最速／検証品質: △<br>
-                    追加調査 0回・自動修正 0回<br>
-                    <b>最短時間で検証します。追加調査や自動修正を行わないため、未解決のクレームが残る場合があります。</b>品質スコアと未解決クレームは結果画面に表示されます。</span></label>
+                    <span class="d">最短で検証（未解決のクレームが残る場合あり）</span></label>
                   <label class="mode-card sel"><input type="radio" name="verification_profile" value="balanced" checked>
                     <span class="t">⚖ Balanced <span style="color:#2e7d32;border:1px solid #2e7d32;border-radius:4px;font-size:11px;padding:0 4px">推奨</span></span>
-                    <span class="d">通常のレポート作成に。<br>
-                    速度: ○／検証品質: ○<br>
-                    追加調査 1回・自動修正 1回<br>
-                    <b>速度と検証品質のバランスを取った推奨設定です。</b>全クレームを検証し、キャッシュ・並列・バッチ検証を使用します。</span></label>
+                    <span class="d">速度と検証品質のバランス</span></label>
                   <label class="mode-card"><input type="radio" name="verification_profile" value="strict">
                     <span class="t">🔒 Strict</span>
-                    <span class="d">提出用・最終版の厳格検証に。<br>
-                    速度: △ 長時間化の可能性あり／検証品質: ◎<br>
-                    追加調査 2回・自動修正 2回<br>
-                    <b>すべてのクレームを厳格に検証します。レポートの内容によっては完了まで長時間かかる場合があります。</b>判定基準は一切緩和されません。</span></label>
+                    <span class="d">厳格に検証（<b>長時間かかる場合あり</b>）</span></label>
                   <label class="mode-card"><input type="radio" name="verification_profile" value="custom">
                     <span class="t">⚙ Custom</span>
-                    <span class="d">検証条件を個別に設定。<br>
-                    速度: 設定次第／検証品質: 設定次第<br>
-                    追加調査・自動修正: 任意<br>
-                    設定によっては<b>非常に長い時間</b>がかかる可能性があります。</span></label>
+                    <span class="d">条件を個別に設定（<b>非常に長い時間</b>がかかる場合あり）</span></label>
                 </div>
 
                 <div id="verifyCustomPane" style="display:none;margin-top:12px">
@@ -1481,7 +1491,7 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
               <div class="body">
                 <div class="grid2">
                   <div>
-                    <label>既定プロバイダー</label>
+                    <div class="ghead"><label>既定プロバイダー</label><button type="button" class="info" data-info="ai_model" aria-label="説明" aria-expanded="false" aria-controls="infoPop">i</button></div>
                     <!-- the provider is chosen in ⚙ 設定 only; this hidden mirror keeps
                          form presets / 条件を複製 working (it is synced both ways) -->
                     <select id="provider" hidden aria-hidden="true">
@@ -1503,7 +1513,6 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
                       <option value="cn-zh">中国</option><option value="kr-kr">韓国</option>
                     </select></div>
                 </div>
-                <p class="hint">各プロバイダーのAPIキー・エンドポイント・プロキシは右上の <b>⚙ 設定</b> から入力してください。工程別に複数プロバイダーを使う場合も、それぞれのキーを設定しておけば自動で使い分けられます。</p>
 
                 <label style="margin-top:16px">工程別のAI切り替え（空欄=既定を使用）</label>
                 <div class="stage-row"><span class="name">計画</span>
@@ -1526,9 +1535,9 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
   <!-- ==================== フェルミ推定（旧 Tk fermi_gui の置き換え） ==================== -->
   <section class="card" id="fermiCard">
     <details id="fermiDetails">
-      <summary style="font-size:15px">🧮 フェルミ推定（数量の概算・LLM呼び出し1回）</summary>
+      <summary style="font-size:15px">🧮 フェルミ推定（数量の概算・LLM呼び出し1回）<button type="button" class="info" data-info="fermi" aria-label="説明" aria-expanded="false" aria-controls="infoPop">i</button></summary>
       <div class="body">
-        <p class="hint">定量的な問いを要素に分解し、各要素の低・中・高の範囲から概算値を求めます。Web検索は行いません。推定値は検証していない概算です。</p>
+        <p class="hint">Web検索は行いません。推定値は検証していない概算です。</p>
         <label for="fermi_question">質問 <span style="color:var(--error)">*</span></label>
         <input type="text" id="fermi_question" placeholder="例: 日本国内のEV充電スタンドの総数は？">
         <label for="fermi_context">参考情報（任意。調査結果の抜粋など）</label>
@@ -1537,8 +1546,7 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
           <div><label for="fermi_known">既知の値（任意。「名前=数値」を1行ずつ）</label>
             <textarea id="fermi_known" rows="3" placeholder="日本の人口=125000000&#10;乗用車保有台数=62000000"></textarea></div>
           <div><label for="fermi_language">出力言語</label>
-            <select id="fermi_language"><option value="ja" selected>日本語</option><option value="en">English</option></select>
-            <p class="hint">プロバイダーとAPIキーは右上の「⚙ 設定」、モデルは上の「詳細設定 → AIモデルの設定」の値を使います。</p></div>
+            <select id="fermi_language"><option value="ja" selected>日本語</option><option value="en">English</option></select></div>
         </div>
         <button type="button" class="primary" id="fermiRunBtn" style="margin-top:10px">🧮 推定を実行</button>
         <div class="banner" id="fermiError" role="alert"></div>
@@ -1784,6 +1792,44 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
 <script id="presetsData" type="application/json">null</script>
 <script>
 const $ = (id) => document.getElementById(id);
+// ==================== skill（調査に足す機能） ====================
+// One checkbox per entry, rendered into #skillList. To add a skill: add an
+// entry here (id = the checkbox, box = its row, info = the key of its ⓘ text
+// in INFO, available = where it can run) and send its field where the form
+// is collected (collectParams / simpleParams).
+const IMOZURU_LIMITS = {rounds: 3, pages: 12, llmCalls: 5, llmCallsPerSection: 2};   // the defaults of the config
+const SKILLS = [
+  {id: 'imozuru', box: 'imozuruBox', label: 'imozuru', info: 'skill_imozuru',
+   desc: 'リンク・引用・著者をたどって原文を保存し、根拠に加える',
+   available: (source, engine, runMode) => imozuruAvailable(source, engine, runMode)},
+];
+function renderSkills() {
+  const list = $('skillList');
+  list.replaceChildren(...SKILLS.map(skill => {
+    const row = document.createElement('div');
+    row.className = 'skill-row'; row.id = skill.box;
+    const label = document.createElement('label');
+    label.className = 'check';
+    const input = document.createElement('input');
+    input.type = 'checkbox'; input.id = skill.id;
+    const name = document.createElement('span');
+    name.className = 't'; name.textContent = skill.label;
+    label.append(input, name);
+    const info = document.createElement('button');
+    info.type = 'button'; info.className = 'info'; info.dataset.info = skill.info; info.textContent = 'i';
+    info.setAttribute('aria-label', '説明'); info.setAttribute('aria-expanded', 'false'); info.setAttribute('aria-controls', 'infoPop');
+    const desc = document.createElement('span');
+    desc.className = 'd'; desc.id = skill.id + 'Desc'; desc.textContent = skill.desc;
+    input.setAttribute('aria-describedby', desc.id);
+    row.append(label, info, desc);
+    return row;
+  }));
+}
+renderSkills();
+// the skills that will run with the given choices (shown as "skill <name>")
+function activeSkills(source, engine, runMode) {
+  return SKILLS.filter(s => $(s.id).checked && s.available(source, engine, runMode)).map(s => s.label);
+}
 // シンプル / プロ: <body data-ui-mode> was set before the first paint (head
 // of <body>); setUiMode() below changes it. Saved under drt_ui_mode.
 const UI_MODE_KEY = 'drt_ui_mode';
@@ -3871,7 +3917,7 @@ function renderImozuru(s, outputDir) {
   if (!s || typeof s !== 'object') return '';
   const num = v => (v === null || v === undefined || v === '' || !isFinite(Number(v))) ? null : Number(v);
   const count = (label, v, unit) => num(v) === null ? '' : `<span>${label}: <b>${num(v)}</b> ${unit}</span>`;
-  const head = '<label style="margin-top:10px">🍠 芋づる式（imozuru）</label>';
+  const head = '<label style="margin-top:10px">🍠 skill imozuru</label>';
   if (s.skipped) {
     return `${head}<div class="warn-row"><b>実行しませんでした:</b> ${escapeHtml(String(s.skipped))}</div>`;
   }
@@ -4411,12 +4457,8 @@ function renderPresetEffects() {
     $('presetEffects').innerHTML = `<div style="color:var(--error)">仕上がり・時間のかけ方の内容をサーバーから取得できませんでした（${escapeHtml(presetsError ? (presetsError.message || String(presetsError)) : '不明なエラー')}）。カードを選んでも各項目の値は変わりません。ページを再読み込みしてください。</div>`;
     return;
   }
-  const d = DELIVERABLE_PRESETS[radioValue('deliverable')];
-  const r = RESEARCH_PRESETS[radioValue('research_preset')];
-  $('presetEffects').innerHTML =
-    (d ? `<div><b>仕上がり「${escapeHtml(d.label)}」</b>で変わる項目: ${escapeHtml(d.desc)}</div>` : '') +
-    (r ? `<div><b>プリセット「${escapeHtml(r.label)}」</b>で変わる項目: ${escapeHtml(r.desc)}</div>` : '') +
-    '<div>いずれも右の「詳細設定」で個別に上書きできます（上書き後の値はフォーム下の設定要約に反映されます）。</div>';
+  // what each card changes is in the ⓘ of the two headings (INFO.deliverable / research_preset)
+  $('presetEffects').textContent = '仕上がりとプリセットで決まる値は、右の「詳細設定」で個別に上書きできます。';
 }
 
 // show only the advanced items that matter for the chosen modes
@@ -4536,7 +4578,14 @@ function applyModeVisibility() {
   $('urlBox').style.display = urlMode ? 'block' : 'none';
   $('preferredDomainsField').style.display = source === 'urls_web' ? '' : 'none';
   // 芋づる式 needs Web search and the built-in loop (not shown = not sent)
-  $('imozuruBox').style.display = imozuruAvailable(source, engine, simple ? 'research_verify' : runMode) ? '' : 'none';
+  // (the same for every skill; the group goes when none of them can run)
+  let anySkill = false;
+  SKILLS.forEach(skill => {
+    const on = skill.available(source, engine, simple ? 'research_verify' : runMode);
+    $(skill.box).style.display = on ? '' : 'none';
+    anySkill = anySkill || on;
+  });
+  $('skillGroup').style.display = anySkill ? '' : 'none';
   // レポートの規模: shown for every research run; with an external engine
   // the cards are greyed and the hint says the setting is ignored
   $('reportScale').style.display = (simple || runMode !== 'verify_only') ? '' : 'none';
@@ -4545,9 +4594,10 @@ function applyModeVisibility() {
     card.querySelector('input').disabled = external;
     card.title = external ? `${eng ? eng.name : 'この調査エンジン'}ではレポートの規模は使われません` : '';
   });
+  // the reason the cards are greyed stays on the page; the rest is in the ⓘ
   $('reportScaleEngineNote').textContent = external
-    ? `${eng ? eng.name : '選択中の調査エンジン'}ではこの設定は無視されます。`
-    : '外部の調査エンジンを選んだ場合は無視されます。';
+    ? `${eng ? eng.name : '選択中の調査エンジン'}ではこの設定は無視されます。` : '';
+  $('reportScaleEngineNote').style.display = external ? '' : 'none';
   syncReportScale();
   // Web からの収集の設定は Web 検索を行うモードだけ（Listed URLs only＝検索なし）
   const web = source !== 'local' && source !== 'urls';
@@ -4665,8 +4715,8 @@ function updateSummaryStrip() {
     items.push(['指定URL', `${n}件${$('url_crawl_depth').checked ? '＋サイト内リンク' : ''}`]);
     if (source === 'urls_web' && $('preferred_domains').value.trim()) items.push(['優先サイト', $('preferred_domains').value.trim()]);
   }
-  if ($('imozuru').checked && imozuruAvailable(source, radioValue('research_engine'), radioValue('run_mode')))
-    items.push(['芋づる式', 'ON（原文をたどる）']);
+  const skills = activeSkills(source, radioValue('research_engine'), radioValue('run_mode'));
+  if (skills.length) items.push(['skill', skills.join('・')]);
   // レポートの規模: a pro run looks exactly as before (no row)
   if (shownReportScale() !== 'pro' && reportScaleAvailable(radioValue('research_engine'), radioValue('run_mode')))
     items.push(['規模', REPORT_SCALE_LABELS[shownReportScale()] || shownReportScale()]);
@@ -4674,7 +4724,8 @@ function updateSummaryStrip() {
   items.push(['計画確認', $('plan_review').checked ? ($('plan_review_mode').value === 'auto60' ? '60秒で自動開始' : '操作を待つ') : 'なし']);
   const engine = radioValue('research_engine') || 'builtin';
   if (engine !== 'builtin') items.unshift(['エンジン', (engineById[engine] || {}).name || engine]);
-  $('summaryStrip').innerHTML = items.map(([k, v]) => `<span>${escapeHtml(k)}: <b>${escapeHtml(v)}</b></span>`).join('');
+  // a skill reads "skill imozuru"; the rest "name: value"
+  $('summaryStrip').innerHTML = items.map(([k, v]) => `<span>${escapeHtml(k)}${k === 'skill' ? '' : ':'} <b>${escapeHtml(v)}</b></span>`).join('');
 }
 
 // any change in the form refreshes the visible summary
@@ -5445,8 +5496,8 @@ function renderSimpleSummary() {
     runItems.push(`URL ${b($('source_urls').value.split('\n').map(s => s.trim()).filter(Boolean).length + '件')}`);
   }
   if ($('imozuru').checked && imozuruAvailable(source, 'builtin', 'research_verify')) {
-    runItems.push(`芋づる式 ${b('ON')}`);
-    detail.push('芋づる式（imozuru）: リンク・引用・著者をたどって原文を保存（最大 3 周・12 ページ）');
+    runItems.push(`skill ${b('imozuru')}`);
+    detail.push(`skill imozuru: リンク・引用・著者をたどって原文を保存（最大 ${IMOZURU_LIMITS.rounds} 周・${IMOZURU_LIMITS.pages} ページ）`);
   }
   el.innerHTML = `<div class="simple-rec" title="${escapeHtml(detail.join('\n'))}">`
     + `<span>推奨設定（${kind === 'local' ? 'ローカルLLM' : 'クラウドAPI'}）: ${recItems.join('・')}</span>`
@@ -5516,7 +5567,7 @@ function uiModeBadge(mode) {
 function imozuruBadge(ps, res) {
   const s = (res || {}).imozuru;
   const used = s && typeof s === 'object' ? !s.skipped : flagOn((ps || {}).imozuru);
-  return used ? ' ・ <span class="mode-badge" title="芋づる式（imozuru）で原文をたどった調査">芋づる式</span>' : '';
+  return used ? ' ・ <span class="mode-badge" title="skill imozuru（芋づる式）で原文をたどった調査">skill imozuru</span>' : '';
 }
 
 // 条件を複製 in the simple mode: only what this mode shows
@@ -6116,6 +6167,188 @@ const activityViz = (() => {
   }
   window.addEventListener('resize', () => { if (!st.raf) requestAnimationFrame(draw); });
   return {update, reset, state: st, stages: ACT_STAGES};
+})();
+
+// ==================== ⓘ 説明ポップオーバー ====================
+// The long explanations of the form: the page keeps a title and a one-line
+// label, the rest opens from the ⓘ button next to the heading
+// (<button class="info" data-info="key">). title + lines are plain text
+// (set with textContent); lines may be a function when the text depends on
+// the page's state.
+function presetInfoLines(presets, tail) {
+  const rows = Object.values(presets || {}).filter(p => p && p.label).map(p => `${p.label}: ${p.desc || ''}`);
+  return (rows.length ? rows : ['カードごとの内容をサーバーから取得できませんでした。ページを再読み込みしてください。']).concat(tail);
+}
+const INFO = {
+  form: {title: '新規調査', lines: [
+    'シンプルモード: 調査テーマを入れて開始すると、推奨設定で調査します。',
+    'AI の接続（APIキー・ローカルLLMのURL）は、右上の「⚙ 設定」で変えます。',
+    '細かい設定は「プロ」モードで変えられます。']},
+  form_presets: {title: 'フォームの保存（プリセット）', lines: [
+    '下のフォームの内容（詳細設定を含む）を、このブラウザに保存します。',
+    '保存した設定は、次回に一覧から読み込めます。',
+    'APIキーは含みません。']},
+  run_mode: {title: '実行モード', lines: [
+    '検証入り調査: 調査→執筆→根拠との照合と修正（既定）。',
+    '調査のみ: 検証せずに出力します（速い）。',
+    '検証のみ: 既存のレポートを根拠と照合して修正します。履歴から選ぶか、ファイルをアップロードします。',
+    '検証のみ（外部レポート）: 見出しごとに章として読み込みます。根拠が無い主張は、Web を検索して根拠を集めてから判定します。',
+    '検証のみの出力: 修正した本文と検証レポート。',
+    '検証のみの設定: LLM・検索・検証はフォームの項目をそのまま使います。調査テーマは任意で、空欄ならレポートの題名を使います。']},
+  source: {title: '使用する資料', lines: [
+    'Web only: Web を検索して集めます。',
+    'Your files only: 手元の資料だけを使います（Web にはアクセスしません）。',
+    'Web + your files: 手元の資料と Web の両方を使います。',
+    'Listed URLs only: 入力した URL のページだけを根拠にします（Web 検索なし）。',
+    'Listed URLs + Web: 入力した URL を優先し、足りない分だけ Web を検索します。']},
+  source_urls: {title: '指定 URL', lines: [
+    '開始時にページを取得して、「手元の資料」と同じ仕組みに登録します。',
+    '取得できない URL は要確認事項に残します。',
+    '1 件も読めなければ開始しません。']},
+  server_paths: {title: 'サーバー側のファイルパス', lines: [
+    'サーバーが動いている PC 上のパスです。',
+    'ブラウザ端末のファイルは、上のアップロードを使ってください。',
+    'フォルダも指定できます（pdf / docx / txt / md などを自動検出）。']},
+  skill_imozuru: {title: 'skill imozuru（芋づる式）', lines: () => [
+    '調査の前に、リンク・引用・著者をたどって原文（論文・公式資料・本人の記事など）を探します。',
+    '取得した本文を保存し、レポートの根拠に加えます。',
+    `時間と LLM の呼び出しが増えます（既定の上限: ${IMOZURU_LIMITS.rounds} 周・${IMOZURU_LIMITS.pages} ページ・LLM は約 ${IMOZURU_LIMITS.llmCalls} 回＋章ごとに最大 ${IMOZURU_LIMITS.llmCallsPerSection} 回）。`,
+    '使えない場合: Web を検索しない資料（Your files only / Listed URLs only）、外部の調査エンジン、検証のみ。このときは表示されず、送信もされません。',
+    '公開されているスキル imozuru の考え方を、このツールの調査の流れに組み込んだものです。']},
+  scale: {title: 'レポートの規模', lines: [
+    'saving: 本文 約3万字。時間の目安（40 分）で調査を打ち切ります。調査は 1 章 1 回、章の執筆は LLM 1 回です。',
+    'neutral: 本文 約3万字。時間では切りません。章ごとの根拠の枠に達するか、新しい根拠が出なくなるまで調べます。根拠が少ない章だけ、再調査を 1 回します。',
+    'saving と neutral の共通点: 根拠が少ない章は水増しせず短く書きます。要旨・参考文献・付録は約3万字に含みません。',
+    'pro: これまでどおりです。長文・長時間になります。',
+    '内蔵の調査エンジンにだけ効きます。外部の調査エンジンでは無視されます。',
+    '記録: 出力フォルダの budget_<セッション>.json（章ごとの枠・集まった根拠・文字数・止めた理由）。']},
+  deliverable: {title: '仕上がりで変わる項目', lines: () => presetInfoLines(DELIVERABLE_PRESETS, [
+    '右の「詳細設定」で個別に上書きできます（上書き後の値は、フォーム下の設定要約に反映されます）。'])},
+  research_preset: {title: 'プリセットで変わる項目', lines: () => presetInfoLines(RESEARCH_PRESETS, [
+    '検証モードのプリセットとは別です。',
+    '右の「詳細設定」で個別に上書きできます（上書き後の値は、フォーム下の設定要約に反映されます）。'])},
+  advanced: {title: '詳細設定（この調査の条件）', lines: [
+    'AIモデル・調査の深さ・取得・図表・検証・並列の設定です。',
+    '左のフォームの仕上がりとプリセットで決まる値を、ここで個別に上書きできます。']},
+  parallel_workers: {title: '全体の並列ワーカー数', lines: [
+    'LLM・通信の同時実行数の上限です。',
+    'DeepThink・図表などの個別ワーカー数は、この範囲内で機能タブから調整します。']},
+  section_workers: {title: '章の並列調査数', lines: [
+    '複数の章を同時に調査・執筆します。',
+    '1 にすると、従来どおり章を順番に処理します。',
+    'AIクロールとブラウザ検索では常に 1 です。']},
+  driver_path: {title: 'WebDriverのパス', lines: [
+    '社内ネットワーク等でドライバの自動ダウンロードが失敗する場合に使います。',
+    'ブラウザのバージョンに合った WebDriver（msedgedriver / chromedriver / geckodriver）を手動で配置し、そのフルパスを指定してください。',
+    '環境変数 SELENIUM_DRIVER_PATH でも指定できます。']},
+  waf: {title: 'WAF/ボット対策', lines: [
+    'ブラウザ風ヘッダ・接続の再利用・429/5xx の自動リトライ（Retry-After 準拠）を行います。',
+    '同一ドメインへの待機と、チャレンジページの検知＋再取得を行います。',
+    'JS チャレンジが必須のサイトは、Selenium 系のモードが必要です。']},
+  live_word: {title: 'Wordへライブ書き込み', lines: [
+    'このサーバーが Windows + Microsoft Word + pywin32 の場合のみ使えます。',
+    'Word が起動し、章・グラフが順次書き込まれます。',
+    '検証前の内容には【草稿】マークが付き、最終確定時に検証済み本文へ自動で置き換わります。',
+    '下の「ライブレポート」ペインは、どの環境でも利用できます。']},
+  length: {title: '文字数の制約', lines: [
+    '下限・上限は、明示した場合のみ絶対制約になります。',
+    '下限に届かなくても水増しは行わず、追加調査または「調査上の限界」の記載で対応します。',
+    '上限超過が圧縮でも解消しない場合、レポートは警告付きの完了になります。']},
+  verify: {title: '検証モード', lines: [
+    'Fast: 短時間で結果を確認したい場合。速度 ◎ 最速／検証品質 △。追加調査 0回・自動修正 0回。追加調査や自動修正を行わないため、未解決のクレームが残る場合があります。品質スコアと未解決クレームは結果画面に表示されます。',
+    'Balanced（推奨）: 通常のレポート作成に。速度 ○／検証品質 ○。追加調査 1回・自動修正 1回。全クレームを検証し、キャッシュ・並列・バッチ検証を使用します。',
+    'Strict: 提出用・最終版の厳格検証に。速度 △／検証品質 ◎。追加調査 2回・自動修正 2回。すべてのクレームを厳格に検証し、判定基準は一切緩和されません。完了まで長時間かかる場合があります。',
+    'Custom: 検証条件を個別に設定します。速度・検証品質は設定次第で、設定によっては非常に長い時間がかかる可能性があります。']},
+  ai_model: {title: 'AIモデルの設定', lines: [
+    '各プロバイダーのAPIキー・エンドポイント・プロキシは、右上の「⚙ 設定」から入力してください。',
+    '工程別に複数プロバイダーを使う場合も、それぞれのキーを設定しておけば自動で使い分けられます。']},
+  fermi: {title: 'フェルミ推定', lines: [
+    '定量的な問いを要素に分解し、各要素の低・中・高の範囲から概算値を求めます。',
+    'Web検索は行いません。推定値は検証していない概算です。',
+    'プロバイダーとAPIキーは右上の「⚙ 設定」、モデルは「詳細設定 → AIモデルの設定」の値を使います。']},
+};
+const infoPop = (() => {
+  const pop = document.createElement('div');
+  pop.id = 'infoPop'; pop.className = 'info-pop'; pop.hidden = true;
+  pop.setAttribute('role', 'tooltip');
+  document.body.appendChild(pop);
+  let owner = null, pinned = false;
+  const MARGIN = 8, GAP = 6;
+  const buttonOf = (t) => (t && t.closest) ? t.closest('button.info') : null;
+  function content(key) {
+    const d = INFO[key];
+    if (!d) return null;
+    const lines = typeof d.lines === 'function' ? d.lines() : d.lines;
+    return {title: d.title || '', lines: (lines || []).map(String)};
+  }
+  // fixed to the viewport: nothing in the page moves, and the box is kept inside
+  function place() {
+    if (!owner) return;
+    if (!owner.getClientRects().length) { close(); return; }      // its group was hidden
+    const vw = document.documentElement.clientWidth, vh = document.documentElement.clientHeight;
+    pop.style.maxWidth = Math.min(380, vw - 2 * MARGIN) + 'px';
+    pop.style.maxHeight = (vh - 2 * MARGIN) + 'px';
+    const r = owner.getBoundingClientRect(), w = pop.offsetWidth, h = pop.offsetHeight;
+    const left = Math.max(MARGIN, Math.min(r.left - 12, vw - w - MARGIN));
+    let top = r.bottom + GAP;                                      // below; above when there is no room
+    if (top + h > vh - MARGIN) top = r.top - GAP - h >= MARGIN ? r.top - GAP - h : Math.max(MARGIN, vh - MARGIN - h);
+    pop.style.left = Math.round(left) + 'px';
+    pop.style.top = Math.round(top) + 'px';
+  }
+  function open(btn, pin) {
+    const d = content(btn.dataset.info);
+    if (!d) return;
+    if (owner && owner !== btn) close();                           // one at a time
+    owner = btn; pinned = !!pin;
+    const title = document.createElement('div');
+    title.className = 'ttl'; title.textContent = d.title;
+    const list = document.createElement('ul');
+    d.lines.forEach(line => { const li = document.createElement('li'); li.textContent = line; list.appendChild(li); });
+    pop.replaceChildren(title, list);
+    pop.classList.toggle('pinned', pinned);
+    pop.hidden = false;
+    pop.scrollTop = 0;
+    btn.setAttribute('aria-expanded', 'true');
+    btn.setAttribute('aria-describedby', pop.id);
+    place();
+  }
+  function close() {
+    if (!owner) return;
+    owner.setAttribute('aria-expanded', 'false');
+    owner.removeAttribute('aria-describedby');
+    owner = null; pinned = false;
+    pop.hidden = true; pop.classList.remove('pinned');
+  }
+  document.addEventListener('mouseover', (e) => {
+    const btn = buttonOf(e.target);
+    if (btn && btn !== owner) open(btn, false);
+  });
+  document.addEventListener('mouseout', (e) => {
+    const btn = buttonOf(e.target);
+    if (btn && btn === owner && !pinned && !btn.contains(e.relatedTarget) && document.activeElement !== btn) close();
+  });
+  document.addEventListener('focusin', (e) => {
+    const btn = buttonOf(e.target);
+    if (btn && btn !== owner) open(btn, false);
+  });
+  document.addEventListener('focusout', (e) => {
+    const btn = buttonOf(e.target);
+    if (btn && btn === owner && !pinned) close();
+  });
+  // click / tap: pin it open, or close the pinned one
+  document.addEventListener('click', (e) => {
+    const btn = buttonOf(e.target);
+    if (!btn) return;
+    e.preventDefault();                                            // (a button inside <summary> must not fold it)
+    if (btn === owner && pinned) close(); else open(btn, true);
+  });
+  document.addEventListener('pointerdown', (e) => {
+    if (owner && !buttonOf(e.target) && !pop.contains(e.target)) close();
+  }, true);
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && owner) close(); });
+  window.addEventListener('resize', place);
+  document.addEventListener('scroll', place, true);
+  return {open, close, place, current: () => owner};
 })();
 
 // ==================== キーボード操作・フォーカス ====================
