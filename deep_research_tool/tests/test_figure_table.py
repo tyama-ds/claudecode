@@ -353,8 +353,12 @@ This is the analysis section.
         assert len(data["figures"]) == 1
 
     @patch('requests.get')
-    def test_download_image_success(self, mock_get, generator):
+    def test_download_image_success(self, mock_get, generator, monkeypatch):
         """Test successful image download."""
+        # the address check resolves the host: no DNS lookups in tests
+        monkeypatch.setattr(
+            "deep_research_tool.report.figure_table_generator.check_public_http_url",
+            lambda url: (True, ""))
         mock_response = Mock()
         mock_response.content = b'\x89PNG\r\n\x1a\n' + b'\x00' * 100
         mock_response.headers = {'content-type': 'image/png'}
@@ -368,8 +372,11 @@ This is the analysis section.
         assert path.exists()
 
     @patch('requests.get')
-    def test_download_image_failure(self, mock_get, generator):
+    def test_download_image_failure(self, mock_get, generator, monkeypatch):
         """Test image download failure handling."""
+        monkeypatch.setattr(
+            "deep_research_tool.report.figure_table_generator.check_public_http_url",
+            lambda url: (True, ""))
         mock_get.side_effect = Exception("Network error")
 
         path, data = generator._download_image("https://example.com/test.png")
@@ -470,8 +477,17 @@ class TestIntegration:
     """Integration tests."""
 
     @pytest.fixture
-    def full_setup(self, tmp_path):
+    def full_setup(self, tmp_path, monkeypatch):
         """Set up full test environment."""
+        # No test touches the network: the evidence URL below used to be
+        # fetched for HTML tables with requests unmocked.
+        import requests
+
+        def _offline(*args, **kwargs):
+            raise requests.exceptions.ConnectionError("network access in a test")
+        monkeypatch.setattr(requests, "get", _offline)
+        monkeypatch.setattr(requests.Session, "get", _offline)
+        monkeypatch.setattr(requests.Session, "request", _offline)
         session = ResearchSession(query="Market Analysis")
         session.research_plan = ResearchPlan(
             title="Market Analysis Report",

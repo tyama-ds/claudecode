@@ -28,6 +28,7 @@ from urllib.parse import parse_qs, urlparse
 from .. import __version__
 from ..presets import (apply_recommended, missing_connection, presets_payload,
                        wants_recommended)
+from ..report_scale import normalize_scale, scale_or_default
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -63,6 +64,10 @@ _CONFIG_PARAM_MAP = {
     "preferred_domains": "preferred_domains",
     # 芋づる式 (imozuru): trace links / citations / authors to the originals
     "imozuru": "imozuru",
+    # レポートの規模 (report scale): saving / neutral / pro
+    "report_scale": "report_scale",
+    "scale_body_chars": "scale_body_chars",
+    "scale_time_budget_minutes": "scale_time_budget_minutes",
     "crawl_mode": "crawl_mode",
     "ai_crawl_max_pages": "ai_crawl_max_total_pages",
     "ai_crawl_site_depth": "ai_crawl_site_depth",
@@ -223,6 +228,19 @@ def _local_llm_role(value, name):
     return v
 
 
+def _report_scale(value, name):
+    # the old names ("timesaver" / "full") are accepted and mapped
+    v = str(value).strip().lower()
+    if not v:
+        raise ValueError(
+            f"{name} must be 'saving', 'neutral' or 'pro' (got {value!r})")
+    try:
+        return normalize_scale(v)
+    except ValueError:
+        raise ValueError(
+            f"{name} must be 'saving', 'neutral' or 'pro' (got {value!r})")
+
+
 def _int_range(lo, hi):
     def convert(value, name):
         try:
@@ -317,6 +335,9 @@ _PARAM_CONVERTERS = {
     "url_crawl_depth": _crawl_depth,
     "url_max_pages": _int_range(1, 100),
     "imozuru": _opt_bool,
+    "report_scale": _report_scale,
+    "scale_body_chars": _int_range(1000, 200000),
+    "scale_time_budget_minutes": _int_range(5, 1440),
     "research_engine": _engine_id,
     "engine_python": _str_mapping,
     "engine_options": _mapping,
@@ -483,7 +504,7 @@ def engine_request_error(params: Dict[str, Any]):
         return reason, "research_engine"
     name = engine_display_name(engine_id)
     if params.get("local_documents"):
-        return (f"{name} は手元の資料を扱えません（使用する資料を「Web」か「指定 URL」にするか、"
+        return (f"{name} は手元の資料を扱えません（使用する資料を「Web only」か「Listed URLs …」にするか、"
                 "内蔵エンジンを選んでください）", "research_engine")
     if str(params.get("source_mode") or "web") not in ("web", "urls", "urls_web"):
         return (f"{name} は手元の資料（source_mode="
@@ -624,6 +645,12 @@ class ResearchJob:
         self.queue_position: Optional[int] = None
         # non-secret parameter snapshot (history / "duplicate conditions")
         self.params_summary: Dict[str, Any] = scrub_secrets(params or {})
+        # レポートの規模: recorded under the current name, whatever name
+        # the request (or the record it was copied from) used
+        if self.params_summary.get("report_scale"):
+            self.params_summary["report_scale"] = scale_or_default(
+                self.params_summary["report_scale"],
+                self.params_summary["report_scale"])
         self._lock = threading.Lock()
         # Live report preview (WebUILiveSink), set by the worker thread
         self.live_sink = None
@@ -1375,6 +1402,10 @@ class JobManager:
         # the option on (off = the result and the history have no such key)
         if result.get("imozuru") is not None:
             job.result["imozuru"] = result["imozuru"]
+        # レポートの規模: the budget ledger, only for a saving / neutral
+        # run (a full run's result and history have no such key)
+        if result.get("scale") is not None:
+            job.result["scale"] = result["scale"]
         job.progress = 100.0
         if result.get("verification_cancelled"):
             job.finish("cancelled")
@@ -1821,9 +1852,14 @@ class WebUIHandler(BaseHTTPRequestHandler):
     def _handle_auto(self, action: str, params: Dict[str, Any]) -> None:
         """POST /api/auto/<action>. Connection settings are the simple
         mode's (presets.CONNECTION_KEYS); nothing else is taken."""
-        from ..presets import CONNECTION_KEYS
+        from ..presets import CONNECTION_KEYS, REPORT_SCALES
         auto = self._auto()
         conn = {k: v for k, v in params.items() if k in CONNECTION_KEYS and v not in (None, "")}
+        # レポートの規模: the page's setting applies to the automatic runs
+        # (not given or unknown = the provider's recommended scale)
+        scale = scale_or_default(params.get("report_scale") or "?", "")
+        if scale in REPORT_SCALES:
+            conn["report_scale"] = scale
         text = str(params.get("text") or "")[:400]
         if action == "start":
             try:
@@ -2284,6 +2320,18 @@ class WebUIHandler(BaseHTTPRequestHandler):
             if mode_error is not None:
                 self._send_json(mode_error, 400)
                 return
+            # レポートの規模: a verify-only run works on a report that
+            # exists — neither the recommended scale nor this request's may
+            # reach it (a body budget would compress a report that was not
+            # made under one). The tool reads the scale from the saved
+            # session; here only the original run's is recorded for display.
+            for key in ("report_scale", "report_scale_chosen",
+                        "scale_body_chars", "scale_time_budget_minutes"):
+                job_params.pop(key, None)
+            original_scale = scale_or_default(
+                ((rec or {}).get("params_summary") or {}).get("report_scale"), "pro")
+            if original_scale != "pro":
+                job_params["report_scale"] = original_scale
             label = (rec or {}).get("query") if rec else Path(spec["report_path"]).name
             user_query = (params.get("query") or "").strip()
             # the job's display label; verify_report gets the USER's topic
@@ -2387,6 +2435,19 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 dict((rec or {}).get("params_summary") or {})
             base_params = {k: v for k, v in inherited.items() if k not in control}
             base_params.update({k: v for k, v in params.items() if k not in control})
+            # レポートの規模: a re-research keeps the scale of the original
+            # run (simple mode inherits nothing else), unless this request
+            # chooses one
+            # (a run recorded without one was a pro run: a body budget
+            # must never be applied to the kept chapters of such a report)
+            scale_inherited = not base_params.get("report_scale")
+            if scale_inherited:
+                base_params["report_scale"] = scale_or_default(
+                    ((rec or {}).get("params_summary") or {}).get("report_scale"), "pro")
+            else:
+                # (a value copied from an old record is read as its new name)
+                base_params["report_scale"] = scale_or_default(
+                    base_params["report_scale"], base_params["report_scale"])
             urls = normalize_urls(params.get("urls") or [])
             if urls:
                 base_params["source_mode"] = "urls_web"
@@ -2416,6 +2477,8 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 mode_request,
                 keep=("feedback", "parent_job_id", "plan_review",
                       "plan_review_timeout", "enable_verification", "run_mode"))
+            if scale_inherited:
+                base_params.pop("report_scale_chosen", None)   # inherited, not chosen
             if mode_error is not None:
                 self._send_json(mode_error, 400)
                 return

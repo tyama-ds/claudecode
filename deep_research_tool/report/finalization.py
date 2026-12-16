@@ -64,6 +64,17 @@ ISSUE_UNDER_HARD_MIN = "under_hard_min"
 ISSUE_VERIFICATION_FAILURE = "verification_failure"
 ISSUE_STALE_OR_NON_PRIMARY = "stale_or_non_primary_sources"
 
+# Issues that say a statement of the body is wrong or badly cited. Under
+# the report scale an edit may not lengthen a section — EXCEPT the
+# correction of such a statement, which is always worth a few characters
+# (「100億円」→「約120.5億円」).
+CORRECTION_ISSUE_TYPES = frozenset({
+    ISSUE_UNSUPPORTED, ISSUE_CONTRADICTED, ISSUE_UNCERTAIN, ISSUE_UNCITED_CLAIM,
+    ISSUE_INVALID_CITATION, ISSUE_CITATION_ASSOCIATION_FAILURE,
+    ISSUE_ORPHAN_CITATION, ISSUE_ALL_CITATIONS_DELETED,
+    ISSUE_STALE_OR_NON_PRIMARY,
+})
+
 # primary/freshness gate states (3-state, never a silent boolean)
 FRESHNESS_PASS = "pass"
 FRESHNESS_FAIL = "fail"
@@ -288,8 +299,17 @@ class LoopBudget:
     prev_score: Optional[float] = None
     seen_queries: set = field(default_factory=set)
     seen_urls: set = field(default_factory=set)
+    # report scale "saving": returns True once the run's time budget is
+    # exceeded — no further research / revision round starts after that
+    # (asked between rounds; None = no time budget)
+    stop_fn: Optional[Callable[[], bool]] = None
+
+    def _stopped(self) -> bool:
+        return bool(self.stop_fn and self.stop_fn())
 
     def research_allowed(self) -> bool:
+        if self._stopped():
+            return False
         # Strict comparisons: max_no_improvement_rounds=1 means ONE
         # stagnant round stops further research (was off-by-one).
         return (self.research_rounds < self.max_final_research_rounds
@@ -297,6 +317,8 @@ class LoopBudget:
                     1, self.max_no_improvement_rounds))
 
     def revision_allowed(self) -> bool:
+        if self._stopped():
+            return False
         return self.revision_rounds < self.max_final_revision_rounds
 
     def novel_queries(self, queries: List[str]) -> List[str]:
@@ -575,8 +597,19 @@ class FinalizationController:
         length_fn: Callable = None,
         max_length_passes: int = 2,
         limitations_skip_sections=None,
+        no_expand: bool = False,
+        fit_ceiling_chars: Optional[int] = None,
     ):
         self.verify_fn = verify_fn
+        # report scale (neutral / saving): an LLM edit may keep or
+        # shorten a section, never lengthen it — a longer result is
+        # rejected like an edit with broken citations
+        self.no_expand = bool(no_expand)
+        # report scale: a body over this many chars gets the length passes
+        # of fixed mode (compress toward each section's share) even when
+        # the revision budget is spent; None = fixed mode only
+        self.fit_ceiling_chars = (int(fit_ceiling_chars)
+                                  if fit_ceiling_chars else None)
         # fixed mode: length_fn(section_id, issues) compresses ONE section
         # toward its share of the target (None = section already fits /
         # cannot be edited). These passes run when the loop would end
@@ -687,12 +720,57 @@ class FinalizationController:
         except TypeError:
             return self.validate_citations_fn(section_id, text)
 
+    # report scale: softening an unresolved assertion ("〜の可能性がある")
+    # needs a few characters; a hedge may grow a section by this much
+    HEDGE_GROWTH_RATE = 0.05
+    HEDGE_GROWTH_CHARS = 60
+
+    # report scale: the correction of statements judged wrong may grow a
+    # section by this much per edit (the larger of the three), and never
+    # past the report's hard maximum
+    CORRECTION_GROWTH_RATE = 0.05
+    CORRECTION_GROWTH_CHARS = 120
+    CORRECTION_GROWTH_PER_ISSUE = 60
+
+    @classmethod
+    def correction_issues(cls, issues, section_id: Optional[str] = None) -> list:
+        """The issues that call for a correction (of ``section_id``)."""
+        return [i for i in (issues or [])
+                if getattr(i, "type", None) in CORRECTION_ISSUE_TYPES
+                and (section_id is None
+                     or getattr(i, "section_id", "") in ("", section_id))]
+
+    @classmethod
+    def correction_allowance(cls, before_chars: int, n_issues: int) -> int:
+        """Characters an edit that corrects ``n_issues`` wrong statements
+        may add to a section of ``before_chars`` (0 = nothing to correct)."""
+        if n_issues <= 0:
+            return 0
+        return max(int(before_chars * cls.CORRECTION_GROWTH_RATE),
+                   cls.CORRECTION_GROWTH_CHARS,
+                   cls.CORRECTION_GROWTH_PER_ISSUE * int(n_issues))
+
+    def _hard_max_room(self, chapters: Dict[str, str]) -> Optional[int]:
+        """Characters the body may still grow before the report's hard
+        maximum (None = no hard maximum)."""
+        ceiling = self.fit_ceiling_chars or self.hard_max_body_chars
+        if not ceiling:
+            return None
+        total = sum(count_body_chars(text or "") for sid, text in chapters.items()
+                    if not str(sid).startswith("_"))
+        return max(0, int(ceiling) - total)
+
     def _apply_edit(self, chapters: Dict[str, str], section_id: str,
-                    new_text: Optional[str]) -> bool:
+                    new_text: Optional[str], hedge: bool = False,
+                    issues=None) -> bool:
         """Apply an edited section iff its citations survive validation.
 
         The previous text is passed so an edit that deletes every
         citation from a previously-cited section is rejected too.
+        ``issues``: what the edit answers — under the report scale an
+        edit that corrects statements judged wrong may grow the section
+        by a small allowance (within the hard maximum); any other edit
+        may only keep or shorten it.
         """
         if not new_text or not new_text.strip():
             return False
@@ -701,6 +779,25 @@ class FinalizationController:
             print(f"[Finalize] rejected edit for section {section_id}: "
                   f"invalid citations in LLM output")
             return False
+        if self.no_expand:
+            before = count_body_chars(chapters.get(section_id) or "")
+            after = count_body_chars(new_text)
+            limit = before
+            if hedge:
+                limit = max(int(before * (1 + self.HEDGE_GROWTH_RATE)),
+                            before + self.HEDGE_GROWTH_CHARS)
+            else:
+                growth = self.correction_allowance(
+                    before, len(self.correction_issues(issues, section_id)))
+                room = self._hard_max_room(chapters)
+                if room is not None:
+                    growth = min(growth, room)
+                limit = before + growth
+            if after > limit:
+                print(f"[Finalize] rejected edit for section {section_id}: "
+                      f"{before:,} -> {after:,} chars (the report scale "
+                      f"allows {limit:,})")
+                return False
         chapters[section_id] = new_text
         self._body_changed(chapters)
         return True
@@ -923,7 +1020,7 @@ class FinalizationController:
                        if sid in chapters]
             for sid, new_text in self._map_edits(
                     self.rewrite_fn, targets, lambda _sid: issues):
-                if self._apply_edit(chapters, sid, new_text):
+                if self._apply_edit(chapters, sid, new_text, issues=issues):
                     changed = True
         return changed or self._last_new_sources > 0
 
@@ -943,10 +1040,12 @@ class FinalizationController:
         issues = verdict.issues_of(*issue_types) or verdict.issues
         sections = [sid for sid in sections if sid in chapters]
         self._checkpoint()      # safe boundary before the edit round
+        # only a rewrite corrects statements; a compress pass never grows
+        correcting = issues if fn is self.rewrite_fn else None
         for sid, new_text in self._map_edits(
                 fn, sections,
                 lambda sid: [i for i in issues if i.section_id in ("", sid)]):
-            if self._apply_edit(chapters, sid, new_text):
+            if self._apply_edit(chapters, sid, new_text, issues=correcting):
                 changed = True
         return changed
 
@@ -995,7 +1094,7 @@ class FinalizationController:
         for sid, new_text in self._map_edits(
                 self.hedge_fn, sections,
                 lambda sid: [i for i in verdict.issues if i.section_id == sid]):
-            if self._apply_edit(chapters, sid, new_text):
+            if self._apply_edit(chapters, sid, new_text, hedge=True):
                 changed = True
         return changed
 
@@ -1021,6 +1120,8 @@ class FinalizationController:
 
         Returns the SAME verdict object when the body was not changed."""
         band = self._fixed_band()
+        if band is None and self.fit_ceiling_chars:
+            band = (0, self.fit_ceiling_chars)     # a ceiling only
         if band is None or self.length_fn is None:
             return verdict
         _lower, upper = band
@@ -1057,7 +1158,7 @@ class FinalizationController:
                 self.history.append(entry)
                 print(f"[Finalize] length pass {n}: {before:,} -> "
                       f"{verdict.metrics.actual_body_chars:,} chars "
-                      f"(target {self.fixed_target_chars:,}"
+                      f"(target {(self.fixed_target_chars or upper):,}"
                       + (f", {reserve:,} kept for the limitations note"
                          if reserve else "") + ")")
         finally:

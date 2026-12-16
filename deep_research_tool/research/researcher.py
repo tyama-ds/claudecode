@@ -2,6 +2,7 @@
 Researcher - Main research orchestration module.
 """
 
+import contextlib
 import json
 import threading
 import os
@@ -21,6 +22,7 @@ from ..evidence.content_filter import (
 )
 from ..utils.helpers import ResearchWarnings
 from ..utils.cancellation import RunCancelled
+from ..utils.timing import llm_stage, pop_llm_stage, push_llm_stage
 from ..search.base import SearchResult
 from ..search.multilingual import MultilingualSearcher, MultilingualSearchResult
 from ..config import CrawlMode, MultilingualSearchConfig, ResearchSourceMode
@@ -283,6 +285,7 @@ class Researcher:
         deep_think_share: float = 0.0,
         extraction_max_tokens: int = None,
         extraction_max_chunks: int = None,
+        scale=None,
     ):
         """
         Initialize Researcher.
@@ -350,6 +353,8 @@ class Researcher:
                 loop starts. revise_fn(current_plan, instructions) returns an
                 LLM-revised plan. The callback returns the plan to use, or
                 None to keep the generated one.
+            scale: report_scale.ScaleBudget of a neutral / saving run
+                (None = full: the classic loop, unchanged)
         """
         self.llm = llm_client
         self.planning_llm = planning_llm or llm_client
@@ -544,6 +549,27 @@ class Researcher:
         self.importance_threshold = importance_threshold
         self.min_high_importance_sources = min_high_importance_sources
         self.max_gap_fill_rounds = max_gap_fill_rounds
+
+        # Report scale (neutral / saving): a body budget split over a
+        # flat plan, an evidence quota per section, a writing target that
+        # follows the evidence. None = full (nothing below applies).
+        self.scale = scale
+        if scale is not None:
+            from .. import report_scale as _rs
+            self.query_generator.scale_plan = {
+                "min_sections": _rs.SCALE_MIN_SECTIONS,
+                "max_sections": _rs.SCALE_MAX_SECTIONS,
+                "queries_per_section": _rs.SCALE_QUERIES_PER_SECTION,
+                "body_chars": scale.settings.body_chars,
+            }
+            self.max_queries_per_iteration = min(
+                int(self.max_queries_per_iteration), _rs.SCALE_QUERIES_PER_SECTION)
+            self.max_gap_fill_rounds = min(
+                int(self.max_gap_fill_rounds), scale.settings.gap_fill_rounds)
+            if scale.settings.timed:
+                # one writer call per section instead of outline + points
+                # + integration (6-8 calls): the time budget cannot carry it
+                self.use_enhanced_synthesis = False
 
         # Information source mode and local document store
         self.source_mode = source_mode
@@ -867,11 +893,12 @@ class Researcher:
                     )
                 context += "\n\nAdditional Reference Documents:\n" + "\n---\n".join(doc_summaries)
 
-            self.session.research_plan = self.query_generator.create_research_plan(
-                query=query,
-                requirements=requirements,
-                additional_context=context,
-            )
+            with llm_stage("plan"):
+                self.session.research_plan = self.query_generator.create_research_plan(
+                    query=query,
+                    requirements=requirements,
+                    additional_context=context,
+                )
 
             self._report_progress(
                 f"Research plan created with {len(self.session.research_plan.table_of_contents.items)} sections",
@@ -884,17 +911,22 @@ class Researcher:
                 self._report_progress("Waiting for plan review...", 10)
 
                 def _revise(current_plan, instructions):
-                    return self.query_generator.revise_research_plan(
-                        plan=current_plan,
-                        instructions=instructions,
-                        query=query,
-                        requirements=requirements,
-                    )
+                    with llm_stage("plan"):
+                        return self.query_generator.revise_research_plan(
+                            plan=current_plan,
+                            instructions=instructions,
+                            query=query,
+                            requirements=requirements,
+                        )
 
                 try:
-                    reviewed = self.plan_review_callback(
-                        self.session.research_plan, _revise
-                    )
+                    # report scale: waiting for a person is not the run's
+                    # work — the time budget's clock stops meanwhile
+                    with (self.scale.paused() if self.scale is not None
+                          else contextlib.nullcontext()):
+                        reviewed = self.plan_review_callback(
+                            self.session.research_plan, _revise
+                        )
                     if reviewed is not None:
                         self.session.research_plan = reviewed
                         self._report_progress(
@@ -1000,6 +1032,12 @@ class Researcher:
         # its part of the share is kept free here so the drafted body plus
         # the appendix lands on the budget instead of ~25% over it.
         keep = 1.0 - float(getattr(self, "deep_think_share", 0.0) or 0.0)
+        if self.scale is not None:
+            # report scale: the body budget is split over the sections
+            # (evenly); each section's writing target is fixed after its
+            # research, from the evidence it has
+            self.scale.plan_sections(
+                [(s.section, s.title) for s in sections], keep=keep)
         total_target = self._body_target()
         if total_sections > 0 and total_target:
             target_per_section = max(1, int(total_target // total_sections * keep))
@@ -1033,6 +1071,13 @@ class Researcher:
             section.status = "completed"
             if section.section not in self.session.completed_sections:
                 self.session.completed_sections.append(section.section)
+            if self.scale is not None:
+                # report scale: listed with its size, no evidence counts,
+                # never reported as thin
+                from ..report.finalization import count_body_chars
+                kept = (self.session.section_contents.get(section.section) or {})
+                self.scale.mark_reused(
+                    section.section, count_body_chars(kept.get("content", "") or ""))
             self._report_progress(
                 f"Reusing completed section {section.section}. "
                 f"{section.title}", 10 + (section_idx / total_sections) * 70)
@@ -1049,8 +1094,9 @@ class Researcher:
                     continue
                 # no NEW section starts after a cancel was accepted
                 self._check_cancel()
-                self._run_section(section, queries_for[section.section],
-                                  section_idx, total_sections)
+                with llm_stage("extraction"):
+                    self._run_section(section, queries_for[section.section],
+                                      section_idx, total_sections)
                 self._complete_section(section)
 
         # Debug: Log final section contents
@@ -1128,6 +1174,13 @@ class Researcher:
         self._report_progress(
             f"Researching: {section.section}. {section.title}", base)
         section.status = "in_progress"
+        if self.scale is not None:
+            # a section that starts after the time budget gets one minimal
+            # pass (one query, reduced quota)
+            rec = self.scale.begin_section(section.section)
+            if rec is not None and rec.minimal_pass:
+                from ..report_scale import TIME_EXCEEDED_QUERIES
+                section_queries = list(section_queries[:TIME_EXCEEDED_QUERIES])
 
         # Local document retrieval (local / hybrid / 指定 URL source modes,
         # and reference research registered for a revision)
@@ -1212,8 +1265,9 @@ class Researcher:
             with self._activity_lock:
                 self._sections_running.append(section.section)
             try:
-                self._run_section(section, queries_for[section.section],
-                                  idx, total)
+                with llm_stage("extraction"):
+                    self._run_section(section, queries_for[section.section],
+                                      idx, total)
             finally:
                 with self._activity_lock:
                     if section.section in self._sections_running:
@@ -1351,6 +1405,11 @@ class Researcher:
         )
         iter_record.completed_at = datetime.now().isoformat()
         self.session.iterations.append(iter_record)
+
+        if self.scale is not None:
+            # report scale: go on crawling until the evidence quota is
+            # reached or a step adds nothing new (one pass in saving)
+            self._scale_crawl_until_stop(section, section_content_parts)
 
         # Generate and save section content
         print(f"[FastCrawler] Section {section.section} complete. Parts: {len(section_content_parts)}")
@@ -1525,7 +1584,7 @@ class Researcher:
                     if extracted.relevance_score < 0.2:
                         continue
                     if not extracted.images:
-                        extracted.images = [dict(img, page_title=title)
+                        extracted.images = [dict(img, page_title=title, page_url=url)
                                             for img in (getattr(source, 'images', []) or [])[:5]
                                             if img.get('src')]
                     result_meta = getattr(result, 'metadata', None) or {}
@@ -1683,6 +1742,15 @@ class Researcher:
                                 record.content_extracted += 1
             record.completed_at = datetime.now().isoformat()
             self.session.iterations.append(record)
+            if self.scale is not None:
+                # report scale: stop on the evidence quota, on saturation
+                # (a step without new distinct evidence), on the time
+                # budget, or when the steps are used up
+                reason = self.scale.note_step(section.section, parts)
+                if reason:
+                    record.stop_reason = f'scale_{reason}'
+                    break
+                continue
             if iteration >= self.min_iterations and len(parts) >= 2:
                 record.stop_reason = 'minimum_iterations_and_sources_satisfied'
                 break
@@ -1711,83 +1779,101 @@ class Researcher:
         print(f"[DEBUG] Generating content for section {section.section}...")
 
         if section_content_parts:
-            self._score_importance(section, section_content_parts)
-            section_content_parts.sort(
-                key=lambda p: (p.importance_score or p.relevance_score),
-                reverse=True,
-            )
-
-            self._set_phase(section, "write")
-            synthesized = self._synthesize_parts(section, section_content_parts)
-
-            # Gap-fill: re-search when high-importance information is thin
-            for round_num in range(self.max_gap_fill_rounds):
-                if not self._needs_gap_fill(section_content_parts, synthesized):
-                    break
-
-                gaps = synthesized.get("information_gaps", []) or []
-                print(f"[GapFill] Section {section.section}: insufficient "
-                      f"high-importance sources, round {round_num + 1} "
-                      f"(gaps: {gaps[:3]})")
-                self._set_phase(section, "gapfill", round=round_num + 1)
-
-                gathered_summary = "\n".join(
-                    f"- {p.source_title}: {p.processed_content[:200]}"
-                    for p in section_content_parts[:8]
-                )
-                follow_up_queries = self.query_generator.generate_follow_up_queries(
-                    section, gathered_summary, gaps,
-                )[:self.max_queries_per_iteration]
-
-                if not follow_up_queries:
-                    break
-
-                new_parts = self._collect_additional_parts(
-                    section, follow_up_queries,
-                    exclude_urls={self._normalize_url(p.source_url)
-                                  for p in section_content_parts})
-                if not new_parts:
-                    print(f"[GapFill] No new sources found for section {section.section}")
-                    break
-
-                # Deduplicate against already-collected parts (same URL AND
-                # same content = duplicate; same URL with different detail is
-                # kept, so re-crawled pages with new content survive)
-                seen = {
-                    (p.source_url, p.processed_content[:100])
-                    for p in section_content_parts
-                }
-                fresh = [
-                    p for p in new_parts
-                    if (p.source_url, p.processed_content[:100]) not in seen
-                ]
-                if not fresh:
-                    break
-
-                print(f"[GapFill] Added {len(fresh)} new sources")
-                section_content_parts.extend(fresh)
+            scaled = self.scale is not None
+            if scaled:
+                # report scale: quota-based gap-fill BEFORE the one writing
+                # pass, written to min(share, what the evidence supports)
+                synthesized = self._scale_write_section(section, section_content_parts)
+            else:
                 self._score_importance(section, section_content_parts)
                 section_content_parts.sort(
                     key=lambda p: (p.importance_score or p.relevance_score),
                     reverse=True,
                 )
+
+                self._set_phase(section, "write")
                 synthesized = self._synthesize_parts(section, section_content_parts)
+
+            # Gap-fill: re-search when high-importance information is thin
+            # (LLM calls of a round count as gap-fill, re-writing included)
+            gap_stage = push_llm_stage("gap_fill", sticky=True)
+            try:
+                for round_num in range(0 if scaled else self.max_gap_fill_rounds):
+                    if not self._needs_gap_fill(section_content_parts, synthesized):
+                        break
+
+                    gaps = synthesized.get("information_gaps", []) or []
+                    print(f"[GapFill] Section {section.section}: insufficient "
+                          f"high-importance sources, round {round_num + 1} "
+                          f"(gaps: {gaps[:3]})")
+                    self._set_phase(section, "gapfill", round=round_num + 1)
+
+                    gathered_summary = "\n".join(
+                        f"- {p.source_title}: {p.processed_content[:200]}"
+                        for p in section_content_parts[:8]
+                    )
+                    follow_up_queries = self.query_generator.generate_follow_up_queries(
+                        section, gathered_summary, gaps,
+                    )[:self.max_queries_per_iteration]
+
+                    if not follow_up_queries:
+                        break
+
+                    new_parts = self._collect_additional_parts(
+                        section, follow_up_queries,
+                        exclude_urls={self._normalize_url(p.source_url)
+                                      for p in section_content_parts})
+                    if not new_parts:
+                        print(f"[GapFill] No new sources found for section {section.section}")
+                        break
+
+                    # Deduplicate against already-collected parts (same URL AND
+                    # same content = duplicate; same URL with different detail is
+                    # kept, so re-crawled pages with new content survive)
+                    seen = {
+                        (p.source_url, p.processed_content[:100])
+                        for p in section_content_parts
+                    }
+                    fresh = [
+                        p for p in new_parts
+                        if (p.source_url, p.processed_content[:100]) not in seen
+                    ]
+                    if not fresh:
+                        break
+
+                    print(f"[GapFill] Added {len(fresh)} new sources")
+                    section_content_parts.extend(fresh)
+                    self._score_importance(section, section_content_parts)
+                    section_content_parts.sort(
+                        key=lambda p: (p.importance_score or p.relevance_score),
+                        reverse=True,
+                    )
+                    synthesized = self._synthesize_parts(section, section_content_parts)
+            finally:
+                # popped on an exception too: the label is sticky
+                pop_llm_stage(gap_stage)
 
             content = synthesized.get("content", "")
             print(f"[DEBUG] Generated content length: {len(content)} chars")
 
-            if not content or len(content) < 50:
+            if synthesized.get("no_evidence"):
+                pass    # report scale: the one-line statement is the section
+            elif not content or len(content) < 50:
                 # Fallback: create content from raw extracted parts
                 print(f"[WARNING] Synthesis returned empty, using fallback")
                 content = self._create_fallback_content(section, section_content_parts)
 
+            # usable image candidates first: a cap must not keep one page's
+            # logo and drop a captioned figure of a later source
+            from ..report.web_images import order_for_storage
             self.session.section_contents[section.section] = {
                 "title": section.title,
                 "content": content,
                 "summary": synthesized.get("summary", ""),
                 "confidence": synthesized.get("confidence_level", "medium"),
                 "sources": [ec.source_url for ec in section_content_parts],
-                "images": [img for ec in section_content_parts for img in ec.images][:5],
+                "images": order_for_storage(
+                    [img for ec in section_content_parts for img in ec.images], 12),
                 "gaps": synthesized.get("information_gaps", []),
                 "extracted_content": [
                     {
@@ -1805,11 +1891,17 @@ class Researcher:
             section.content = content
             section.sources = [ec.source_url for ec in section_content_parts]
             print(f"[DEBUG] Section {section.section} saved with {len(content)} chars")
+            if scaled:
+                self._scale_record_section(section, content)
 
         else:
             # No content extracted - generate placeholder with explanation
             print(f"[WARNING] No content extracted for section {section.section}")
             placeholder = self._create_placeholder_content(section)
+            if self.scale is not None:
+                # report scale: one line saying that nothing was found
+                from ..report_scale import no_evidence_text
+                placeholder = no_evidence_text(self.language)
 
             self.session.section_contents[section.section] = {
                 "title": section.title,
@@ -1821,6 +1913,9 @@ class Researcher:
                 "gaps": [f"All content for section '{section.title}'"],
             }
             section.content = placeholder
+            if self.scale is not None:
+                self.scale.set_target(section.section, [])
+                self._scale_record_section(section, placeholder)
 
     def _collect_local_parts(
         self,
@@ -1970,13 +2065,124 @@ class Researcher:
         self,
         section: TableOfContentsItem,
         section_content_parts: List[ExtractedContent],
+        single_pass: bool = False,
     ) -> Dict[str, Any]:
-        """Run the configured synthesis mode over the collected parts."""
-        return self.timings.call('synthesis', self._synthesize_parts_impl,
-                                 section, section_content_parts)
+        """Run the configured synthesis mode over the collected parts
+        (``single_pass``: one writer call whatever the mode)."""
+        with llm_stage("writing"):
+            return self.timings.call('synthesis', self._synthesize_parts_impl,
+                                     section, section_content_parts, single_pass)
 
-    def _synthesize_parts_impl(self, section, section_content_parts):
-        if self.use_enhanced_synthesis:
+    # ------------------------------------------------------------------
+    # report scale (neutral / saving)
+    # ------------------------------------------------------------------
+
+    def _scale_crawl_until_stop(self, section: TableOfContentsItem,
+                                parts: List[ExtractedContent],
+                                single: bool = False) -> None:
+        """After a section's first crawl step: record the evidence and,
+        while the scale says to go on, crawl again with follow-up queries
+        (new sources only). ``single``: the crawl mode does one pass."""
+        from ..report_scale import STOP_EXHAUSTED
+        sid = section.section
+        reason = self.scale.note_step(sid, parts)
+        step = 1
+        while reason is None and not single:
+            self._check_cancel()
+            summary = "\n".join(
+                f"- {p.source_title}: {p.processed_content[:200]}" for p in parts[:8])
+            queries = self.query_generator.generate_follow_up_queries(
+                section, summary, [], research_topic=self.session.query,
+            )[:self.max_queries_per_iteration]
+            new_parts = []
+            if queries:
+                new_parts = self._collect_additional_parts(
+                    section, queries,
+                    exclude_urls={self._normalize_url(p.source_url) for p in parts})
+            seen = {self._normalize_url(p.source_url) for p in parts}
+            fresh = [p for p in new_parts
+                     if self._normalize_url(p.source_url) not in seen]
+            parts.extend(fresh)
+            step += 1
+            record = ResearchIteration(
+                iteration_number=step, section=sid, queries_executed=list(queries),
+                sources_found=len(new_parts), content_extracted=len(fresh))
+            record.completed_at = datetime.now().isoformat()
+            self.session.iterations.append(record)
+            reason = self.scale.note_step(sid, parts)
+            if reason:
+                record.stop_reason = f'scale_{reason}'
+        if reason is None:
+            rec = self.scale.section(sid)
+            if rec is not None:
+                rec.stop_reason = STOP_EXHAUSTED
+
+    def _scale_write_section(self, section: TableOfContentsItem,
+                             parts: List[ExtractedContent]) -> Dict[str, Any]:
+        """Score, gap-fill when the section is under half its quota (one
+        round, never after the time budget), then write ONCE to
+        min(the section's share, what its evidence supports)."""
+        sid = section.section
+        rec = self.scale.section(sid)
+        if rec is not None and rec.crawl_steps == 0:
+            # crawl modes with a single pass (local documents, AI crawl)
+            self._scale_crawl_until_stop(section, parts, single=True)
+
+        def score():
+            self._score_importance(section, parts)
+            parts.sort(key=lambda p: (p.importance_score or p.relevance_score),
+                       reverse=True)
+
+        score()
+        if self.max_gap_fill_rounds > 0 and self.scale.needs_gap_fill(sid):
+            with llm_stage("gap_fill", sticky=True):
+                print(f"[GapFill] Section {sid}: {rec.distinct_evidence} of "
+                      f"{rec.quota} evidence (under half the quota), one round")
+                self._set_phase(section, "gapfill", round=1)
+                rec.gap_fill = True
+                summary = "\n".join(
+                    f"- {p.source_title}: {p.processed_content[:200]}" for p in parts[:8])
+                queries = self.query_generator.generate_follow_up_queries(
+                    section, summary, [])[:self.max_queries_per_iteration]
+                new_parts = self._collect_additional_parts(
+                    section, queries,
+                    exclude_urls={self._normalize_url(p.source_url) for p in parts},
+                ) if queries else []
+                seen = {(p.source_url, p.processed_content[:100]) for p in parts}
+                fresh = [p for p in new_parts
+                         if (p.source_url, p.processed_content[:100]) not in seen]
+                if fresh:
+                    print(f"[GapFill] Added {len(fresh)} new sources")
+                    parts.extend(fresh)
+                    score()
+
+        target = self.scale.set_target(sid, parts, self.importance_threshold)
+        print(f"[Scale] Section {sid}: {rec.distinct_evidence if rec else '?'} distinct "
+              f"evidence -> target {target:,} chars")
+        if target <= 0:
+            # no evidence at all: the section is one line saying so — no
+            # writer call, nothing padded
+            from ..report_scale import no_evidence_text
+            return {"content": no_evidence_text(self.language), "summary": "",
+                    "confidence_level": "low", "no_evidence": True,
+                    "information_gaps": [f"All content for section '{section.title}'"]}
+        self._set_phase(section, "write")
+        with self.content_extractor.section_target(target):
+            return self._synthesize_parts(
+                section, parts, single_pass=bool(rec is not None and rec.minimal_pass))
+
+    def _scale_record_section(self, section: TableOfContentsItem, content: str) -> None:
+        """Record the written size and, for a section cut by time or thin
+        on evidence, leave a note for the report's warnings."""
+        from ..report.finalization import count_body_chars
+        self.scale.set_actual(section.section, count_body_chars(content or ""))
+        note = self.scale.section_note(section.section)
+        if note:
+            ResearchWarnings.get_instance().add(
+                ResearchWarnings.MEDIUM, "ReportScale", note)
+
+    def _synthesize_parts_impl(self, section, section_content_parts, single_pass=False):
+        if self.use_enhanced_synthesis and not single_pass:
             print(f"[DEBUG] Using enhanced multi-pass synthesis")
             return self.content_extractor.synthesize_section_content_enhanced(
                 section_title=section.title,
@@ -2081,7 +2287,8 @@ Output JSON only:"""
 
         scores: Dict[int, float] = {}
         try:
-            response = self.evaluation_llm.generate(prompt)
+            with llm_stage("scoring"):
+                response = self.evaluation_llm.generate(prompt)
             data = extract_json_from_response(response.content)
             for entry in data.get("scores", []):
                 try:
@@ -2433,7 +2640,8 @@ Include:
 Return as JSON:
 {{"executive_summary": "...", "key_findings": [...], "recommendations": [...], "overall_confidence": "high/medium/low"}}"""
 
-        response = self.writing_llm.generate(summary_prompt)
+        with llm_stage("summary"):
+            response = self.writing_llm.generate(summary_prompt)
 
         try:
             synthesis = extract_json_from_response(response.content)
@@ -2493,6 +2701,18 @@ Return as JSON:
                 research_id=self.session.session_id,
                 output_dir=self.output_dir / "evidence",
             )
+
+        if self.scale is not None and self.session.research_plan is not None \
+                and self.session.state == ResearchState.COMPLETED:
+            # report scale: nothing is researched again — every chapter is
+            # listed as kept (with its size, never as thin on evidence)
+            from ..report.finalization import count_body_chars
+            flat = self.session.research_plan.table_of_contents.get_flat_sections()
+            self.scale.plan_sections([(s.section, s.title) for s in flat])
+            for s in flat:
+                kept = self.session.section_contents.get(s.section) or {}
+                self.scale.mark_reused(
+                    s.section, count_body_chars(kept.get("content", "") or ""))
 
         # Continue research: COMPLETED sections are reused verbatim, only
         # the unfinished ones are processed, and the resumed result is
@@ -2584,6 +2804,11 @@ Return as JSON:
         if self.session is None:
             return saved
         self.session.stage = stage
+        if self.scale is not None:
+            # report scale: the time used so far — a resumed run continues
+            # this clock instead of getting a fresh time budget
+            self.run_config["scale_elapsed_minutes"] = round(
+                self.scale.elapsed_minutes(), 2)
         self.session.run_config = dict(self.run_config)
         self.session.checkpoints.append({
             "stage": stage,
@@ -3068,7 +3293,8 @@ Return the merged content as a single text block (no JSON, just the merged text)
         # Merge images
         existing_images = existing_content.get("images", [])
         new_images = [img for ec in new_parts for img in ec.images]
-        all_images = (existing_images + new_images)[:5]
+        from ..report.web_images import order_for_storage
+        all_images = order_for_storage(existing_images + new_images, 12)
 
         # Update gaps (remove gaps that may have been addressed)
         remaining_gaps = new_synthesized.get("information_gaps", [])

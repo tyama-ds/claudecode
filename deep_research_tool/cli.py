@@ -18,9 +18,22 @@ from .config import (
     Config, LLMProvider, SearchMethod, ReportFormat, create_config,
 )
 from .main import DeepResearchTool
+from .report_scale import SCALE_ALIASES, scale_or_default
 
 
 console = Console()
+
+
+class ReportScaleChoice(click.Choice):
+    """--report-scale: saving | neutral | pro. The names the scales had
+    before (timesaver / full) are still accepted and mapped."""
+
+    def __init__(self):
+        super().__init__(["saving", "neutral", "pro"])
+
+    def convert(self, value, param, ctx):
+        name = str(value).strip().lower()
+        return super().convert(SCALE_ALIASES.get(name, name), param, ctx)
 
 
 def print_banner():
@@ -70,6 +83,16 @@ def print_config_summary(config: Config):
             "Imozuru",
             f"on (max {rc.imozuru_max_rounds} rounds, {rc.imozuru_max_sources} sources, "
             f"{rc.imozuru_chunks_per_section} chunks/section, {rc.imozuru_max_seconds}s)")
+
+    # report scale: listed only when not pro (the classic run)
+    scale = scale_or_default(getattr(rc, "report_scale", "pro"))
+    if scale != "pro":
+        detail = f"{scale} (body about {rc.scale_body_chars:,} chars"
+        if scale == "saving":
+            detail += f", time budget {rc.scale_time_budget_minutes} min"
+        if getattr(rc, "research_engine", "builtin") != "builtin":
+            detail += "; ignored: built-in research engine only"
+        table.add_row("Report Scale", detail + ")")
 
     console.print(table)
     console.print()
@@ -431,6 +454,28 @@ def cli():
     help="imozuru: wall-clock budget in seconds (default: 600)"
 )
 @click.option(
+    "--report-scale",
+    type=ReportScaleChoice(),
+    default="pro",
+    help="Report scale: saving (body about --scale-body-chars plus the "
+         "--scale-time-budget), neutral (body about --scale-body-chars, "
+         "research until the evidence runs out) or pro (default; the classic "
+         "long run). Built-in research engine only"
+)
+@click.option(
+    "--scale-body-chars",
+    type=click.IntRange(1000, 200000),
+    default=30000,
+    help="report scale saving / neutral: body budget in characters (default: 30000)"
+)
+@click.option(
+    "--scale-time-budget",
+    type=click.IntRange(5, 1440),
+    default=40,
+    help="report scale saving: time budget in minutes, measured from the "
+         "start and checked between steps (default: 40)"
+)
+@click.option(
     "--live-word",
     is_flag=True,
     default=False,
@@ -612,6 +657,9 @@ def research(
     imozuru_max_sources: int,
     imozuru_chunks_per_section: int,
     imozuru_max_seconds: int,
+    report_scale: str,
+    scale_body_chars: int,
+    scale_time_budget: int,
     live_word: bool,
     chart_library: str,
     chart_style: str,
@@ -714,6 +762,9 @@ def research(
         imozuru_max_sources=imozuru_max_sources,
         imozuru_chunks_per_section=imozuru_chunks_per_section,
         imozuru_max_seconds=imozuru_max_seconds,
+        report_scale=report_scale,
+        scale_body_chars=scale_body_chars,
+        scale_time_budget_minutes=scale_time_budget,
         live_report_word=live_word,
         chart_library=chart_library,
         chart_style=chart_style,
@@ -1230,8 +1281,8 @@ def verify(
 @click.option(
     "--max-images",
     type=int,
-    default=2,
-    help="Maximum images per section"
+    default=None,
+    help="Maximum images per section (default: 1 per 1,000 body characters)"
 )
 def add_figures(
     session_path: str,
@@ -1241,7 +1292,7 @@ def add_figures(
     include_tables: bool,
     include_charts: bool,
     provider: Optional[str],
-    max_images: int,
+    max_images: Optional[int],
 ):
     """
     Add figures and tables to an existing report.
@@ -1321,7 +1372,7 @@ def add_figures(
         console.print(f"  - Images: {'Yes' if include_images else 'No'}")
         console.print(f"  - Tables: {'Yes' if include_tables else 'No'}")
         console.print(f"  - Charts: {'Yes' if include_charts else 'No'}")
-        console.print(f"  - Max images per section: {max_images}")
+        console.print(f"  - Max images per section: {max_images if max_images is not None else '1 per 1,000 characters'}")
         console.print()
 
         # Create generator

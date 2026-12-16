@@ -86,11 +86,14 @@ def _post(httpd, path, body):
 # the table of the request (クラウドAPI / ローカルLLM)
 TABLE = {
     "openai": {"deliverable": "standard", "research_preset": "standard",
-               "extraction_max_chunks": None, "extraction_max_tokens": None, "plan_review": False},
+               "extraction_max_chunks": None, "extraction_max_tokens": None, "plan_review": False,
+               "report_scale": "neutral"},
     "anthropic": {"deliverable": "standard", "research_preset": "standard",
-                  "extraction_max_chunks": None, "extraction_max_tokens": None, "plan_review": False},
+                  "extraction_max_chunks": None, "extraction_max_tokens": None, "plan_review": False,
+                  "report_scale": "neutral"},
     "local": {"deliverable": "standard", "research_preset": "quick",
-              "extraction_max_chunks": 3, "extraction_max_tokens": 3000, "plan_review": False},
+              "extraction_max_chunks": 3, "extraction_max_tokens": 3000, "plan_review": False,
+              "report_scale": "saving"},
 }
 
 

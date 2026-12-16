@@ -351,14 +351,10 @@ class ReportGenerator:
                     # Section content with citation markers converted to footnotes
                     main_content = section_content.get("content", "")
                     content_parts.append(self._process_citations(main_content) + "\n")
-
-                    # Images
-                    if self.include_images and section_content.get("images"):
-                        content_parts.append("\n### Related Figures\n")
-                        for i, img in enumerate(section_content["images"][:3]):
-                            caption = img.get("suggested_caption", f"Figure {i+1}")
-                            content_parts.append(f"![{caption}]({img.get('src', '')})\n")
-                            content_parts.append(f"*{caption}*\n\n")
+                    # The images stored during research are NOT listed here:
+                    # they are unchecked page images (logos, banners,
+                    # portraits). Web images reach the report only through
+                    # the figure collection, after the relevance rules.
 
                 # Subsections
                 for sub in item.subsections:
@@ -967,19 +963,10 @@ class ReportGenerator:
                         {self._markdown_to_html(section_content.get('content', ''))}
                     </div>
                 """
+                # web images come only from the figure collection (checked
+                # for relevance); the raw images of the research stage are
+                # never written out
                 section_html += self._html_figures(self._figure_items(str(item.section), placed))
-
-                # Images
-                if self.include_images and section_content.get("images"):
-                    section_html += '<div class="figures">'
-                    for img in section_content["images"][:3]:
-                        section_html += f"""
-                        <figure>
-                            <img src="{img.get('src', '')}" alt="{img.get('suggested_caption', '')}" loading="lazy">
-                            <figcaption>{img.get('suggested_caption', '')}</figcaption>
-                        </figure>
-                        """
-                    section_html += '</div>'
 
                 # Subsections
                 for sub in item.subsections:

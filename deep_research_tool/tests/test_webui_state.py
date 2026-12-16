@@ -48,8 +48,11 @@ def _browser():
     exe = "/opt/pw-browsers/chromium"
     pw = sync_api.sync_playwright().start()
     try:
+        # no background requests of the browser itself (component updates,
+        # connectivity probes): a test must make no network attempt
         browser = pw.chromium.launch(**({"executable_path": exe} if os.path.exists(exe) else {}),
-                                     args=["--no-sandbox"])
+                                     args=["--no-sandbox", "--disable-background-networking",
+                                           "--disable-component-update"])
     except Exception as e:                       # no browser installed here
         pw.stop()
         pytest.skip(f"chromium not available: {e}")

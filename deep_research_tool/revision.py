@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from .evidence.locker import EvidenceLocker
 from .research.query_generator import (ResearchPlan, TableOfContents,
                                        TableOfContentsItem)
+from .report_scale import scale_or_default
 from .research.researcher import ResearchSession, ResearchState
 from .utils.helpers import ResearchWarnings, extract_json_from_response
 
@@ -441,6 +442,9 @@ def build_revised_session(parent: ResearchSession, rp: RevisionPlan, *, k: int =
             }
     session.completed_sections = kept
     session.run_config = dict(parent.run_config or {})
+    # report scale: the re-research is a run of its own — its time budget
+    # starts at zero, not where the original run's clock stopped
+    session.run_config.pop("scale_elapsed_minutes", None)
     session.run_config.update({
         "parent_session_id": parent.session_id,
         "revision_mode": rp.mode,
@@ -449,6 +453,42 @@ def build_revised_session(parent: ResearchSession, rp: RevisionPlan, *, k: int =
         "revised_at": datetime.now().isoformat(),
     })
     return session
+
+
+def inherit_report_scale(config, parent_run_config: Optional[Dict[str, Any]],
+                         mode: str = "add") -> bool:
+    """Give a run that works on an existing report the report scale that
+    report was made with.
+
+    add / revise (and a resumed run, a verify-only run: anything that
+    keeps chapters as they are): the original's scale and its body / time
+    budgets ALWAYS apply — a snapshot without a scale = pro, because a
+    body budget must never compress the chapters of a report that was not
+    made under one, and a 60,000-character neutral report must not be
+    revised against the default 30,000.
+    full (the revision mode: research from scratch): the settings win
+    when they choose saving / neutral, otherwise the original's scale and
+    budgets are taken over.
+    Scale names recorded under their old names are read as the new ones.
+    Returns True when the config was changed."""
+    rc = getattr(config, "research", None)
+    if rc is None:
+        return False
+    snapshot = parent_run_config or {}
+    scale = scale_or_default(snapshot.get("report_scale"), "pro")
+    current = scale_or_default(getattr(rc, "report_scale", None), "pro")
+    if mode == "full" and current != "pro":
+        return False
+    changed = current != scale
+    rc.report_scale = scale
+    if scale != "pro":
+        for name in ("scale_body_chars", "scale_time_budget_minutes"):
+            value = snapshot.get(name)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0 \
+                    and getattr(rc, name, None) != value:
+                setattr(rc, name, value)
+                changed = True
+    return changed
 
 
 def seed_locker(parent_evidence_path: Optional[Path], session_id: str,
