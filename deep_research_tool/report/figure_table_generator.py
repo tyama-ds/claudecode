@@ -21,11 +21,11 @@ from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple
-from urllib.parse import urlparse, urljoin
+from urllib.parse import urlparse, urljoin, urlsplit
 
 import requests
 from ..utils.concurrency import ContextThreadPoolExecutor
-from ..utils.url_guard import check_public_http_url
+from ..utils.url_guard import check_public_http_url, UNRESOLVED
 from . import web_images
 
 
@@ -1109,11 +1109,13 @@ class FigureTableGenerator:
         network or a metadata service. Redirects are followed by hand so
         that EVERY hop is checked before it is requested; a refused hop
         raises BlockedUrl. A host that cannot be resolved here is refused
-        too. The body is not read yet (see _read_limited)."""
+        too, unless a proxy is configured (see _proxy_resolves). The body is not read yet (see _read_limited)."""
         current = url
         visited = set()
         for _hop in range(self.MAX_REDIRECTS + 1):
             ok, why = check_public_http_url(current)
+            if not ok and why == UNRESOLVED and self._proxy_resolves(current):
+                ok = True                   # the configured proxy does the DNS
             if not ok:
                 raise BlockedUrl(f"{why}: {current[:120]}")
             if current in visited:
@@ -1140,6 +1142,27 @@ class FigureTableGenerator:
             return response
         raise requests.exceptions.TooManyRedirects(
             f"more than {self.MAX_REDIRECTS} redirects from {url[:120]}")
+
+    # host names that never leave the machine or the site network: not
+    # handed to a proxy unresolved
+    _LOCAL_NAME_SUFFIXES = (".local", ".localhost", ".internal", ".lan", ".home", ".corp", ".intranet")
+
+    def _proxy_resolves(self, url: str) -> bool:
+        """True when this machine cannot resolve the host but a proxy is
+        configured for the URL's scheme (a proxy-only network: the proxy
+        does the DNS, and the request would fail without it). The URL has
+        already passed the syntax check (http(s), no credentials, an IP
+        literal must be public); single-label and local-looking names are
+        still refused."""
+        try:
+            parts = urlsplit(url)
+            host = (parts.hostname or "").lower().rstrip(".")
+            proxy = (self.proxies or {}).get(parts.scheme.lower())
+        except ValueError:
+            return False
+        if not proxy or "." not in host or host == "localhost":
+            return False
+        return not host.endswith(self._LOCAL_NAME_SUFFIXES)
 
     @staticmethod
     def _read_limited(response, max_bytes: int) -> Optional[bytes]:

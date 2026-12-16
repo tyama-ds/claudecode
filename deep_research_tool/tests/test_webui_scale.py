@@ -22,7 +22,7 @@ import pytest
 
 from deep_research_tool.presets import (PRO_REPORT_SCALE, REPORT_SCALES, SIMPLE_INPUT_KEYS,
                                         apply_recommended, presets_payload)
-from deep_research_tool.tests.test_imozuru_webui import (_browser, _capture_research, _start,
+from deep_research_tool.tests.test_imozuru_webui import (_browser, _capture_research,
                                                          no_keys, srv_warnings, ui_server)  # noqa: F401
 from deep_research_tool.tests.test_webui_modes import NoRunManager, _get, _post
 from deep_research_tool.tests.test_webui_state import _url
@@ -337,12 +337,41 @@ def _open(browser, ui_server, init_script=None):
     page.on("pageerror", lambda e: errors.append(str(e)))
     if init_script:
         page.add_init_script(init_script)
+    page.set_default_timeout(WAIT_MS)
+    page.set_default_navigation_timeout(WAIT_MS)
     sent = _capture_research(page)
     page.goto(_url(ui_server, "/"), wait_until="networkidle")
     # ready = the presets arrived and the cards show the mode's default
     page.wait_for_function(
-        "typeof PRESETS !== 'undefined' && !!PRESETS && !!radioValue('report_scale')")
+        "typeof PRESETS !== 'undefined' && !!PRESETS && !!radioValue('report_scale')"
+        " && !document.getElementById('startBtn').disabled", timeout=WAIT_MS)
     return page, errors, sent
+
+
+WAIT_MS = 60000          # condition waits: generous, a loaded machine is slow
+
+
+def _start(page, sent):
+    """Press 開始 and return the one request it sent. Waits on what
+    happens (the answer to the request, the button enabled again), never
+    for a fixed time: under load a fixed wait is too short."""
+    before = len(sent)
+    page.wait_for_function("!document.getElementById('startBtn').disabled", timeout=WAIT_MS)
+    with page.expect_response("**/api/research", timeout=WAIT_MS):
+        page.click("#startBtn")
+    # the page handled the answer: the error is shown, the button is back
+    page.wait_for_function(
+        "!document.getElementById('startBtn').disabled"
+        " && document.getElementById('formError').textContent.includes('stop here')",
+        timeout=WAIT_MS)
+    assert len(sent) == before + 1, "the start did not send exactly one request"
+    return sent[-1]
+
+
+def _mode(page, mode):
+    page.click(f"#uiModeToggle [data-set-mode={mode}]")
+    page.wait_for_function("m => uiMode === m && document.body.dataset.uiMode === m", arg=mode,
+                           timeout=WAIT_MS)
 
 
 def _pick(page, value):
@@ -361,13 +390,13 @@ def test_the_default_follows_the_mode_and_the_provider(ui_server):
         assert page.evaluate("radioValue('report_scale')") == want
         assert page.evaluate("defaultReportScale.call(null)") == want
         # pro: full, until the user chooses
-        page.click("#uiModeToggle [data-set-mode=pro]")
+        _mode(page, "pro")
         assert page.is_visible("#reportScale")
         assert page.evaluate("radioValue('report_scale')") == "full"
         assert "規模" not in page.inner_text("#summaryStrip")      # full looks as before
         _pick(page, "neutral")
         assert "規模: ニュートラル" in page.inner_text("#summaryStrip")
-        page.click("#uiModeToggle [data-set-mode=simple]")
+        _mode(page, "simple")
         assert page.evaluate("radioValue('report_scale')") == want
         assert errors == [], errors
     finally:
@@ -392,11 +421,12 @@ def test_both_modes_send_the_scale(ui_server):
         assert "時間節約" in page.inner_text("#summaryStrip")
         # the choice survives a reload of the simple mode
         page.reload(wait_until="networkidle")
-        page.wait_for_function("typeof PRESETS !== 'undefined' && !!PRESETS && scaleChosen === 'timesaver'")
+        page.wait_for_function("typeof PRESETS !== 'undefined' && !!PRESETS && scaleChosen === 'timesaver'"
+                               " && radioValue('report_scale') === 'timesaver'", timeout=WAIT_MS)
         assert page.evaluate("radioValue('report_scale')") == "timesaver"
         page.fill("#query", "全固体電池の市場動向")
         # pro: the same cards, but a choice belongs to its mode — フル again
-        page.click("#uiModeToggle [data-set-mode=pro]")
+        _mode(page, "pro")
         assert page.evaluate("radioValue('report_scale')") == "full"
         assert page.evaluate("scaleChosen") is None
         assert page.evaluate("localStorage.getItem('drt_report_scale')") is None
@@ -406,11 +436,11 @@ def test_both_modes_send_the_scale(ui_server):
         assert _start(page, sent)["report_scale"] == "neutral"
         assert page.evaluate("localStorage.getItem('drt_report_scale')") is None   # a pro choice is not kept
         # back in the simple mode: the recommended scale, nothing sent
-        page.click("#uiModeToggle [data-set-mode=simple]")
+        _mode(page, "simple")
         want = page.evaluate("PRESETS.recommended_params[simpleProvider()].report_scale")
         assert page.evaluate("radioValue('report_scale')") == want
         assert "report_scale" not in _start(page, sent)
-        page.click("#uiModeToggle [data-set-mode=pro]")
+        _mode(page, "pro")
         _pick(page, "neutral")
         # an external engine / 検証のみ: not sent
         assert page.evaluate("reportScaleAvailable('builtin', 'research_verify')") is True
@@ -465,17 +495,17 @@ def test_duplicating_a_simple_run_does_not_turn_its_scale_into_a_choice(ui_serve
                       {"report_scale": other, "source_mode": "web", "ui_mode": "simple"})
         assert page.evaluate("scaleChosen") is None
         assert page.evaluate("radioValue('report_scale')") == want
-        page.click("#uiModeToggle [data-set-mode=pro]")
+        _mode(page, "pro")
         assert page.evaluate("radioValue('report_scale')") == "full"
         assert page.evaluate("collectParams().report_scale") == "full"
-        page.click("#uiModeToggle [data-set-mode=simple]")
+        _mode(page, "simple")
         # chosen by hand in the original run: a choice again
         page.evaluate("p => applyParamsToSimple(p, 'テーマ')",
                       {"report_scale": other, "report_scale_chosen": True, "source_mode": "web"})
         assert page.evaluate("scaleChosen") == other
         assert page.evaluate("simpleParams().report_scale") == other
         # ... and still not carried into the other mode
-        page.click("#uiModeToggle [data-set-mode=pro]")
+        _mode(page, "pro")
         assert page.evaluate("scaleChosen") is None
         assert page.evaluate("radioValue('report_scale')") == "full"
         assert errors == [], errors

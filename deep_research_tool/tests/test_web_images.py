@@ -1192,3 +1192,48 @@ class TestNoMarkupInjection:
         lines = gen._markdown_figure_block(fig, [0])
         assert f"![売上高 [億円] の推移]({img})" in lines
         assert "*単位: 億円 <推計>*" in lines
+
+
+class TestProxyOnlyNetwork:
+    """A machine that cannot resolve names itself but has a proxy."""
+
+    def _gen(self, tmp_path, proxies):
+        from deep_research_tool.report.figure_table_generator import FigureTableGenerator
+        return FigureTableGenerator(llm_client=None, output_dir=tmp_path, proxies=proxies)
+
+    def test_an_unresolved_public_name_goes_to_the_proxy(self, tmp_path, monkeypatch):
+        from deep_research_tool.report import figure_table_generator as ftg
+        monkeypatch.setattr(ftg, "check_public_http_url", lambda url: (False, ftg.UNRESOLVED))
+        seen = []
+
+        class _R:
+            status_code, headers = 200, {}
+
+        monkeypatch.setattr(ftg.requests, "get", lambda url, **kw: seen.append((url, kw["proxies"])) or _R())
+        gen = self._gen(tmp_path, {"https": "http://proxy.example:8080"})
+        assert gen._guarded_get("https://www.example.co.jp/ir/chart.png", {}, 5) is not None
+        assert seen == [("https://www.example.co.jp/ir/chart.png", {"https": "http://proxy.example:8080"})]
+
+    @pytest.mark.parametrize("url", ["https://localhost/a.png", "https://intranet/a.png",
+                                     "https://files.corp/a.png", "https://nas.local/a.png"])
+    def test_local_names_are_not_handed_to_the_proxy(self, tmp_path, monkeypatch, url):
+        from deep_research_tool.report import figure_table_generator as ftg
+        monkeypatch.setattr(ftg, "check_public_http_url", lambda u: (False, ftg.UNRESOLVED))
+        monkeypatch.setattr(ftg.requests, "get", lambda *a, **k: pytest.fail("requested"))
+        gen = self._gen(tmp_path, {"https": "http://proxy.example:8080"})
+        with pytest.raises(ftg.BlockedUrl):
+            gen._guarded_get(url, {}, 5)
+
+    def test_without_a_proxy_an_unresolved_name_is_refused(self, tmp_path, monkeypatch):
+        from deep_research_tool.report import figure_table_generator as ftg
+        monkeypatch.setattr(ftg, "check_public_http_url", lambda u: (False, ftg.UNRESOLVED))
+        monkeypatch.setattr(ftg.requests, "get", lambda *a, **k: pytest.fail("requested"))
+        with pytest.raises(ftg.BlockedUrl):
+            self._gen(tmp_path, None)._guarded_get("https://www.example.co.jp/a.png", {}, 5)
+
+    def test_a_private_address_is_refused_even_with_a_proxy(self, tmp_path, monkeypatch):
+        from deep_research_tool.report import figure_table_generator as ftg
+        monkeypatch.setattr(ftg.requests, "get", lambda *a, **k: pytest.fail("requested"))
+        gen = self._gen(tmp_path, {"http": "http://proxy.example:8080"})
+        with pytest.raises(ftg.BlockedUrl):
+            gen._guarded_get("http://192.168.0.5/a.png", {}, 5)
