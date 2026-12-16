@@ -59,6 +59,9 @@ class TokenUsageStats:
     calls_by_model: Dict[str, int] = field(default_factory=dict)
     tokens_by_model: Dict[str, int] = field(default_factory=dict)
     history: List[TokenUsage] = field(default_factory=list)
+    # calls per LLM stage label (utils.timing.llm_stage; "other" = no
+    # label). Read by the budget file only: not part of to_dict().
+    calls_by_stage: Dict[str, int] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock,
                                   repr=False, compare=False)
 
@@ -77,6 +80,15 @@ class TokenUsageStats:
 
             # Keep history
             self.history.append(usage)
+
+            from ..utils.timing import current_llm_stage
+            stage = current_llm_stage() or "other"
+            self.calls_by_stage[stage] = self.calls_by_stage.get(stage, 0) + 1
+
+    def stage_calls(self) -> Dict[str, int]:
+        """LLM calls per stage label (a copy; thread-safe)."""
+        with self._lock:
+            return dict(self.calls_by_stage)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -131,6 +143,7 @@ class TokenUsageStats:
             self.calls_by_model.clear()
             self.tokens_by_model.clear()
             self.history.clear()
+            self.calls_by_stage.clear()
 
 
 # Global token usage tracker (process-wide aggregate).
