@@ -1,13 +1,13 @@
 """
 Report scale: how big a report the built-in research engine aims at.
 
-- ``full``      the classic run (no body budget, every stage as before).
+- ``pro``       the classic run (no body budget, every stage as before).
 - ``neutral``   the body is budgeted (``scale_body_chars``): a flat 5-6
                 section plan, an evidence quota per section, a writing
                 target that never exceeds what the evidence supports, at
                 most one gap-fill round, no V1 evidence enhancement, and
                 verification edits that never lengthen the text.
-- ``timesaver`` neutral plus a time budget (``scale_time_budget_minutes``)
+- ``saving``    neutral plus a time budget (``scale_time_budget_minutes``)
                 measured from the run start and checked BETWEEN steps (an
                 LLM call in flight is never interrupted).
 
@@ -16,7 +16,12 @@ scale; ``ScaleBudget`` is the run's ledger (clock, per-section quota /
 evidence / target / stop reason) written to ``budget_<session>.json``.
 
 The scale applies to the built-in research engine only: with an external
-engine ``ScaleSettings.from_config`` resolves to ``full``.
+engine ``ScaleSettings.from_config`` resolves to ``pro``.
+
+The scales were first called ``full`` (now ``pro``) and ``timesaver`` (now
+``saving``): ``normalize_scale`` still accepts the old names wherever a
+value comes in (config, CLI, Web UI requests, recorded run_config), and
+everything written out carries the new ones.
 """
 
 import math
@@ -26,8 +31,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
-REPORT_SCALES = ("full", "neutral", "timesaver")
-DEFAULT_REPORT_SCALE = "full"
+REPORT_SCALES = ("pro", "neutral", "saving")
+DEFAULT_REPORT_SCALE = "pro"
+# the names the scales had before the rename: accepted on input only
+SCALE_ALIASES = {"full": "pro", "timesaver": "saving"}
 DEFAULT_SCALE_BODY_CHARS = 30000
 DEFAULT_SCALE_TIME_BUDGET_MINUTES = 40
 
@@ -50,16 +57,16 @@ THIN_QUOTA_SHARE = 0.5                 # under this share the section is noted a
 NEUTRAL_MAX_CRAWL_STEPS = 3            # crawl steps per section (batch crawlers)
 MIN_SECTION_TARGET_CHARS = 300         # a section is at least a short paragraph
 
-# --- timesaver --------------------------------------------------------------
-TIMESAVER_EXTRACTION_MAX_CHUNKS = 3    # as the local recommended settings
-TIMESAVER_EXTRACTION_MAX_TOKENS = 3000
-TIMESAVER_IMOZURU_LIMITS = {"imozuru_max_rounds": 2, "imozuru_max_sources": 6,
+# --- saving -----------------------------------------------------------------
+SAVING_EXTRACTION_MAX_CHUNKS = 3    # as the local recommended settings
+SAVING_EXTRACTION_MAX_TOKENS = 3000
+SAVING_IMOZURU_LIMITS = {"imozuru_max_rounds": 2, "imozuru_max_sources": 6,
                             "imozuru_max_seconds": 180}
 # after the time budget is exceeded
 TIME_EXCEEDED_QUOTA_FACTOR = 0.5       # reduced quota of a minimal pass
 TIME_EXCEEDED_QUERIES = 1              # queries of a minimal pass
 TIME_EXCEEDED_NUMERIC_EVIDENCE = 12    # chart number extraction cap
-TIMESAVER_NUMERIC_EVIDENCE = 24        # the same cap in a timed run, before the budget is exceeded
+SAVING_NUMERIC_EVIDENCE = 24        # the same cap in a timed run, before the budget is exceeded
 
 STOP_QUOTA = "quota"
 STOP_SATURATED = "saturated"
@@ -72,7 +79,9 @@ STOP_REASONS = (STOP_QUOTA, STOP_SATURATED, STOP_TIME, STOP_EXHAUSTED, STOP_REUS
 LLM_STAGES = ("plan", "extraction", "scoring", "writing", "gap_fill",
               "verification", "figures", "summary")
 
-SCALE_LABELS_JA = {"full": "フル", "neutral": "ニュートラル", "timesaver": "時間節約"}
+# shown as they are: the lowercase names are the labels (the page adds a
+# short Japanese description under each)
+SCALE_LABELS_JA = {"pro": "pro", "neutral": "neutral", "saving": "saving"}
 STOP_LABELS_JA = {STOP_QUOTA: "必要な根拠数に到達", STOP_SATURATED: "新しい根拠が出なくなった",
                   STOP_TIME: "時間の目安を超えた", STOP_EXHAUSTED: "調査回数を使い切った",
                   STOP_REUSED: "前回の調査の章をそのまま使用"}
@@ -86,12 +95,24 @@ def no_evidence_text(language: str = "ja") -> str:
 
 
 def normalize_scale(value) -> str:
-    """A scale name in lower case; raises ValueError for anything else."""
-    name = str(value if value is not None else DEFAULT_REPORT_SCALE).strip().lower()
+    """A scale name in lower case (None / "" = the default); the old
+    names are mapped to the new ones ("full" -> "pro", "timesaver" ->
+    "saving"). Raises ValueError for anything else."""
+    name = str(value if value is not None else "").strip().lower() or DEFAULT_REPORT_SCALE
+    name = SCALE_ALIASES.get(name, name)
     if name not in REPORT_SCALES:
         raise ValueError(
             f"report_scale must be one of {', '.join(REPORT_SCALES)} (got {value!r})")
     return name
+
+
+def scale_or_default(value, default: str = DEFAULT_REPORT_SCALE) -> str:
+    """``normalize_scale`` for values read back from records: anything
+    that is not a scale (old names included as scales) is ``default``."""
+    try:
+        return normalize_scale(value)
+    except ValueError:
+        return default
 
 
 @dataclass(frozen=True)
@@ -104,13 +125,16 @@ class ScaleSettings:
     relevance_rate: float = DEFAULT_RELEVANCE_RATE
     compression_rate: float = DEFAULT_COMPRESSION_RATE
 
+    def __post_init__(self):
+        object.__setattr__(self, "scale", normalize_scale(self.scale))
+
     @property
     def active(self) -> bool:
-        return self.scale != "full"
+        return self.scale != "pro"
 
     @property
     def timed(self) -> bool:
-        return self.scale == "timesaver"
+        return self.scale == "saving"
 
     @property
     def hard_max_chars(self) -> int:
@@ -150,12 +174,12 @@ class ScaleSettings:
 
     @classmethod
     def from_config(cls, config) -> "ScaleSettings":
-        """The scale a run with this config uses ("full" for an external
+        """The scale a run with this config uses ("pro" for an external
         research engine: the scale belongs to the built-in loop)."""
         rc = getattr(config, "research", None)
         scale = normalize_scale(getattr(rc, "report_scale", DEFAULT_REPORT_SCALE))
         if str(getattr(rc, "research_engine", "builtin") or "builtin") != "builtin":
-            scale = "full"
+            scale = "pro"
         return cls(
             scale=scale,
             body_chars=int(getattr(rc, "scale_body_chars", None)
@@ -190,6 +214,10 @@ def apply_report_scale(config) -> ScaleSettings:
         if getattr(target, name) == set_to:
             setattr(target, name, old)
     config._scale_saved = {}
+    # a config that still carries an old scale name gets the new one
+    if getattr(config, "research", None) is not None:
+        config.research.report_scale = normalize_scale(
+            getattr(config.research, "report_scale", None))
     settings = ScaleSettings.from_config(config)
     if not settings.active:
         return settings
@@ -219,11 +247,11 @@ def apply_report_scale(config) -> ScaleSettings:
         tighten("research", "max_iterations", 1)
         tighten("research", "verification_profile", "fast")
         tighten("research", "extraction_max_chunks",
-                min(int(rc.extraction_max_chunks or 8), TIMESAVER_EXTRACTION_MAX_CHUNKS))
+                min(int(rc.extraction_max_chunks or 8), SAVING_EXTRACTION_MAX_CHUNKS))
         tighten("research", "extraction_max_tokens", min(
-            int(rc.extraction_max_tokens or TIMESAVER_EXTRACTION_MAX_TOKENS),
-            TIMESAVER_EXTRACTION_MAX_TOKENS))
-        for name, limit in TIMESAVER_IMOZURU_LIMITS.items():
+            int(rc.extraction_max_tokens or SAVING_EXTRACTION_MAX_TOKENS),
+            SAVING_EXTRACTION_MAX_TOKENS))
+        for name, limit in SAVING_IMOZURU_LIMITS.items():
             tighten("research", name, min(int(getattr(rc, name)), limit))
     return settings
 
@@ -349,7 +377,7 @@ class ScaleBudget:
                     self._paused_seconds += self._clock() - self._pause_began
 
     def time_exceeded(self, where: str = "") -> bool:
-        """True once a timesaver run passed its time budget (checked
+        """True once a saving run passed its time budget (checked
         between steps; never true for the other scales)."""
         if not self.settings.timed:
             return False

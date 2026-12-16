@@ -667,14 +667,14 @@ class ResearchConfig:
     max_gap_fill_rounds: int = 1           # Max re-search rounds per section
 
     # --- Report scale (built-in research engine only; see report_scale.py) ---
-    # full:      the classic run (no body budget) — the default
+    # pro:       the classic run (no body budget) — the default
     # neutral:   body budgeted at scale_body_chars, flat 5-6 section plan,
     #            evidence quota per section, no padding, no time limit
-    # timesaver: neutral plus the time budget scale_time_budget_minutes,
+    # saving:    neutral plus the time budget scale_time_budget_minutes,
     #            measured from the run start and checked between steps
-    report_scale: str = "full"
+    report_scale: str = "pro"
     scale_body_chars: int = 30000          # body budget (1,000-200,000)
-    scale_time_budget_minutes: int = 40    # timesaver only (5-1,440)
+    scale_time_budget_minutes: int = 40    # saving only (5-1,440)
     # the evidence model: a section's evidence quota is
     # ceil(share / (chars per evidence x relevance x compression))
     scale_chars_per_evidence: int = 200
@@ -1172,10 +1172,12 @@ REPORT_SCALE_BOUNDS = {
 def _report_scale_errors(rc) -> List[str]:
     """Problems with the report-scale fields of a ResearchConfig."""
     errors = []
-    scale = getattr(rc, "report_scale", "full")
-    if str(scale).lower() not in ("full", "neutral", "timesaver"):
+    scale = getattr(rc, "report_scale", "pro")
+    try:
+        normalize_scale(scale)          # the old names (full / timesaver) pass
+    except ValueError:
         errors.append(
-            f"report_scale must be 'full', 'neutral' or 'timesaver' (got {scale!r})")
+            f"report_scale must be 'saving', 'neutral' or 'pro' (got {scale!r})")
     for name, (low, high) in REPORT_SCALE_BOUNDS.items():
         value = getattr(rc, name, None)
         if isinstance(value, bool) or not isinstance(value, int) \
@@ -1358,7 +1360,7 @@ def create_config(
     min_high_importance_sources: int = 2,
     max_gap_fill_rounds: int = 1,
     # Report scale (built-in research engine only)
-    report_scale: str = "full",
+    report_scale: str = "pro",
     scale_body_chars: Optional[int] = None,
     scale_time_budget_minutes: Optional[int] = None,
     scale_chars_per_evidence: Optional[int] = None,
@@ -1612,14 +1614,15 @@ def create_config(
         min_high_importance_sources: sections with fewer high-importance sources
             trigger gap-fill re-search
         max_gap_fill_rounds: max gap-fill re-search rounds per section
-        report_scale: 'full' (default: the classic run) | 'neutral' (body
+        report_scale: 'pro' (default: the classic run) | 'neutral' (body
             budgeted at scale_body_chars, flat 5-6 section plan, evidence
-            quota per section, no padding) | 'timesaver' (neutral plus the
+            quota per section, no padding) | 'saving' (neutral plus the
             time budget). Built-in research engine only; ignored with an
-            external engine
-        scale_body_chars: body budget of neutral / timesaver
+            external engine. The old names 'full' / 'timesaver' are
+            accepted and mean 'pro' / 'saving'
+        scale_body_chars: body budget of neutral / saving
             (default 30000, 1000-200000)
-        scale_time_budget_minutes: time budget of timesaver, measured from
+        scale_time_budget_minutes: time budget of saving, measured from
             the run start and checked between steps (default 40, 5-1440)
         scale_chars_per_evidence / scale_relevance_rate /
             scale_compression_rate: the evidence model of the quota
@@ -1776,12 +1779,13 @@ def create_config(
         else:
             raise ValueError(f"imozuru must be a boolean (got {imozuru!r})")
     # --- report scale: validated whatever the scale, like the imozuru bounds
-    if report_scale is None or report_scale == "":
-        report_scale = "full"
-    report_scale = str(report_scale).strip().lower()
-    if report_scale not in ("full", "neutral", "timesaver"):
+    # (the old names "full" / "timesaver" are accepted and stored as
+    # "pro" / "saving")
+    try:
+        report_scale = normalize_scale(report_scale)
+    except ValueError:
         raise ValueError(
-            f"report_scale must be 'full', 'neutral' or 'timesaver' (got {report_scale!r})")
+            f"report_scale must be 'saving', 'neutral' or 'pro' (got {report_scale!r})")
     _scale_values = {
         "scale_body_chars": _scale_int("scale_body_chars", scale_body_chars, 30000),
         "scale_time_budget_minutes": _scale_int(
