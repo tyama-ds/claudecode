@@ -94,6 +94,24 @@ def print_config_summary(config: Config):
             detail += "; ignored: built-in research engine only"
         table.add_row("Report Scale", detail + ")")
 
+    # figure first: listed when the setting is not the default, or when
+    # the run plans its figures first
+    from .config import figure_first_off_reason, figure_first_or_default
+    setting = figure_first_or_default(getattr(config.report, "figure_first", None))
+    reason = figure_first_off_reason(config)
+    if reason is None or setting != "auto":
+        detail = f"{setting} -> {'on' if reason is None else 'off'}"
+        if reason is None:
+            detail += f" (figures {getattr(config.report, 'figure_placement', 'inline')})"
+        elif reason != "setting":
+            detail += " (" + {
+                "engine": "built-in research engine only",
+                "no_figures": "the figure stage is off",
+                "chart_engine": "needs chart engine 'spec'",
+                "scale": "report scale pro",
+            }.get(reason, reason) + ")"
+        table.add_row("Figure First", detail)
+
     console.print(table)
     console.print()
 
@@ -476,6 +494,23 @@ def cli():
          "start and checked between steps (default: 40)"
 )
 @click.option(
+    "--figure-first",
+    type=click.Choice(["auto", "on", "off"], case_sensitive=False),
+    default="auto",
+    help="Plan the figures before the chapters are written, so the text "
+         "explains each figure (図N): auto (default; on for report scale "
+         "saving / neutral, off for pro), on or off. Needs the figure "
+         "stage; built-in research engine only"
+)
+@click.option(
+    "--figure-placement",
+    type=click.Choice(["inline", "page_top"], case_sensitive=False),
+    default="inline",
+    help="Where the numbered figures of a figure-first report go: inline "
+         "(default; after the paragraph that names the figure) or page_top "
+         "(PDF: top of the page; Word: before that paragraph)"
+)
+@click.option(
     "--live-word",
     is_flag=True,
     default=False,
@@ -660,6 +695,8 @@ def research(
     report_scale: str,
     scale_body_chars: int,
     scale_time_budget: int,
+    figure_first: str,
+    figure_placement: str,
     live_word: bool,
     chart_library: str,
     chart_style: str,
@@ -765,6 +802,8 @@ def research(
         report_scale=report_scale,
         scale_body_chars=scale_body_chars,
         scale_time_budget_minutes=scale_time_budget,
+        figure_first=figure_first.lower(),
+        figure_placement=figure_placement.lower(),
         live_report_word=live_word,
         chart_library=chart_library,
         chart_style=chart_style,

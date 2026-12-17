@@ -891,6 +891,12 @@ class DeepResearchTool:
                     "scale_body_chars": c.research.scale_body_chars,
                     "scale_time_budget_minutes": c.research.scale_time_budget_minutes}
                    if ScaleSettings.from_config(c).active else {}),
+                # figure first: recorded only when on (the snapshot of any
+                # other run is unchanged); a resumed run, a verify-only run
+                # and a revision that keeps chapters follow this record
+                **({"figure_first": "on",
+                    "figure_placement": _figure_placement(c)}
+                   if resolve_figure_first(c) else {}),
             }
         except Exception:
             return {}
@@ -986,9 +992,13 @@ class DeepResearchTool:
         parent_evidence = evidence_path_for(parent_path, parent)
         # report scale: a re-research keeps the scale of the original run
         # unless this run's settings choose one
-        from .revision import inherit_report_scale
+        from .revision import inherit_figure_first, inherit_report_scale
         if inherit_report_scale(self.config, parent.run_config, mode):
             apply_report_scale(self.config)
+        # figure first: add / revise keep chapters — they follow the
+        # original's choice (decided below, once the plan says which
+        # chapters are kept); full follows this run's settings
+        self._revision_figures = None
 
         def _progress(message: str, pct: float) -> None:
             if progress_callback:
@@ -1122,6 +1132,18 @@ class DeepResearchTool:
         if writing_rule:
             session.requirements = (session.requirements + "\n" if session.requirements else "") + \
                 f"【出典の書き方】{writing_rule}"
+        # figure first: the kept chapters keep their figures and numbers.
+        # A parent without a figure plan (not a figure-first run, or its
+        # plan files are gone) = the revision runs without figure first.
+        from .revision import parent_figure_plan
+        kept_ids = [str(sid) for sid in session.completed_sections]
+        self._revision_figures = (
+            None if external_engine
+            else parent_figure_plan(parent_path, parent, kept_ids))
+        if self._revision_figures is None:
+            session.run_config.pop("figure_first", None)
+            session.run_config.pop("figure_placement", None)
+        inherit_figure_first(self.config, session.run_config, mode)
         # never inherit an earlier revision's material list
         session.run_config.pop("external_reports", None)
         if materials:
@@ -1151,6 +1173,7 @@ class DeepResearchTool:
                               cancel_event=cancel_event, resume_from=str(session_path))
         finally:
             self._revision_reference_docs = []
+            self._revision_figures = None
         new_session = self.researcher.get_session() or session
         result["kind"] = "revision"
         result["revision"] = revision_summary(
@@ -2687,6 +2710,8 @@ class DeepResearchTool:
         # freeze stay in the RUN METADATA (result["warnings"], GUI) and
         # never enter the report body. Without a freeze (verification
         # off) the legacy in-report append remains.
+        # figure first: the renderers' layout notes and the plan's warnings
+        self._figure_first_flush_warnings()
         warnings_collector = ResearchWarnings.get_instance()
         if version_tag == "v1" and warnings_collector.has_warnings() \
                 and not semantic_freeze_hash:
@@ -2798,6 +2823,15 @@ class DeepResearchTool:
         ):
             if cache is not None and isinstance(getattr(cache, "hits", None), int):
                 performance.setdefault("cache", {})[name] = {"hits": cache.hits, "misses": cache.misses}
+        # figure first: what the plan did and the LLM calls per stage (the
+        # keys exist only in a figure-first run)
+        figure_first_summary = self._figure_first_summary(session, figure_collection)
+        if figure_first_summary is not None:
+            performance["figure_first"] = figure_first_summary
+            try:
+                performance["llm_calls_by_stage"] = run_token_stats.stage_calls()
+            except Exception:
+                pass
         performance_path = self.config.report.output_dir / f"performance_{session.session_id}.json"
         import json
         performance_path.write_text(json.dumps(performance, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -2866,7 +2900,11 @@ class DeepResearchTool:
                 **({"final_body": str(final_body_path)}
                    if final_body_path else {}),
                 **({"report": str(active_report_path)}
-                   if active_report_path else {})},
+                   if active_report_path else {}),
+                # figure first: the plan, the registry and the claims ledger
+                **({k: v for k, v in figure_first_summary.items()
+                    if k in ("figure_plan", "figure_registry", "claims") and v}
+                   if figure_first_summary is not None else {})},
             "resume_plan": self._resume_plan_for_result(),
             # which engine did the research (None = the built-in loop) and
             # what it reported: version, elapsed, metrics, ingestion counts
@@ -2890,6 +2928,9 @@ class DeepResearchTool:
             "warning_count": warnings_collector.count(),
             # report scale: the key exists only when the scale is not full
             **({"scale": scale_summary} if scale_summary is not None else {}),
+            # figure first: the key exists only when the run planned its figures
+            **({"figure_first": figure_first_summary}
+               if figure_first_summary is not None else {}),
         }
 
     @staticmethod
@@ -3397,13 +3438,16 @@ class DeepResearchTool:
         # file = pro — never the recommended settings or this request's:
         # a body budget must not compress a report that was not made
         # under one. No ledger: nothing is researched here.
-        from .revision import inherit_report_scale
-        inherit_report_scale(
-            self.config,
-            (self._recorded_run_config(session_path) or {}) if session_path else {},
-            "add")
+        from .revision import inherit_figure_first, inherit_report_scale
+        _recorded = (self._recorded_run_config(session_path) or {}) if session_path else {}
+        inherit_report_scale(self.config, _recorded, "add")
         apply_report_scale(self.config)
         self.scale_budget = None
+        # figure first: the report's own recorded choice (absent, or an
+        # external report file = off). Nothing is researched or planned
+        # here — the research loop does not run — so no coordinator.
+        inherit_figure_first(self.config, _recorded, "add")
+        self.figure_first = None
         try:
             self.search_client.concurrency_limiter = run_limits
         except Exception:
@@ -3464,6 +3508,10 @@ class DeepResearchTool:
             for sid, sd in session.section_contents.items()
             if not sid.startswith("_") and sd.get("content")}
         if not chapters_before:
+            # figure first: researched, not written yet = nothing to verify
+            _progress = research_progress(session) if session_path else {}
+            if _progress.get("unwritten"):
+                raise ValueError(_progress["message"])
             raise ValueError("nothing to verify: the report has no chapter text")
         self.partial_session_id = session.session_id
         # the plan viewer / evidence page / status line read through the
@@ -3507,10 +3555,7 @@ class DeepResearchTool:
             self.timer.stop("verification", interrupted=True)
             raise
         self.timer.stop("verification")
-        _exec = session.section_contents.get("_executive_summary") or {}
-        extras = {k: _exec.get(k) for k in
-                  ("executive_summary", "key_findings", "recommendations")
-                  if _exec.get(k)} or None
+        extras = self._summary_freeze_extras(session)
         output_chapters = {
             sid: sd.get("content", "")
             for sid, sd in session.section_contents.items()
@@ -4170,6 +4215,15 @@ class DeepResearchTool:
             "Table of Contents", "図表一覧", "Figures and Tables",
             "用語集", "Glossary",
         ])
+        # figure-first layout: the appendix heading, the summary's
+        # key-number / key-figure headings, the Word page-top note
+        from .report import figure_layout
+        for table in (figure_layout.APPENDIX_HEADING, figure_layout.KEY_NUMBERS_HEADING,
+                      figure_layout.KEY_FIGURE_HEADING, figure_layout.WORD_PAGE_TOP_NOTE,
+                      figure_layout.SOURCE_LABEL):
+            extras.extend(table.values())
+        for columns in figure_layout.KEY_NUMBERS_COLUMNS.values():
+            extras.extend(columns)
         return [e for e in extras if e]
 
     def _check_semantics_in_artifact(self, report_path,
@@ -4285,6 +4339,9 @@ class DeepResearchTool:
             resume=bool(getattr(self, "_resuming", False)),
             checkpoint_fn=self._finalization_checkpoint_fn(),
         )
+        # figure first: an edit keeps the 図N references and their paragraphs
+        if self._planned_figures() is not None:
+            runner.keep_figure_references = True
         scale_budget = getattr(self, "scale_budget", None)
         if scale_budget is not None and scale_budget.settings.timed:
             # report scale "saving": once the time budget is exceeded no
@@ -4607,7 +4664,48 @@ class DeepResearchTool:
         if recs:
             lines.append(f"### {'提言' if ja else 'Recommendations'}")
             lines.extend(f"- {r}" for r in recs)
+        if data.get("key_numbers"):
+            # figure first: the key numbers the program wrote (values and
+            # sources from the claims ledger) are part of the summary
+            from .report import figure_layout
+            lines.extend(figure_layout.summary_markdown_lines(
+                data, None, None, self.config.research.language))
         return "\n".join(lines).strip()
+
+    def _add_key_numbers_chapter(self, result, session, figure_collection) -> Optional[str]:
+        """V2 / V3 of a figure-first run: the summary's key numbers (and
+        which figure is the key figure) as the opening chapter "0" of the
+        generated report — program-written values with their sources, so
+        the chapter is verified as it is (render-only, no citation tags).
+        Returns its key, or None when there is nothing to print."""
+        ff = self._planned_figures()
+        if ff is None or result is None:
+            return None
+        from .report import figure_layout
+        language = self.config.research.language
+        lang = "ja" if language == "ja" else "en"
+        data = (session.section_contents or {}).get("_executive_summary") or {}
+        rows = figure_layout.summary_key_numbers(data)
+        fig = figure_layout.summary_key_figure(data, figure_collection, ff.registry)
+        if not rows and fig is None:
+            return None
+        key = "0"
+        lines = [f"## {key}. {figure_layout.KEY_NUMBERS_HEADING[lang]}", ""]
+        if rows:
+            cols = figure_layout.KEY_NUMBERS_COLUMNS[lang]
+            lines += ["| " + " | ".join(cols) + " |", "|---|---|---|"]
+            for r in rows:
+                cells = [str(r[k] or "").replace("|", "／").replace("\n", " ")
+                         for k in ("label", "value", "source")]
+                lines.append("| " + " | ".join(cells) + " |")
+            lines.append("")
+        if fig is not None:
+            number = figure_layout.number_of(fig, ff.registry)
+            lines.append(f"{figure_layout.KEY_FIGURE_HEADING[lang]}: 図{number}「{fig.title}」"
+                         if lang == "ja" else
+                         f"{figure_layout.KEY_FIGURE_HEADING[lang]}: Figure {number} \"{fig.title}\"")
+        result.chapters[key] = self._make_extra_chapter(key, "\n".join(lines).strip())
+        return key
 
     def _make_extra_chapter(self, sid, text):
         """Wrap a verified extra section (Fermi / glossary / warnings)
@@ -5370,6 +5468,12 @@ Output only the text (no JSON, no heading):"""
         """
         import traceback
 
+        planned = self._planned_figures()
+        if planned is not None:
+            # figure first: the plan was made before the chapters were
+            # written — no extraction, no chart spec, no image selection
+            return self._figure_collection_from_plan(planned, session, evidence_locker)
+
         figures_dir = self.config.report.output_dir / "reports" / "figures"
         figures_dir.mkdir(parents=True, exist_ok=True)
 
@@ -5626,10 +5730,25 @@ Output only the text (no JSON, no heading):"""
                 with open(updated_path, 'w', encoding='utf-8') as f:
                     f.write(updated_content)
             elif suffix == '.docx':
-                updated_path = generator.add_figures_to_docx(
-                    docx_path=report_path,
-                    collection=collection,
-                )
+                planned = self._planned_figures()
+                if planned is not None:
+                    # numbered figures: placed by the layout module with the
+                    # run's placement (page_top: before the paragraph that
+                    # names the figure — Word cannot pin a figure to a page)
+                    from .report import figure_layout
+                    if self._figure_layout_notes is None:
+                        self._figure_layout_notes = []
+                    updated_path = figure_layout.add_figures_to_docx(
+                        report_path, collection, planned.registry,
+                        self.config.research.language,
+                        figure_placement=_figure_placement(self.config),
+                        legacy=generator.add_figures_to_docx,
+                        notes=self._figure_layout_notes)
+                else:
+                    updated_path = generator.add_figures_to_docx(
+                        docx_path=report_path,
+                        collection=collection,
+                    )
                 if not updated_path:
                     print(f"[AutoFigures] DOCX insertion failed; the report "
                           f"keeps its original content without figures.")
@@ -6043,6 +6162,11 @@ Output only the text (no JSON, no heading):"""
         """ONE numerical-extraction pass per run: Fermi estimation and the
         figure stage both read it (the locker does not change between
         them), so the LLM extraction never runs twice."""
+        planned = getattr(self, "_figure_first_numbers", None)
+        if planned is not None:
+            # figure first: the pass made before the chapters were written
+            # is the run's only one
+            return planned
         try:
             key = (id(evidence_locker), len(evidence_locker.get_all_evidence()))
         except Exception:
@@ -6148,6 +6272,11 @@ Output only the text (no JSON, no heading):"""
                         continue
                     if evidence.url in sec_data.get("sources", []):
                         return sec_id
+            if getattr(self, "figure_first", None) is not None:
+                # figure first: the numbers are read before the chapters
+                # are written — a source no chapter lists yet belongs to
+                # the chapter it was collected for
+                return str(getattr(evidence, "section_reference", "") or "")
             return ""
 
         def _extract_one(item):
@@ -7049,6 +7178,9 @@ def diagnose_session(result: Dict[str, Any]) -> str:
             confidence = content_data.get("confidence", "unknown")
 
             status = "OK" if content_len > 100 else "SHORT" if content_len > 0 else "EMPTY"
+            if not content_len and section_key in (getattr(session, "researched_sections", None) or []):
+                # figure first: its sources are collected, its text is not written yet
+                status = "RESEARCHED, NOT WRITTEN YET"
             lines.append(f"  [{section_key}] {content_data.get('title', 'Unknown')}")
             lines.append(f"      Content: {content_len} chars ({status})")
             lines.append(f"      Sources: {sources_count}")
@@ -7698,6 +7830,13 @@ def regenerate_from_session(
         chapters = {sid: (sd.get("content") or "")
                     for sid, sd in session.section_contents.items()
                     if not sid.startswith("_") and sd.get("content")}
+    # figure first: a run that stopped during its research has chapters
+    # with sources and NO text. Nothing written = there is no report to
+    # output (said plainly, never an output of empty chapters); partly
+    # written = the written chapters, with a note naming the others.
+    progress = research_progress(session)
+    if progress["unwritten"] and not chapters:
+        raise ValueError(progress["message"])
 
     evidence_path = session_dir / "evidence" / f"evidence_{session.session_id}.json"
     locker = EvidenceLocker.load_from_json(evidence_path) \
@@ -7766,7 +7905,9 @@ def regenerate_from_session(
     return {"report_path": str(report_path), "source": source,
             "mode": mode, "format": output_format,
             "chapters": sorted(chapters), "status": status,
-            "decision": decision}
+            "decision": decision,
+            **({"unwritten_sections": list(progress["researched"]),
+                "note": progress["message"]} if progress["unwritten"] else {})}
 
 
 # Export for notebook/script usage

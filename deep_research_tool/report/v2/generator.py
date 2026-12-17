@@ -239,6 +239,11 @@ class ReportGeneratorV2:
         self.figure_placement = figure_layout.normalize_placement(figure_placement)
         # what the reader should be told about the layout (run notes)
         self.layout_notes: List[str] = []
+        # figure first: {section number: the chapter's figure brief}
+        # (figure_first.FigureFirst.brief). A chapter with a brief gets
+        # it — and the rule to explain each figure by its number — in its
+        # writing prompt; without one the prompt is what it always was.
+        self.figure_briefs: Dict[str, str] = {}
         self._chapter_target_chars = None
         self.writing_style = writing_style
         self.target_audience = target_audience
@@ -437,6 +442,18 @@ class ReportGeneratorV2:
             generation_time_seconds=time.time() - start_time,
         )
 
+    def _figure_block(self, section_number: str) -> str:
+        """The figures of a chapter for its writing prompt (figure first):
+        the brief and the same rule the research-stage writer gets
+        (ContentExtractor._figure_block). "" without a brief."""
+        brief = str((getattr(self, "figure_briefs", None) or {}).get(str(section_number)) or "").strip()
+        if not brief:
+            return ""
+        from ...research.content_extractor import ContentExtractor
+        stub = object.__new__(ContentExtractor)        # only .language is read
+        stub.language = self.language
+        return ContentExtractor._figure_block(stub, brief)
+
     def _generate_chapter(
         self,
         section_number: str,
@@ -503,6 +520,8 @@ class ReportGeneratorV2:
             length_instruction_ja = f"\n8. このセクションは約{section_target}文字を目安に執筆する"
             length_instruction_en = f"\n8. Target approximately {section_target} characters for this section"
 
+        figure_block = self._figure_block(section_number)
+
         if self.language == "ja":
             prompt = f"""{context_prompt}
 
@@ -513,7 +532,7 @@ class ReportGeneratorV2:
 
 【収集された情報】
 {content_summary}
-
+{figure_block}
 【執筆指示】
 上記の情報を基に、このセクションの内容を執筆してください。
 
@@ -544,7 +563,7 @@ Description: {section_description}
 
 [GATHERED INFORMATION]
 {content_summary}
-
+{figure_block}
 [WRITING INSTRUCTIONS]
 Write this section based on the above information.
 

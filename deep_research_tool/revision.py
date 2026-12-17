@@ -491,6 +491,53 @@ def inherit_report_scale(config, parent_run_config: Optional[Dict[str, Any]],
     return changed
 
 
+def inherit_figure_first(config, parent_run_config: Optional[Dict[str, Any]],
+                         mode: str = "add") -> bool:
+    """Give a run that works on an existing report the figure-first
+    choice that report was made with.
+
+    add / revise (and a resumed run, a verify-only run): the original's
+    recorded choice ALWAYS applies — ``figure_first`` "on" in its
+    snapshot = on (with its ``figure_placement``), anything else = off
+    (a report written without a figure plan has no 図N paragraphs to
+    keep). full (research from scratch): this run's settings stay.
+    Returns True when the config was changed."""
+    rp = getattr(config, "report", None)
+    if rp is None or mode == "full":
+        return False
+    from .config import figure_placement_or_default
+    snapshot = parent_run_config or {}
+    recorded = snapshot.get("figure_first")
+    on = recorded is True or str(recorded or "").strip().lower() == "on"
+    wanted = "on" if on else "off"
+    changed = getattr(rp, "figure_first", None) != wanted
+    rp.figure_first = wanted
+    if on:
+        placement = figure_placement_or_default(snapshot.get("figure_placement"))
+        if getattr(rp, "figure_placement", None) != placement:
+            rp.figure_placement = placement
+            changed = True
+    return changed
+
+
+def parent_figure_plan(parent_session_path, parent: ResearchSession,
+                       kept_sections: Sequence[str]) -> Optional[Dict[str, Any]]:
+    """What a revision (add / revise) takes over from its parent's figure
+    plan: {"plan", "registry", "kept", "dir"} — or None when the parent
+    was not a figure-first run or its plan files are not there (the
+    revision then runs without figure first)."""
+    recorded = (parent.run_config or {}).get("figure_first")
+    if not (recorded is True or str(recorded or "").strip().lower() == "on"):
+        return None
+    from .main import read_figure_plan
+    figures_dir = Path(parent_session_path).parent / "reports" / "figures"
+    plan, registry = read_figure_plan(figures_dir, parent.session_id, parent.query)
+    if plan is None:
+        return None
+    return {"plan": plan, "registry": registry,
+            "kept": [str(s) for s in kept_sections], "dir": figures_dir}
+
+
 def seed_locker(parent_evidence_path: Optional[Path], session_id: str,
                 output_dir: Path) -> EvidenceLocker:
     """The parent's evidence under the new session id (kept chapters cite
