@@ -684,6 +684,10 @@ After the body, output this delimiter followed by metadata:
               f"expansion prompt")
 
         style_instructions = context.get_style_instructions()
+        # figure first: the rewrite keeps the chapter's figure paragraphs
+        # (the same brief and rule as its first draft; "" without a brief,
+        # so the prompt is unchanged)
+        figure_block = self._figure_block(section_number)
 
         if self.language == "ja":
             prompt = f"""以下はレポートの章「{section_number}. {section_title}」の草稿ですが、短すぎます（現在約{len(draft_body)}字、目標約{target}字）。
@@ -694,7 +698,7 @@ After the body, output this delimiter followed by metadata:
 【利用可能な情報源】
 {content_summary}
 
-{style_instructions}
+{style_instructions}{figure_block}
 
 【指示】
 1. 情報源の具体的な数値・事実・引用を活用し、目標分量まで内容を拡充して書き直す
@@ -715,7 +719,7 @@ After the body, output this delimiter followed by metadata:
 [AVAILABLE SOURCES]
 {content_summary}
 
-{style_instructions}
+{style_instructions}{figure_block}
 
 [INSTRUCTIONS]
 1. Rewrite and expand the chapter toward the target length using concrete figures, facts, and quotes from the sources
@@ -1334,6 +1338,12 @@ Output only the polished body (no preamble, no JSON, no code block):"""
                     i += 1
                     captions.append("<br/>".join(inline(c) for c in blocks[i][1]))
                 if page_top and img is not None and anchored and not in_appendix and len(group) == 1:
+                    # a web image's 'Source: …' line goes with it (as the
+                    # Markdown / Word page-top layout moves it with the block)
+                    if (i + 1 < len(blocks) and blocks[i + 1][0] == "para" and blocks[i + 1][1]
+                            and str(blocks[i + 1][1][0]).startswith("Source: ")):
+                        i += 1
+                        captions.append("<br/>".join(inline(c) for c in blocks[i][1]))
                     # queued for the top of a page: a marker goes before the
                     # paragraph that names the figure
                     number = int(anchored.split("-")[1])

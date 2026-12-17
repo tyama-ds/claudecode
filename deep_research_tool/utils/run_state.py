@@ -84,16 +84,21 @@ def research_progress(session) -> Dict[str, Any]:
            "pending": pending, "figures_planned": "figures_planned" in stages,
            "stage": str(get("stage") or ""), "unwritten": bool(researched), "message": ""}
     if researched:
+        # chapters never researched are researched first on resume
+        resume = ("「中断箇所から再開」すると、調べ直さずに本文の執筆から続けます。"
+                  if not pending else
+                  f"「中断箇所から再開」すると、調査済みの章は調べ直さず、残りの{len(pending)}章を"
+                  "調べてから本文の執筆に進みます。")
         if written:
             out["message"] = (
                 f"全{len(ids)}章のうち{len(written)}章は本文まで書き終えています。"
                 f"{len(researched)}章は調査（根拠の収集）まで終わっていますが、本文はまだ書かれていません。"
-                "「中断箇所から再開」すると、調べ直さずに本文の執筆から続けます。")
+                + resume)
         else:
             out["message"] = (
                 f"{len(researched)}章の調査（根拠の収集）は終わっていますが、"
                 "本文はまだ1章も書かれていません（レポートはまだありません）。"
-                "「中断箇所から再開」すると、調べ直さずに本文の執筆から続けます。")
+                + resume)
     return out
 
 

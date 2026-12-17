@@ -1552,6 +1552,10 @@ class Researcher:
                 self._score_importance(section, parts)
                 parts.sort(key=lambda p: (p.importance_score or p.relevance_score),
                            reverse=True)
+        # the scoring and the gap-fill swallow a cancel (a failed call =
+        # fallback values): a chapter a cancel cut short is never stored,
+        # nor checkpointed as researched — a resumed run researches it again
+        self._check_cancel()
         self._section_parts[sid] = parts
         from ..report.web_images import order_for_storage
         self.session.section_contents[sid] = {
@@ -3270,8 +3274,10 @@ Return as JSON:
         self.session = ResearchSession.load(session_path)
         # a revised session carries its lineage (parent, revision plan,
         # feedback); the checkpoint writes this run's config, so keep those
+        # ("figure_parent": a figure-first revision's parent plan, adopted
+        # again when the revision itself is resumed)
         for key in ("parent_session_id", "revision_mode", "revision", "feedback", "revised_at",
-                    "external_reports"):
+                    "external_reports", "figure_parent"):
             if key in (self.session.run_config or {}) and key not in self.run_config:
                 self.run_config[key] = self.session.run_config[key]
 

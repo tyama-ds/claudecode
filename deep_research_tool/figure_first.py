@@ -77,6 +77,17 @@ FIGURE_PICK_PROMPTS = {"ja": FIGURE_PICK_PROMPT_JA, "en": FIGURE_PICK_PROMPT_EN}
 
 _FIG_REF = re.compile(r"(?:図[\s　]*|(?<![A-Za-z])(?:Figure|Fig\.?)[\s　]*)([0-9０-９]+)")
 _SKIP_LINE = re.compile(r"^\s*(?:#|\||!\[|```)")
+# the source page's own figure number at the start of an image caption
+# (図1 / 図1-2 / 図表3 / 第2図 / Figure 4: …): it would be read as the
+# report's 図N, so it is dropped from the title, the brief and the caption
+_SOURCE_LABEL = re.compile(
+    r"^[\s　]*(?:(?:図表?|表|(?<![A-Za-z])(?:Figure|Fig\.?))[\s　]*[0-9０-９]+"
+    r"(?:[\s　]*[-‐－−–.．・][\s　]*[0-9０-９]+)*"
+    r"|第[\s　]*[0-9０-９]+[\s　]*図)[\s　]*[:：.．、)）]?[\s　]*", re.I)
+
+
+def _without_source_label(text: str) -> str:
+    return _SOURCE_LABEL.sub("", str(text or ""), count=1).strip()
 _DIGITS = re.compile(r"[0-9]+(?:[.,][0-9]+)*")
 
 
@@ -267,8 +278,12 @@ class FigureFirst:
             return None
 
     def _caps(self, sid: str) -> Tuple[int, int]:
-        """(figures in the chapter, of which charts)."""
+        """(figures in the chapter, of which charts). A chapter whose
+        writing target is known to be 0 (nothing researched) gets none;
+        an unknown target (None) the fallback."""
         target = (self.sections.get(sid) or {}).get("target")
+        if target is not None and target <= 0:
+            return 0, 0
         cap = web_images.image_limit(target, CHARS_PER_FIGURE)
         return cap, min(cap, int(self.chart.max_per_section)) if self.chart.include_charts else 0
 
@@ -326,6 +341,8 @@ class FigureFirst:
             store = None
             if self.extract_numbers is not None and self.chart.include_charts:
                 store = self.extract_numbers(session=session, evidence_locker=evidence_locker)
+                # a cancel the extraction swallowed: nothing of it is kept
+                self.cancel()
             if store is None:
                 self.store = False                      # asked once, nothing to plot
                 return self.catalogs
@@ -477,6 +494,9 @@ class FigureFirst:
                     self._skip(STAGE_WEB_IMAGES)
                 else:
                     self._select_images(session, evidence_locker)
+            # a plan made while the run was being cancelled is never saved
+            # as final (a resumed run would reload it as it is)
+            self.cancel()
             self.prepared = True
             n_charts = sum(1 for c in self.candidates.values() if c["kind"] == "chart")
             print(f"[FigureFirst] {n_charts} chart candidate(s), "
@@ -497,8 +517,18 @@ class FigureFirst:
         sections = {sid: data for sid, data in (self._gen_sections or {}).items()
                     if not self.chapters[sid].get("adopted")}
         limits = {sid: self.chapters[sid]["cap"] for sid in sections}
+        # a revision: the web images the kept chapters adopted are taken
+        # (the same picture is never offered to a revised chapter again)
+        adopted = {cid for cid, c in self.candidates.items()
+                   if c.get("adopted") and c.get("kind") == "web_image"}
         try:
             gen._reset_image_dedup()
+            register = getattr(gen, "_register_image", None)
+            for cid in sorted(adopted) if register is not None else ():
+                image = self.candidates[cid].get("image") or {}
+                path = image.get("image_path")
+                register(str((image.get("cand") or {}).get("src") or ""),
+                         path if path and Path(path).is_file() else None, None)
             chosen = gen.select_web_images(session, evidence_locker, sections,
                                            ledger_texts=self._ledger_texts(), limits=limits)
         except Exception as e:
@@ -509,7 +539,7 @@ class FigureFirst:
         for sid, selections in chosen.items():
             for sel in selections:
                 cand = self._image_candidate(str(sid), sel)
-                if cand is not None:
+                if cand is not None and cand["id"] not in adopted:
                     self.candidates[cand["id"]] = cand
 
     def _image_candidate(self, sid: str, sel: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -524,7 +554,7 @@ class FigureFirst:
             Path(path).write_bytes(sel["image_data"])
         if not path:
             return None
-        base = web_images.caption_base(page)
+        base = _without_source_label(web_images.caption_base(page))
         page_title = web_images.plain_text(page.get("page_title", ""), 120)
         host = re.sub(r"^[a-z]+://([^/]+).*$", r"\1", str(page.get("page_url") or src), flags=re.I)
         origin = page_title or host
@@ -877,8 +907,11 @@ class FigureFirst:
 
     def appendix_ids(self) -> List[str]:
         """The appendix: the demoted figures and the unchosen candidates
-        (one form per series set), at most APPENDIX_MAX, best score
-        first. Demoted figures are taken before unchosen ones."""
+        (one form per series set), best score first. Every figure that
+        already has an appendix number (demoted, or placed there by an
+        earlier build) stays — a number, once given, never disappears;
+        unchosen candidates without a number fill the appendix up to
+        APPENDIX_MAX."""
         body = set(self.body_ids())
         taken_sets = {tuple(sorted(self.candidates[c].get("series_identity") or []))
                       for c in body if self.candidates[c]["kind"] == "chart"}
@@ -889,7 +922,7 @@ class FigureFirst:
         picked: List[str] = []
         for cand in sorted((self.candidates[c] for c in demoted), key=chart_candidates.sort_key) + \
                 sorted(rest, key=chart_candidates.sort_key):
-            if len(picked) >= APPENDIX_MAX:
+            if len(picked) >= APPENDIX_MAX and cand["id"] not in demoted_set:
                 break
             sig = tuple(sorted(cand.get("series_identity") or []))
             if cand["kind"] == "chart" and sig:
@@ -984,10 +1017,22 @@ class FigureFirst:
             path = self.output_dir / path
         if not path.is_file():
             return None, None
-        return self.generator().web_image_figure(cand["section"], index, {
-            "cand": image.get("cand") or {}, "detail": image.get("detail") or
+        gen = self.generator()
+        page = image.get("cand") or {}
+        figure, entry = gen.web_image_figure(cand["section"], index, {
+            "cand": page, "detail": image.get("detail") or
             {"score": cand.get("score"), "used": {}, "strong": [], "matched": []},
             "image_path": path, "image_data": None, "props": image.get("props") or {}})
+        base = web_images.caption_base(page)
+        clean = _without_source_label(base)
+        if clean != base:
+            # the source's own figure number never reaches the report
+            figure.title = clean or ("参考図" if self.language == "ja" else "Reference figure")
+            figure.caption = web_images.plain_text(gen._image_caption(
+                clean, web_images.plain_text(page.get("page_title", ""), 120),
+                page.get("page_url", "") or page.get("src", "")))
+            entry["caption"] = figure.caption
+        return figure, entry
 
     def build_collection(self, include_tables: bool = False):
         """(FigureTableCollection, FigureTableGenerator) built from the

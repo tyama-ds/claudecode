@@ -425,6 +425,19 @@ class TestV1Html:
         res = check_artifact(build_semantic_manifest(contents, coll), path, locker)
         assert res["status"] == "pass", res
 
+    def test_the_what_it_shows_line_is_never_linked(self, tmp_path):
+        chart = _fig(tmp_path, 1, "1")
+        img = _fig(tmp_path, 2, "1", placement="appendix", kind=FigureType.IMAGE)
+        img.title = "国内シェアと売上高の推移（各社比較）"
+        img.caption = "出典: IR 資料"
+        img.shows = "IR 資料に掲載の図「図1 国内シェアと売上高の推移（各社比較）」。"
+        coll = FigureTableCollection(charts=[chart], figures=[img])
+        _gen, path, _locker = _render(tmp_path, _session({"1": _chapter([None, 1, None])}), coll, "html")
+        page = path.read_text(encoding="utf-8")
+        shows = re.search(r'<p class="figure-shows">(.*?)</p>', page).group(1)
+        assert "図1 国内シェア" in shows and "fig-ref" not in shows
+        assert 'href="#fig-1">図1</a>に示す' in page                  # the body text still links
+
     def test_page_top_does_not_change_html(self, tmp_path):
         coll, contents = _standard(tmp_path)
         session = _session(contents)
@@ -906,6 +919,28 @@ class TestV2:
         flat = re.sub(r"\s+", "", extract_artifact_text(path))
         head = flat.index("付録：本文で使わなかった図")
         assert head < flat.index("図5指標5", head) < flat.index("図6指標6", head)
+
+    def test_pdf_page_top_moves_a_web_images_source_line_with_it(self, tmp_path):
+        _need_japanese_pdf()
+        from deep_research_tool.report.v2.generator import ReportGeneratorV2
+        img = _fig(tmp_path, 1, "1", kind=FigureType.IMAGE)
+        img.source_url, img.source_title = "https://ir.example.co.jp/ir/library/", "IR資料ページ"
+        coll = FigureTableCollection(figures=[img])
+        lines = ["# テストレポート", "", "## 1. 市場規模の推移", "",
+                 _chapter([None, None, 1, None, None, None, None]), "", "## 参考文献", "", "1. x", ""]
+        md = _ftg().add_figures_to_markdown("\n".join(lines), coll)
+        assert "Source: [IR資料ページ](https://ir.example.co.jp/ir/library/)" in md
+        gen = ReportGeneratorV2(llm_client=MagicMock(), language="ja", figure_placement="page_top")
+        pages = _pdf_layout(gen.save_report(md, tmp_path / "v2", "r", format="pdf"))
+        assert gen.pdf_figures_on_top == 1
+        found = _figure_pages(pages)
+        (page, y), = found[1]
+        _h, blocks, _im = pages[page]
+        source = [(i, by) for i, (_h2, bl, _i2) in enumerate(pages) for by, t in bl if t.startswith("Source:")]
+        # one source line, under the figure at the top of its page
+        assert len(source) == 1 and source[0][0] == page and source[0][1] > y
+        body = [by for by, text in blocks if _is_body(text)]
+        assert not body or source[0][1] < min(body)
 
     def test_word_from_markdown(self, tmp_path):
         pytest.importorskip("docx")

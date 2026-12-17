@@ -433,9 +433,16 @@ def figure_semantics_markdown(collection, language: str = "ja",
         return ""
     title = "図表一覧" if language == "ja" else "Figures and Tables"
     lines = [f"## {section_id}. {title}", ""]
+    # figure-first plan: the numbered figures in number order, under their
+    # number (図N), before the rest (a run without a plan has no numbers:
+    # its list is what it always was)
+    items = sorted(items, key=lambda i: (0, int(i["number"])) if str(i.get("number") or "").isdigit()
+                   else (1, 0))
     for item in items:
         label = {"figure": "図", "chart": "図", "table": "表"}.get(
             item["kind"], "図") if language == "ja" else item["kind"].title()
+        if str(item.get("number") or "").isdigit():
+            label = f"図{item['number']}" if language == "ja" else f"Figure {item['number']}"
         head = item["title"] or item["id"]
         lines.append(f"### {label}: {head}")
         caption = item["caption"] or ""

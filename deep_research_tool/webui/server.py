@@ -1477,6 +1477,14 @@ class JobManager:
                     spec["session_path"],
                     output_format=spec.get("output_format", "markdown"),
                     mode=spec.get("mode", "full"))
+                # figure first, partly written: the chapters without text
+                # are named (a warning on the page, the note in the result)
+                note = str(out.get("note") or "")
+                if out.get("unwritten_sections"):
+                    job_warnings.add(
+                        "MEDIUM", "Regenerate",
+                        "本文がまだ書かれていない章があるため、再出力は一部の章だけです"
+                        f"（未執筆: 第{'・'.join(out['unwritten_sections'])}章）。" + note)
                 job.result = {
                     "report_path": out["report_path"],
                     "regenerated_from": out["source"],
@@ -1492,10 +1500,12 @@ class JobManager:
                     "run_status": "completed",
                     "saved_artifacts": {"report": out["report_path"]},
                     "output_dir": params.get("output_dir"),
+                    **({"unwritten_sections": list(out["unwritten_sections"]), "note": note}
+                       if out.get("unwritten_sections") else {}),
                 }
                 job.progress = 100.0
                 job.finish("completed")
-                job.update("再出力が完了しました", 100)
+                job.update("再出力が完了しました" + (f"（一部の章のみ。{note}）" if note else ""), 100)
                 return
 
             if params.get("fermi"):
@@ -1646,6 +1656,8 @@ class JobManager:
                 # figure first: chapters may be researched but not written
                 # yet — said plainly, never shown as an (empty) report
                 research = getattr(tool, "partial_research", None) or None
+                if not (research or {}).get("unwritten"):
+                    research = None
                 job.result = {
                     "saved_artifacts": saved,
                     "session_id": getattr(tool, "partial_session_id", None),
@@ -1700,6 +1712,8 @@ class JobManager:
                     "output_dir": params.get("output_dir"),
                 }
                 research = getattr(tool, "partial_research", None) if tool is not None else None
+                if not (research or {}).get("unwritten"):
+                    research = None
                 if research:
                     job.result["research_progress"] = research
                 job.finish("error")

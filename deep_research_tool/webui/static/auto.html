@@ -194,6 +194,10 @@ function connection() {
   // (the names the scales had before are read as the current ones)
   scale = ({timesaver: 'saving', full: 'pro'})[scale] || scale;
   if (['saving', 'neutral', 'pro'].includes(scale)) conn.report_scale = scale;
+  // 図の配置: the choice made on the research page (none = 本文中)
+  let placement = '';
+  try { placement = localStorage.getItem('drt_figure_placement') || ''; } catch (e) {}
+  if (['inline', 'page_top'].includes(placement)) conn.figure_placement = placement;
   return {...conn, ...persisted, ...secrets};
 }
 

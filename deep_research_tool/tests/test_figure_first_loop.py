@@ -605,6 +605,37 @@ class TestResume:
         assert [e for e in events if e[0] in ("score", "write")] == \
             [("score", "1"), ("write", "1"), ("score", "2"), ("write", "2")]
 
+    @pytest.mark.parametrize("scale", ["saving", None])
+    def test_a_chapter_whose_scoring_a_cancel_cut_short_is_not_researched(self, tmp_path, scale):
+        """The scoring falls back to the relevance when its call fails: a
+        cancel during it must not leave the chapter checkpointed as
+        researched with those fallback values."""
+        events = []
+        cancelled = {"at": False}
+
+        class CancelAtScoring(RecLLM):
+            def generate(self, prompt, system_prompt=None, **kwargs):
+                if kind_of(prompt) == ("score", "2"):
+                    cancelled["at"] = True
+                if cancelled["at"]:
+                    raise RunCancelled("cancelled by the test")
+                return super().generate(prompt, system_prompt=system_prompt, **kwargs)
+
+        r, llm, search, budget = make(tmp_path, scale=scale, coordinator=FakeCoordinator(events),
+                                      llm=CancelAtScoring(events), events=events)
+
+        def cancel_check():
+            if cancelled["at"]:
+                raise RunCancelled("cancelled by the test")
+        r.cancel_check = cancel_check
+        with pytest.raises(RunCancelled):
+            r.conduct_research(query=QUERY, requirements=REQUIREMENTS)
+        saved = ResearchSession.load(tmp_path / f"session_{r.session.session_id}.json")
+        assert cancelled["at"] and saved.researched_sections == ["1"]
+        assert not saved.is_section_researched("2")
+        scored = saved.section_contents["1"]["extracted_content"]
+        assert scored and all(e["importance_score"] != e["relevance_score"] for e in scored)
+
     def test_an_old_session_loads_without_the_key(self, tmp_path):
         s = ResearchSession(query="q")
         s.section_contents["1"] = {"title": "t", "content": "本文"}

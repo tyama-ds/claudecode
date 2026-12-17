@@ -17,8 +17,8 @@ from typing import Optional, List, Dict, Any, Callable, Tuple
 from .utils.helpers import ResearchWarnings, ensure_utf8_output
 from .config import (Config, LLMProvider, SearchMethod, ReportFormat,
                      ReportGeneratorVersion, ResearchSourceMode,
-                     figure_first_off_reason, figure_placement_or_default,
-                     resolve_figure_first)
+                     figure_first_off_reason, figure_first_or_default,
+                     figure_placement_or_default, resolve_figure_first)
 from .api import get_client
 from .api.base import get_token_stats, reset_token_stats
 from .search import get_search_client
@@ -117,6 +117,35 @@ class RunFigureFirst(FigureFirst):
         super()._take_plan(plan, registry)
         self.session_id = plan.get("session_id") or None
 
+    def save(self, directory=None):
+        """figure_plan.json / figure_registry.json, and a copy of both
+        under the session's own name: a later run in the same folder (a
+        revision) overwrites the first two, never the session's copy."""
+        import shutil
+        with self._lock:
+            plan_path, reg_path = super().save(directory)
+            sid = self._session_id()
+            if sid:
+                own_plan, own_registry = session_plan_files(plan_path.parent, sid)
+                for path, own in ((plan_path, own_plan), (reg_path, own_registry)):
+                    try:
+                        tmp = own.with_suffix(own.suffix + ".tmp")
+                        shutil.copyfile(path, tmp)
+                        tmp.replace(own)
+                    except OSError as e:
+                        print(f"[FigureFirst] copy of the plan for session {sid}: {e}")
+            return plan_path, reg_path
+
+    def take_saved_plan(self, plan, registry, directory) -> bool:
+        """Use a plan and registry read from disk (read_figure_plan) as
+        ``load`` uses the files it reads."""
+        with self._lock:
+            self._take_plan(plan, registry)
+            if self.output_dir is None:
+                self.output_dir = Path(directory)
+            self.loaded = True
+            return True
+
     def save_ledger(self) -> Optional[Path]:
         """Write the claims ledger (None when there is none, or nowhere
         to write it). Never raises."""
@@ -169,15 +198,37 @@ class RunFigureFirst(FigureFirst):
         self.save_ledger()
 
 
+def session_plan_files(figures_dir, session_id: str) -> Tuple[Path, Path]:
+    """The session's own copy of its plan and registry (several runs may
+    share one figures folder; the shared files hold the latest run's)."""
+    safe = re.sub(r"[^\w.-]", "_", str(session_id))
+    base = Path(figures_dir)
+    return (base / f"figure_plan_{safe}.json", base / f"figure_registry_{safe}.json")
+
+
 def read_figure_plan(figures_dir, session_id: Optional[str] = None,
                      query: Optional[str] = None):
     """(plan, registry) of figures/figure_plan.json + figure_registry.json
     when both can be read AND the plan belongs to ``session_id`` (a plan
-    that names no session: when its query is ``query``); else (None, None)."""
+    that names no session: when its query is ``query``); else (None, None).
+    The session's own copy is read first (a later run in the same folder
+    replaced the shared files)."""
     base = Path(figures_dir)
+    candidates = [(base / FIGURE_PLAN_FILE, base / FIGURE_REGISTRY_FILE)]
+    if session_id:
+        candidates.insert(0, session_plan_files(base, session_id))
+    for plan_path, registry_path in candidates:
+        found = _read_plan_files(plan_path, registry_path, session_id, query)
+        if found[0] is not None:
+            return found
+    return None, None
+
+
+def _read_plan_files(plan_path: Path, registry_path: Path, session_id: Optional[str],
+                     query: Optional[str]):
     try:
-        plan = json.loads((base / FIGURE_PLAN_FILE).read_text(encoding="utf-8"))
-        registry = json.loads((base / FIGURE_REGISTRY_FILE).read_text(encoding="utf-8"))
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        registry = json.loads(registry_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None, None
     if not isinstance(plan, dict) or not isinstance(registry, dict):
@@ -1143,6 +1194,12 @@ class DeepResearchTool:
         if self._revision_figures is None:
             session.run_config.pop("figure_first", None)
             session.run_config.pop("figure_placement", None)
+            session.run_config.pop("figure_parent", None)
+        else:
+            # where the kept chapters' figures come from: a run that
+            # resumes this revision adopts them again
+            session.run_config["figure_parent"] = {"session_path": str(parent_path.resolve()),
+                                                   "kept": list(kept_ids)}
         inherit_figure_first(self.config, session.run_config, mode)
         # never inherit an earlier revision's material list
         session.run_config.pop("external_reports", None)
@@ -1271,9 +1328,9 @@ class DeepResearchTool:
         rc = self.config.research
         self._imozuru_skip = None
         if not rc.source_mode.uses_web_search:
-            self._imozuru_skip = "Webを使わない資料モードでは芋づる式は実行しません"
+            self._imozuru_skip = "Webを使わない資料モードでは skill imozuru は実行しません"
         elif getattr(self, "research_engine_id", "builtin") != "builtin":
-            self._imozuru_skip = "外部の調査エンジンでは芋づる式は実行しません"
+            self._imozuru_skip = "外部の調査エンジンでは skill imozuru は実行しません"
         if self._imozuru_skip:
             ResearchWarnings.get_instance().add(
                 ResearchWarnings.LOW, "Imozuru", self._imozuru_skip)
@@ -1516,6 +1573,9 @@ class DeepResearchTool:
                     text = f"{_sec(act)}の不足情報を追加調査しています（{act.get('round')} 回目）"
                 elif phase == "summary":
                     text = "全章の要旨・結論を作成しています"
+                elif phase == "figures":
+                    # figure first: between the research and the writing
+                    text = "調べた資料から各章で使う図を選び、図番号を決めています"
                 elif len(running) >= 2:
                     text = (f"第{'・'.join(running)}章を並列に調査しています"
                             f"（完了 {act.get('done', 0)}/{act.get('total')} 章）")
@@ -1531,7 +1591,10 @@ class DeepResearchTool:
         elif stage == "fermi":
             text = "フェルミ推定を実行しています"
         elif stage == "figures":
-            text = "数値データから図表を生成しています"
+            if self._planned_figures() is not None:
+                text = "計画した図表を作成し、本文の「図N」と結び付けています"
+            else:
+                text = "数値データから図表を生成しています"
         elif stage == "writing":
             total = None
             try:
@@ -1761,6 +1824,8 @@ class DeepResearchTool:
         from .utils.progress import ProgressPlan
         self.progress_plan = ProgressPlan.for_config(self.config)
         self.activity_note = ""
+        # (a live run's own figure plan decides what the edits keep)
+        self._verify_keeps_figure_refs = False
         raw_progress = progress_callback
         progress_callback = self.progress_plan.callback(raw_progress)
         # reports made AFTER a (possibly cancelled) verification, while the
@@ -2030,8 +2095,13 @@ class DeepResearchTool:
             if sess is not None:
                 self.partial_artifacts = dict(sess.saved_artifacts)
                 self.partial_session_id = sess.session_id
-                # figure first: chapters may be researched but not written
-                self.partial_research = research_progress(sess)
+                # figure first: chapters may be researched but not written.
+                # Exposed only then, so a run without researched-but-
+                # unwritten chapters (pro, figure first off) reports
+                # exactly what it reported before.
+                _progress = research_progress(sess)
+                if _progress.get("unwritten"):
+                    self.partial_research = _progress
             raise
         self.timer.stop("research")
         # the engine's own warnings (missing metrics, unread sources, …)
@@ -3017,6 +3087,9 @@ class DeepResearchTool:
     # what a revision takes over from its parent:
     # {"plan", "registry", "kept", "dir"} (set by _revise_report)
     _revision_figures = None
+    # verify-only of a report written with a figure plan (set by
+    # verify_report; a live run's own plan decides there)
+    _verify_keeps_figure_refs = False
     # the coordinator's warnings already passed on / the renderers' notes
     _figure_first_warned = None
     _figure_layout_notes = None
@@ -3050,7 +3123,24 @@ class DeepResearchTool:
         if not self.config.report.numerical_extraction:
             return None
         store = self._numerical_store_for(session, evidence_locker)
+        # the extraction swallows a cancel (every failed call = no numbers):
+        # an extraction a cancel cut short is never kept, saved or reused
+        ff = getattr(self, "figure_first", None)
+        if ff is not None:
+            try:
+                ff.cancel()
+            except BaseException:
+                self._numerical_store_cache = None
+                raise
         self._figure_first_numbers = store
+        if store is not None:
+            # kept with the plan: a resumed run reloads these numbers
+            # instead of extracting them again (Fermi, summary tables)
+            try:
+                self._figures_dir().mkdir(parents=True, exist_ok=True)
+                store.save_to_json(self._figures_dir() / "numerical_data.json")
+            except Exception as e:
+                print(f"[FigureFirst] numerical data file: {e}")
         return store
 
     @staticmethod
@@ -3073,7 +3163,17 @@ class DeepResearchTool:
         self._figure_layout_notes = []
         revision = self._revision_figures
         self._revision_figures = None
-        if not resolve_figure_first(self.config):
+        reason = figure_first_off_reason(self.config)
+        if reason is not None:
+            # asked for explicitly ("on") but not possible for this run:
+            # say why (auto / off stay silent)
+            note = {
+                "engine": "外部の調査エンジンでは「図を先に決める」は使えないため、本文のあとで図を作ります",
+                "no_figures": "図表の自動生成がオフのため、「図を先に決める」は使いませんでした",
+                "chart_engine": "チャートエンジンが legacy のため、「図を先に決める」は使いませんでした",
+            }.get(reason)
+            if note and figure_first_or_default(getattr(self.config.report, "figure_first", None)) == "on":
+                ResearchWarnings.get_instance().add(ResearchWarnings.LOW, "FigureFirst", note)
             return None
         figures_dir = self._figures_dir()
         ff = RunFigureFirst(
@@ -3090,17 +3190,66 @@ class DeepResearchTool:
         ff.claims_dir = Path(self.config.report.output_dir)
         if resume_from:
             session_id = self._recorded_session_id(resume_from)
-            plan, _registry = read_figure_plan(figures_dir, session_id) if session_id else (None, None)
-            if plan is not None and ff.load(figures_dir):
+            plan, registry = read_figure_plan(figures_dir, session_id) if session_id else (None, None)
+            if plan is not None and ff.take_saved_plan(plan, registry, figures_dir):
                 print(f"[FigureFirst] figure plan of session {session_id} reloaded "
                       f"({len(ff.candidates)} candidate(s), {len(ff.registry)} numbered)")
-            elif revision:
-                adopted = ff.adopt_parent(revision["registry"], revision["plan"],
-                                          revision["kept"], parent_dir=revision["dir"])
-                print(f"[FigureFirst] revision: {len(adopted)} figure(s) of "
-                      f"{len(revision['kept'])} kept chapter(s) keep their numbers")
+                store_path = figures_dir / "numerical_data.json"
+                if self.config.report.numerical_extraction and store_path.is_file():
+                    # the numbers of the interrupted attempt: the run's one
+                    # extraction pass is not made again (a file of another
+                    # query is not taken)
+                    try:
+                        store = NumericalDataStore.load_from_json(store_path)
+                        if str(store.research_topic or "") == str(plan.get("query") or ""):
+                            self._figure_first_numbers = store
+                    except Exception as e:
+                        print(f"[FigureFirst] numerical data file: {e}")
+            else:
+                if not revision:
+                    # a revision resumed on its own (run(resume_from=...))
+                    # before its plan was saved: the parent's figures again
+                    revision = self._figure_parent_on_resume(resume_from)
+                if revision:
+                    adopted = ff.adopt_parent(revision["registry"], revision["plan"],
+                                              revision["kept"], parent_dir=revision["dir"])
+                    print(f"[FigureFirst] revision: {len(adopted)} figure(s) of "
+                          f"{len(revision['kept'])} kept chapter(s) keep their numbers")
         self.figure_first = ff
         return ff
+
+    @staticmethod
+    def _figure_parent_on_resume(session_path) -> Optional[Dict[str, Any]]:
+        """What a resumed figure-first revision takes over from its parent
+        (revision.parent_figure_plan), from the parent recorded in its
+        run_config ("figure_parent"); None for any other session. A parent
+        whose plan cannot be read any more is said in a warning."""
+        try:
+            data = json.loads(Path(session_path).read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        rc = (data.get("run_config") if isinstance(data, dict) else None) or {}
+        ref = rc.get("figure_parent")
+        if not isinstance(ref, dict) or rc.get("revision_mode") not in ("add", "revise"):
+            return None
+        from .revision import parent_figure_plan
+        found = None
+        try:
+            parent_path = Path(str(ref.get("session_path") or ""))
+            if parent_path.is_file():
+                parent = ResearchSession.load(parent_path)
+                # only the parent the revision names (never another session)
+                if str(parent.session_id) == str(rc.get("parent_session_id") or ""):
+                    found = parent_figure_plan(parent_path, parent,
+                                               [str(s) for s in ref.get("kept") or []])
+        except Exception as e:
+            print(f"[FigureFirst] parent figure plan on resume: {e}")
+        if found is None:
+            ResearchWarnings.get_instance().add(
+                ResearchWarnings.MEDIUM, "FigureFirst",
+                "元のレポートの図の計画を読めなかったため、残した章の図番号を引き継げませんでした。"
+                "残した章の本文の「図N」が別の図を指していないか確認してください。")
+        return found
 
     def _figure_first_ledger_path(self, session_id) -> Path:
         return Path(self.config.report.output_dir) / f"claims_{session_id}.json"
@@ -3336,7 +3485,10 @@ class DeepResearchTool:
             "appendix_figures": sum(1 for r in ff.registry.values()
                                     if r.get("placement") == "appendix") if planned else 0,
             "candidates": len(ff.candidates),
-            "picks": sum(1 for p in ff.chapters.values() if p.get("llm_called")),
+            # the pick calls of THIS run (a revision's kept chapters were
+            # picked by the parent run)
+            "picks": sum(1 for p in ff.chapters.values()
+                         if p.get("llm_called") and not p.get("adopted")),
             "demoted": demoted,
             "skipped_stages": list(ff.skipped_stages),
             "llm_calls_figures": calls,
@@ -3391,7 +3543,7 @@ class DeepResearchTool:
             # 芋づる式 belongs to the research stage: say that it did not run
             ResearchWarnings.get_instance().add(
                 ResearchWarnings.LOW, "Imozuru",
-                "検証のみの実行では芋づる式は実行しません")
+                "検証のみの実行では skill imozuru は実行しません")
         self.config.enable_verification = True     # this mode IS verification
 
         # --- run plumbing (as in run(): cancel, one bar, limits, stats) ---
@@ -3448,6 +3600,10 @@ class DeepResearchTool:
         # here — the research loop does not run — so no coordinator.
         inherit_figure_first(self.config, _recorded, "add")
         self.figure_first = None
+        # a body written with a figure plan names its figures (図N): the
+        # edits keep those references, as they do in the original run
+        self._verify_keeps_figure_refs = (
+            str(getattr(self.config.report, "figure_first", "")) == "on")
         try:
             self.search_client.concurrency_limiter = run_limits
         except Exception:
@@ -4340,7 +4496,7 @@ class DeepResearchTool:
             checkpoint_fn=self._finalization_checkpoint_fn(),
         )
         # figure first: an edit keeps the 図N references and their paragraphs
-        if self._planned_figures() is not None:
+        if self._planned_figures() is not None or self._verify_keeps_figure_refs:
             runner.keep_figure_references = True
         scale_budget = getattr(self, "scale_budget", None)
         if scale_budget is not None and scale_budget.settings.timed:
@@ -7858,6 +8014,21 @@ def regenerate_from_session(
         entry.setdefault("title", sid)
         entry["content"] = text
         render_session.section_contents[sid] = entry
+    if progress["unwritten"]:
+        # figure first, partly written: a chapter without text says so in
+        # the report itself (never an empty chapter), and the status says
+        # that the output holds only part of the chapters
+        notice = ("（この章は本文がまだ書かれていません。「中断箇所から再開」すると執筆されます。）"
+                  if lang == "ja" else
+                  "(This chapter has not been written yet. Resume the run to write it.)")
+        for sid in list(progress["researched"]) + list(progress["pending"]):
+            if sid in chapters:
+                continue
+            entry = dict(render_session.section_contents.get(sid) or {})
+            entry.setdefault("title", sid)
+            entry["content"] = notice
+            render_session.section_contents[sid] = entry
+        status = dict(status, process="partial")
 
     if mode == "summary":
         exec_data = session.section_contents.get("_executive_summary") or {}

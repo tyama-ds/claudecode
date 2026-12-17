@@ -946,10 +946,19 @@ class ReportGenerator:
                        and "]" not in r["source"] else r["source"])] for r in key_rows],
                     doc.width, body_style, _esc_text, colors, Table, TableStyle, Paragraph))
             if key_fig is not None and not self._pdf_safe_mode:
-                story.append(Paragraph(figure_layout.KEY_FIGURE_HEADING[lang], heading2_style))
                 count = self.figures_inserted        # a copy: not counted as placed
-                _inline_figures([key_fig])
+                flows = self._pdf_figure_flowables(
+                    [("image", key_fig)], doc.width, body_style, caption_style,
+                    _esc_text, colors, Table, TableStyle, Paragraph, KeepTogether, inch)
                 self.figures_inserted = count
+                if flows:
+                    # the heading goes to the next page with its figure (never
+                    # left alone at the foot of the summary page; keepWithNext
+                    # does not join a KeepTogether, so one block holds both)
+                    head = Paragraph(figure_layout.KEY_FIGURE_HEADING[lang], heading2_style)
+                    first = flows[0]
+                    story.append(KeepTogether([head] + list(getattr(first, "_content", None) or [first])))
+                    story.extend(flows[1:])
             story.append(Spacer(1, 20))
 
         # Main Content

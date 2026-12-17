@@ -1277,6 +1277,19 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
           <option value="html">HTML</option>
         </select></div>
     </div>
+    <!-- 図の配置 (figure_placement): both modes, right under 出力形式 in each;
+         used by PDF and Word only (the line under the cards says so for the
+         other formats) -->
+    <div id="figurePlacement">
+      <div class="ghead"><label id="figurePlacementLabel">図の配置</label><button type="button" class="info" data-info="figure_placement" aria-label="説明" aria-expanded="false" aria-controls="infoPop">i</button></div>
+      <div class="mode-cards mode-cards-2" id="figurePlacementCards" role="radiogroup" aria-labelledby="figurePlacementLabel" aria-describedby="figurePlacementNote">
+        <label class="mode-card sel"><input type="radio" name="figure_placement" value="inline" checked>
+          <span class="t">本文中</span><span class="d">　図を説明する段落の後</span></label>
+        <label class="mode-card"><input type="radio" name="figure_placement" value="page_top">
+          <span class="t">ページ上部</span><span class="d">　PDF はページの上端にそろえる</span></label>
+      </div>
+      <p class="hint" id="figurePlacementNote" aria-live="polite" style="display:none"></p>
+    </div>
 
     <!-- 4. どこまで時間をかけるか -->
     <div class="ghead" data-pro><label id="presetLabel">調査全体のプリセット（時間のかけ方）　<span class="hint" style="display:inline">※検証モードのプリセットとは別です</span></label><button type="button" class="info" data-info="research_preset" aria-label="説明" aria-expanded="false" aria-controls="infoPop">i</button></div>
@@ -1400,6 +1413,20 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
                 <label class="check"><input type="checkbox" id="include_citations" checked> 出典（引用）を含める</label>
                 <label class="check"><input type="checkbox" id="include_images" checked> Webページの画像を含める</label>
                 <label class="check"><input type="checkbox" id="auto_figures" checked> 図表を自動生成してレポートに挿入する（数値データが少ないテーマでは生成されないことがあります）</label>
+                <!-- 図を先に決める (figure_first): the built-in research loop's;
+                     greyed with the reason for an external engine / 検証のみ -->
+                <div id="figureFirst">
+                  <div class="ghead"><label id="figureFirstLabel">図を先に決める</label><button type="button" class="info" data-info="figure_first" aria-label="説明" aria-expanded="false" aria-controls="infoPop">i</button></div>
+                  <div class="mode-cards mode-cards-3" id="figureFirstCards" role="radiogroup" aria-labelledby="figureFirstLabel" aria-describedby="figureFirstNote">
+                    <label class="mode-card sel"><input type="radio" name="figure_first" value="auto" checked>
+                      <span class="t">自動</span><span class="d">　saving・neutral で使う</span></label>
+                    <label class="mode-card"><input type="radio" name="figure_first" value="on">
+                      <span class="t">使う</span><span class="d">　どの規模でも使う</span></label>
+                    <label class="mode-card"><input type="radio" name="figure_first" value="off">
+                      <span class="t">使わない</span><span class="d">　従来どおり</span></label>
+                  </div>
+                  <p class="hint" id="figureFirstNote" aria-live="polite" style="display:none"></p>
+                </div>
                 <label class="check"><input type="checkbox" id="v2_enable_polish" checked> 日本語の自然さを磨く推敲パス（V2）</label>
                 <div class="ghead" style="margin:12px 0 0"><label class="check" style="margin:0"><input type="checkbox" id="live_report_word"> 🖋 Wordへライブ書き込み（Windows + Microsoft Word + pywin32 のサーバーのみ）</label><button type="button" class="info" data-info="live_word" aria-label="説明" aria-expanded="false" aria-controls="infoPop">i</button></div>
               </div>
@@ -2554,6 +2581,8 @@ document.querySelectorAll('.mode-card input').forEach(input => {
       $('feat_verification').checked = input.value !== 'research_only';
     // レポートの規模: a choice made by hand is kept in both modes
     if (input.name === 'report_scale') chooseReportScale(input.value, true);
+    // 図の配置: a choice made by hand is kept for the 自動調査 page
+    if (input.name === 'figure_placement') rememberFigurePlacement(input.value);
     applyModeVisibility();
     updateSummaryStrip();
   });
@@ -2800,6 +2829,12 @@ function collectParams() {
   // レポートの規模: the built-in research engine's (not sent for another engine)
   if (reportScaleAvailable(params.research_engine, params.run_mode))
     params.report_scale = radioValue('report_scale') || 'pro';
+  // 図を先に決める: the built-in loop's, like the scale (greyed and not
+  // sent for another engine / 検証のみ)
+  if (figureFirstAvailable(params.research_engine, params.run_mode))
+    params.figure_first = shownFigureFirst();
+  // 図の配置: always the selected value (the PDF / Word output use it)
+  params.figure_placement = shownFigurePlacement();
   // an external engine makes its own plan and reads the Web (or the named URLs) only
   if (params.research_engine !== 'builtin') {
     params.plan_review = false;
@@ -3352,7 +3387,8 @@ function render(status) {
 function statusBadges(axes, result) {
   const b = [];
   const proc = axes.process || (result.run_status === 'cancelled' ? 'cancelled' : 'completed');
-  const procLabel = proc === 'completed' ? '終了' : (proc === 'error' ? 'エラーで中断' : '中止');
+  const procLabel = proc === 'completed' ? '終了' : (proc === 'error' ? 'エラーで中断'
+                    : (proc === 'partial' ? '一部の章のみ' : '中止'));
   b.push(`<span class="badge ${proc === 'completed' ? 'ok' : 'bad'}">処理: ${procLabel}</span>`);
   const ver = axes.verification || 'unknown';
   const verLabel = {performed: '検証: 実施済み', skipped: '検証: 未実施（無効）', cancelled: '検証: 中止',
@@ -3374,6 +3410,7 @@ function outcomeHeadline(axes, result) {
     return '中止しました' + (resumable ? '（保存済みの成果物から「中断箇所から再開」できます）' : '');
   if ((result.run_status && result.run_status !== 'completed') || axes.quality === 'failed')
     return '成果物検査に失敗しました（要確認）';
+  if (axes.process === 'partial') return '本文が書かれている章だけを出力しました（要確認）';
   if (axes.verification === 'performed' && axes.quality === 'passed') return '検証済み・品質基準を達成して完了しました';
   if (axes.verification === 'performed') return '検証済み・制約付きで完了しました（要確認事項あり）';
   if (axes.verification === 'skipped') return '処理が完了しました（検証は実施していません）';
@@ -3804,7 +3841,10 @@ async function startFeedback() {
       try { await presetsReady; } finally { $('feedbackStartBtn').disabled = false; }
     }
     try {
-      Object.assign(params, simpleBaseParams(), {plan_review_timeout: 0});
+      // 図の配置: the selected value, as a new simple run sends it (add /
+      // revise follow the original report's placement on the server)
+      Object.assign(params, simpleBaseParams(), {plan_review_timeout: 0,
+                                                  figure_placement: shownFigurePlacement()});
     } catch (e) {
       err.className = 'banner error';
       err.textContent = 'フィードバック再調査を開始できませんでした: ' + e.message;
@@ -4534,6 +4574,51 @@ function forgetReportScale() {
 // the recommended one until the user chooses)
 function shownReportScale() { return radioValue('report_scale') || 'pro'; }
 
+// 図を先に決める (figure_first, pro mode) and 図の配置 (figure_placement, both
+// modes): the values the server takes (presets.FIGURE_*_OPTIONS); the
+// selected value is always sent (the first card is the config default)
+const FIGURE_FIRST_LABELS = {auto: '自動', on: '使う', off: '使わない'};
+const FIGURE_PLACEMENT_LABELS = {inline: '本文中', page_top: 'ページ上部'};
+// figures are planned inside the built-in research loop: an external engine
+// and 検証のみ ignore the setting (as they do レポートの規模)
+function figureFirstAvailable(engine, runMode) { return reportScaleAvailable(engine, runMode); }
+function shownFigureFirst() {
+  const v = radioValue('figure_first');
+  return FIGURE_FIRST_LABELS[v] ? v : 'auto';
+}
+function shownFigurePlacement() {
+  const v = radioValue('figure_placement');
+  return FIGURE_PLACEMENT_LABELS[v] ? v : 'inline';
+}
+// 図の配置 chosen by hand is kept in this browser: it survives a reload and
+// the 自動調査 page sends it too (the default, 本文中, is not stored)
+const FIGURE_PLACEMENT_KEY = 'drt_figure_placement';
+try {
+  const savedPlacement = localStorage.getItem(FIGURE_PLACEMENT_KEY);
+  if (savedPlacement === 'page_top') setRadio('figure_placement', savedPlacement);
+  else if (savedPlacement !== null) localStorage.removeItem(FIGURE_PLACEMENT_KEY);
+} catch (e) { /* storage unavailable */ }
+function rememberFigurePlacement(value) {
+  try {
+    if (value === 'page_top') localStorage.setItem(FIGURE_PLACEMENT_KEY, value);
+    else localStorage.removeItem(FIGURE_PLACEMENT_KEY);
+  } catch (e) { /* storage unavailable */ }
+}
+// 図の配置 is used by the PDF and the Word output only
+function figurePlacementUsed(format) { return format === 'pdf' || format === 'docx'; }
+function shownOutputFormat() {
+  return uiMode === 'simple' ? (radioValue('simple_output_format') || 'docx') : $('output_format').value;
+}
+// a recorded value (条件を複製) when it is one of the choices, else the default
+function recordedChoice(labels, value, fallback) {
+  const k = String(value === null || value === undefined ? '' : value).trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(labels, k) ? k : fallback;
+}
+function chooseFigureSettings(first, placement) {
+  setRadio('figure_first', recordedChoice(FIGURE_FIRST_LABELS, first, 'auto'));
+  setRadio('figure_placement', recordedChoice(FIGURE_PLACEMENT_LABELS, placement, 'inline'));
+}
+
 function applyModeVisibility() {
   const runMode = radioValue('run_mode') || 'research_verify';
   $('verifyOnlyBox').style.display = runMode === 'verify_only' ? 'block' : 'none';
@@ -4599,6 +4684,26 @@ function applyModeVisibility() {
     ? `${eng ? eng.name : '選択中の調査エンジン'}ではこの設定は無視されます。` : '';
   $('reportScaleEngineNote').style.display = external ? '' : 'none';
   syncReportScale();
+  // 図を先に決める: greyed with the reason where the built-in loop does not
+  // plan the figures (an external engine / 検証のみ); not sent there
+  const figureFirstOff = !figureFirstAvailable(engine, runMode);
+  const figureFirstReason = !figureFirstOff ? ''
+    : external ? `${eng ? eng.name : '選択中の調査エンジン'}ではこの設定は無視されます。`
+    : '検証のみではこの設定は使われません。';
+  document.querySelectorAll('#figureFirstCards .mode-card').forEach(card => {
+    card.classList.toggle('disabled', figureFirstOff);
+    card.querySelector('input').disabled = figureFirstOff;
+    card.title = figureFirstReason;
+  });
+  $('figureFirstNote').textContent = figureFirstReason;
+  $('figureFirstNote').style.display = figureFirstOff ? '' : 'none';
+  // 図の配置: only the PDF and the Word output use it. For another format
+  // the choice stays (and is sent); one line says it is not used
+  const format = shownOutputFormat();
+  const placementUnused = !figurePlacementUsed(format);
+  $('figurePlacementNote').textContent = placementUnused
+    ? `${LABELS.output_format[format] || format} ではこの設定は使われません（PDF・Word のみ）。` : '';
+  $('figurePlacementNote').style.display = placementUnused ? '' : 'none';
   // Web からの収集の設定は Web 検索を行うモードだけ（Listed URLs only＝検索なし）
   const web = source !== 'local' && source !== 'urls';
   // the crawl mode is the built-in loop's: an external engine crawls by itself
@@ -4720,6 +4825,11 @@ function updateSummaryStrip() {
   // レポートの規模: a pro run looks exactly as before (no row)
   if (shownReportScale() !== 'pro' && reportScaleAvailable(radioValue('research_engine'), radioValue('run_mode')))
     items.push(['規模', REPORT_SCALE_LABELS[shownReportScale()] || shownReportScale()]);
+  // 図を先に決める / 図の配置: a row only when not the default (where used)
+  if (shownFigureFirst() !== 'auto' && figureFirstAvailable(radioValue('research_engine'), radioValue('run_mode')))
+    items.push(['図を先に決める', FIGURE_FIRST_LABELS[shownFigureFirst()]]);
+  if (shownFigurePlacement() !== 'inline' && figurePlacementUsed($('output_format').value))
+    items.push(['図の配置', FIGURE_PLACEMENT_LABELS[shownFigurePlacement()]]);
   items.push(['再利用', $('cache_reuse').checked ? ($('refresh_fetched').checked ? 'ON（鮮度優先で更新確認）' : 'ON') : 'OFF']);
   items.push(['計画確認', $('plan_review').checked ? ($('plan_review_mode').value === 'auto60' ? '60秒で自動開始' : '操作を待つ') : 'なし']);
   const engine = radioValue('research_engine') || 'builtin';
@@ -5130,7 +5240,7 @@ async function historyAction(act, row) {
       applyParamsToSimple(ps, rec.query);
       const hadFiles = Array.isArray(ps.local_documents) && ps.local_documents.length
         && ['local', 'hybrid'].includes(ps.source_mode);
-      msg.textContent = '調査テーマ・使用する資料の種類・指定 URL・出力形式・言語を「新規調査」タブに反映しました。シンプルモードでは推奨設定で調査します'
+      msg.textContent = '調査テーマ・使用する資料の種類・指定 URL・出力形式・言語・図の配置を「新規調査」タブに反映しました。シンプルモードでは推奨設定で調査します'
         + (hadFiles ? '。添付したファイルは複製されないため、もう一度追加してください' : '')
         + '（ほかの条件も複製するには、プロモードで「条件を複製」を押してください。APIキーは含まれません）';
     } else {
@@ -5256,7 +5366,8 @@ const FORM_TEXT_IDS = ['requirements', 'language', 'output_format', 'iterations'
 const FORM_CHECK_IDS = ['url_crawl_depth', 'imozuru', 'cache_reuse', 'refresh_fetched', 'waf_mitigation', 'auto_figures',
   'v2_enable_polish', 'live_report_word', 'plan_review', 'verification_cache_enabled',
   'include_toc', 'include_citations', 'include_images'];
-const FORM_RADIOS = ['run_mode', 'research_engine', 'source_mode', 'deliverable', 'research_preset', 'crawl_mode', 'verification_profile'];
+const FORM_RADIOS = ['run_mode', 'research_engine', 'source_mode', 'deliverable', 'research_preset', 'crawl_mode', 'verification_profile',
+  'figure_first', 'figure_placement'];
 
 function formSnapshot() {
   const s = {text: {}, check: {}, radio: {}, stages: {}};
@@ -5349,6 +5460,7 @@ function applyParamsToForm(params, query) {
   if (p.plan_review_timeout !== undefined) $('plan_review_mode').value = Number(p.plan_review_timeout) > 0 ? 'auto60' : 'explicit';
   $('imozuru').checked = flagOn(p.imozuru);      // not recorded = the run did not use it
   chooseReportScale(p.report_scale || 'pro');   // not recorded = a pro run
+  chooseFigureSettings(p.figure_first, p.figure_placement);   // not recorded = auto / inline
   if (Array.isArray(p.local_documents)) {
     // server-side paths only: browser uploads are NOT re-attached
     $('local_documents').value = p.local_documents.filter(x => !/[\\/]uploads[\\/]/.test(x)).join('\n');
@@ -5449,6 +5561,9 @@ function simpleParams() {
   // レポートの規模: sent only when chosen by hand (otherwise the server
   // uses the provider's recommended scale — the value the cards show)
   if (scaleChosen) p.report_scale = scaleChosen;
+  // 図の配置: always the selected value (図を先に決める is a pro item: the
+  // server's default applies)
+  p.figure_placement = shownFigurePlacement();
   return onlySimpleKeys(p);
 }
 
@@ -5491,6 +5606,11 @@ function renderSimpleSummary() {
     b(radioValue('simple_language') === 'en' ? 'English' : '日本語'),
     `資料 ${b(LABELS.source_mode[source] || source)}`];
   if (scale && scale !== 'pro') runItems.push(`規模 ${b(REPORT_SCALE_LABELS[scale] || scale)}`);
+  // 図の配置: only when not the default (the simple formats both use it)
+  if (shownFigurePlacement() !== 'inline') {
+    runItems.push(`図の配置 ${b(FIGURE_PLACEMENT_LABELS[shownFigurePlacement()])}`);
+    detail.push(`図の配置: ${FIGURE_PLACEMENT_LABELS[shownFigurePlacement()]}`);
+  }
   if (source === 'local' || source === 'hybrid') runItems.push(`ファイル ${b(uploadedDocs.filter(x => x.readable).length + '件')}`);
   if (source === 'urls' || source === 'urls_web') {
     runItems.push(`URL ${b($('source_urls').value.split('\n').map(s => s.trim()).filter(Boolean).length + '件')}`);
@@ -5586,6 +5706,8 @@ function applyParamsToSimple(p, query) {
   chooseReportScale(flagOn(p.report_scale_chosen) ? p.report_scale : null);
   if (Object.prototype.hasOwnProperty.call(SIMPLE_FORMAT_LABELS, p.output_format)) setRadio('simple_output_format', p.output_format);
   if (p.language === 'ja' || p.language === 'en') setRadio('simple_language', p.language);
+  // 図の配置 is shown in this mode (図を先に決める is not: left as it is)
+  setRadio('figure_placement', recordedChoice(FIGURE_PLACEMENT_LABELS, p.figure_placement, 'inline'));
   applyModeVisibility(); updateSummaryStrip(); renderDelegationNotice();
 }
 
@@ -5595,7 +5717,8 @@ function applyParamsToSimple(p, query) {
 let INITIAL_FORM = null;            // formSnapshot() when the page opened
 let proUndoSnapshot = null;
 // shared by both modes (the simple mode shows them): never reset
-const SHARED_FORM = {text: ['source_urls', 'preferred_domains', 'provider'], check: ['url_crawl_depth', 'imozuru'], radio: ['source_mode']};
+const SHARED_FORM = {text: ['source_urls', 'preferred_domains', 'provider'], check: ['url_crawl_depth', 'imozuru'],
+  radio: ['source_mode', 'figure_placement']};
 
 // the pro values the switch replaces: the form, and the ⚙設定 → 機能 boxes
 // the time preset / run mode also set (DeepThink, 検証)
@@ -6222,6 +6345,19 @@ const INFO = {
     'pro: これまでどおりです。長文・長時間になります。',
     '内蔵の調査エンジンにだけ効きます。外部の調査エンジンでは無視されます。',
     '記録: 出力フォルダの budget_<セッション>.json（章ごとの枠・集まった根拠・文字数・止めた理由）。']},
+  figure_placement: {title: '図の配置', lines: [
+    '本文中（既定）: 図を、その図を説明する段落のすぐ後に置きます。',
+    'ページ上部（PDF）: 図をページの上端に置きます。説明する段落と同じページに収まればそのページ、収まらなければ次のページの上端です。同じ位置に図が 2 つあるときは、半分の幅で横に並べます。',
+    'ページ上部（Word）: Word では図をページの上端に固定できないため、図を説明する段落の直前に置きます。',
+    'HTML・Markdown: この設定は使われません（図は本文中に置きます）。',
+    '効くのは番号の付いた図（「図を先に決める」を使った調査の図）です。saving・neutral では既定で使います。']},
+  figure_first: {title: '図を先に決める', lines: [
+    '本文を書く前に、章ごとの図を決めます。図の候補はプログラムが数値データから挙げ、LLM が章ごとに選びます。',
+    '本文では、図ごとに 150 字以上の段落で「図N」を取り上げて説明します。本文で説明しなかった図は「付録：本文で使わなかった図」に回します。',
+    '要旨には、主要な数値 3〜5 個と代表的な図 1 つを載せます。',
+    '自動: レポートの規模が saving・neutral なら使い、pro なら使いません（従来どおり）。',
+    '使う / 使わない: 規模にかかわらず、そのとおりにします（pro で使うのは試験的です）。',
+    '外部の調査エンジンと検証のみでは無視されます。「図表を自動生成」がオフのときも使われません。']},
   deliverable: {title: '仕上がりで変わる項目', lines: () => presetInfoLines(DELIVERABLE_PRESETS, [
     '右の「詳細設定」で個別に上書きできます（上書き後の値は、フォーム下の設定要約に反映されます）。'])},
   research_preset: {title: 'プリセットで変わる項目', lines: () => presetInfoLines(RESEARCH_PRESETS, [

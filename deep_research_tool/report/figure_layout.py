@@ -436,7 +436,7 @@ class _Rehomed:
 _HTML_SKIP_TAGS = {"a", "h1", "h2", "h3", "h4", "h5", "h6", "figcaption", "caption",
                    "code", "pre", "script", "style", "title", "textarea"}
 _HTML_SKIP_CLASS_RE = re.compile(
-    r"""class\s*=\s*["'][^"']*\bfigure-(?:title|caption)\b""", re.I)
+    r"""class\s*=\s*["'][^"']*\bfigure-(?:title|caption|shows)\b""", re.I)
 _HTML_TOKEN_RE = re.compile(r"(<!--.*?-->|<[^<>]+>)", re.S)
 _HTML_TAG_NAME_RE = re.compile(r"^<\s*(/?)\s*([A-Za-z][A-Za-z0-9]*)")
 
@@ -470,8 +470,9 @@ def known_numbers(registry) -> Dict[int, str]:
 def link_refs_html(html: str, registry) -> str:
     """図N / 図 N / 図１２ in body text becomes ``<a href="#fig-N">``.
 
-    Never inside a heading, a figure title or caption, code, or an existing
-    link; a 図N that names no figure of ``registry`` stays plain text.
+    Never inside a heading, a figure title, caption or 'what it shows'
+    line, code, or an existing link; a 図N that names no figure of
+    ``registry`` stays plain text.
     ``registry``: the figure registry, a collection, figures, or the
     numbers that have an anchor in this page."""
     known = known_numbers(registry)

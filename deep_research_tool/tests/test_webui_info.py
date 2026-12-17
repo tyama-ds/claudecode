@@ -25,10 +25,10 @@ from deep_research_tool.webui import server as srv
 
 INDEX = Path(srv.STATIC_DIR) / "index.html"
 
-SIMPLE_KEYS = ["form", "source", "skill_imozuru", "scale"]
+SIMPLE_KEYS = ["form", "source", "skill_imozuru", "scale", "figure_placement"]
 PRO_KEYS = ["form_presets", "form", "run_mode", "source", "skill_imozuru", "scale", "deliverable",
-            "research_preset", "advanced", "parallel_workers", "section_workers", "waf", "live_word",
-            "length", "verify", "ai_model", "fermi"]
+            "figure_placement", "research_preset", "advanced", "parallel_workers", "section_workers", "waf",
+            "figure_first", "live_word", "length", "verify", "ai_model", "fermi"]
 WITH_THEIR_FIELDS = ["source_urls", "server_paths", "driver_path"]     # shown when their fields are
 # the paragraphs that used to be on the page (now behind an ⓘ)
 REMOVED = [
@@ -341,7 +341,10 @@ def test_the_popover_stays_in_the_viewport_and_moves_nothing(ui_server, width):
                     ...[...document.querySelectorAll('#viewNew button.info')].map(r)].join(' | '); }"""
 
         def at_rest():
-            """The page itself is at rest: the same on two polls in a row."""
+            """The page itself is at rest: no transition running (the card lifts
+            under the pointer), and the same on two polls in a row."""
+            page.wait_for_function("document.getAnimations().every(a => a.playState !== 'running'"
+                                   " || a.effect.getComputedTiming().endTime === Infinity)", timeout=WAIT_MS)
             page.evaluate("window.__m = null")
             page.wait_for_function("f => { const m = eval(f)(); const same = window.__m === m; window.__m = m; return same; }",
                                    arg="(" + measure + ")", timeout=WAIT_MS)

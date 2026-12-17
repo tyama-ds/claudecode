@@ -194,6 +194,14 @@ class TestPrepare:
         assert e.ff.chapters["1"]["cap"] == 1                  # at least one
         assert e.ff.chapters["2"]["cap"] == 2                  # unknown target: the fallback
 
+    def test_a_chapter_with_nothing_to_write_gets_no_figure(self, env):
+        # target 0 = no researched sources (Researcher._after_research)
+        e = env(targets={"1": 0, "2": 800}, images={"2": stored_image()}, pictures={CHART_URL: chart_png()})
+        assert (e.ff.chapters["1"]["cap"], e.ff.chapters["1"]["chart_cap"]) == (0, 0)
+        assert (e.ff.chapters["2"]["cap"], e.ff.chapters["2"]["chart_cap"]) == (1, 1)
+        assert not [c for c in e.ff.candidates.values() if c["kind"] == "web_image" and c["section"] == "1"]
+        assert e.ff.pick("1")["chosen"] == [] and e.llm.calls == []
+
     def test_classic_style_plans_old_forms_only(self, env):
         e = env(chart=FF.ChartSettings(style="classic", new_forms=False))
         forms = {c["form"] for c in e.ff.candidates.values()}
@@ -275,6 +283,43 @@ class TestWebImagesBeforeWriting:
         assert len(e.downloads) == 2                                  # no download beyond the cap
         full = [r for r in e.ff.web_image_rejected if r["reason"] == wi.REASON_SECTION_FULL]
         assert len(full) == 2
+
+    @pytest.mark.parametrize("caption, title", [
+        ("図1 国内シェアと売上高の推移", "国内シェアと売上高の推移"),
+        ("図１－２：国内シェアと売上高の推移", "国内シェアと売上高の推移"),
+        ("図表 3. 国内シェアと売上高の推移", "国内シェアと売上高の推移"),
+        ("第2図 国内シェアと売上高の推移", "国内シェアと売上高の推移"),
+        ("Figure 4: Domestic share and sales", "Domestic share and sales"),
+        ("国内シェアと売上高の推移（図1参照）", "国内シェアと売上高の推移（図1参照）"),
+        ("図解 国内シェアと売上高の推移", "図解 国内シェアと売上高の推移"),
+    ])
+    def test_the_source_label_of_a_caption(self, caption, title):
+        assert FF._without_source_label(caption) == title
+
+    def test_the_source_figure_number_never_reads_as_the_reports(self, env):
+        def reply(rows, prompt):
+            ids = [r["id"] for r in rows if r["kind"] == "chart"][:1] + \
+                  [r["id"] for r in rows if r["kind"] == "web_image"]
+            return json.dumps({"figures": [{"id": i, "reason": "r"} for i in ids]}, ensure_ascii=False)
+        caption = "図7 国内シェアと売上高の推移（各社比較）"
+        e = env(llm=FakeLLM(reply), images={"2": stored_image(caption=caption)}, pictures={CHART_URL: chart_png()})
+        for sid in ("1", "2"):
+            e.ff.pick(sid)
+        e.ff.assign_numbers()
+        image = next(c for c in e.ff.candidates.values() if c["kind"] == "web_image")
+        assert image["title"] == "国内シェアと売上高の推移（各社比較）"
+        assert "図7" not in image["shows"] and "図7" not in e.ff.brief("1")
+        n = e.ff.registry[image["id"]]["number"]
+        assert n < 7
+        # a paragraph that quotes the title names the image only
+        text = (f"図{n}「{image['title']}」は各社のシェアと売上高の推移を並べたものである。"
+                + "この点は市場の構造を理解するうえで重要である。" * 8)
+        assert FF.figure_numbers_in(text) == [n]
+        assert e.ff.reconcile({"1": text})["unmatched"] == []
+        e.ff.after_write("1", text)
+        collection, _g = e.ff.build_collection()
+        fig = next(f for f in collection.figures if f.plan_id == image["id"])
+        assert "図7" not in fig.title and "図7" not in fig.caption and "出典" in fig.caption
 
     def test_generator_limit_reads_the_writing_target(self, tmp_path):
         gen = FigureTableGenerator(output_dir=tmp_path)
@@ -575,6 +620,23 @@ class TestCollection:
         sets = [tuple(sorted(e2.ff.candidates[c]["series_identity"])) for c in ids]
         assert len(sets) == len(set(sets)) and not body_sets & set(sets)
 
+    def test_a_figure_demoted_after_the_first_build_is_never_left_out(self, env, monkeypatch):
+        monkeypatch.setattr(FF, "APPENDIX_MAX", 3)
+        e = written(env)                                    # 図1-3 in the body, 図4 demoted at write
+        first, _g = e.ff.build_collection()                 # the appendix is full: 図4 and 2 unchosen
+        assert len([f for f in first.charts if f.placement == "appendix"]) == 3
+        one = next(f.plan_id for f in first.charts if f.number == 1)
+        # the verification removed 図1's paragraph
+        assert e.ff.reconcile({"1": para(2), "2": para(3)})["demoted"] == [one]
+        second, _g = e.ff.build_collection()
+        drawn = {f.plan_id: (f.number, f.placement) for f in second.charts}
+        for cid, r in e.ff.registry.items():                # every number is in the report
+            assert drawn.get(cid) == (r["number"], r["placement"]), cid
+        assert drawn[one] == (1, "appendix")
+        # the unchosen candidates are not added beyond the limit
+        assert {c for c, (_n, p) in drawn.items() if p == "appendix"} == \
+            {f.plan_id for f in first.charts if f.placement == "appendix"} | {one}
+
     def test_charts_html_lists_every_candidate(self, env):
         e = written(env)
         collection, _gen = e.ff.build_collection()
@@ -751,6 +813,33 @@ class TestFiles:
         nums = [f.number for f in collection.charts]
         assert len(nums) == len(set(nums))
         assert {f.number for f in collection.charts if f.placement == "body" and f.section_id == "1"} == {1, 2}
+
+    def test_a_revised_chapter_never_takes_a_kept_chapters_web_image(self, env):
+        def image_first(rows, prompt):
+            return json.dumps({"figures": [{"id": r["id"], "reason": ""} for r in rows
+                                           if r["kind"] == "web_image"]})
+        images, pictures = {"2": stored_image()}, {CHART_URL: chart_png()}
+        parent = env(llm=FakeLLM(image_first), images=images, pictures=pictures)
+        wid = next(c["id"] for c in parent.ff.candidates.values() if c["kind"] == "web_image")
+        assert parent.ff.candidates[wid]["section"] == "1"
+        parent.ff.pick("1")
+        parent.ff.assign_numbers()
+        plan_path, reg_path = parent.ff.save()
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        registry = json.loads(reg_path.read_text(encoding="utf-8"))
+        assert registry[wid]["placement"] == "body"
+
+        # the revised chapter 2 (now on the same subject) finds the same
+        # page, and so the same picture, again
+        child = env(prepare=False, images=images, pictures=pictures,
+                    sections={"1": SECTIONS["1"], "2": ("国内シェアと売上高の推移", "各社の国内シェアと売上高の推移")})
+        child.ff.adopt_parent(registry, plan, ["1"], parent_dir=parent.out)
+        child.ff.prepare(child.session, child.locker, child.parts, child.targets)
+        cand = child.ff.candidates[wid]
+        assert cand["section"] == "1" and cand.get("adopted") is True
+        assert child.ff.registry[wid] == registry[wid]
+        assert not [c for c in child.ff.candidates.values()
+                    if c["kind"] == "web_image" and c["section"] == "2"]
 
     def test_parent_without_a_plan_adopts_nothing(self, env):
         child = env(prepare=False)

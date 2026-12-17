@@ -1722,6 +1722,12 @@ class FinalizationRunner:
             instruction += ("　訂正に必要な範囲を超えて文を長くしないこと。" if lang_ja
                             else " Do not make the sentence longer than the "
                                  "correction needs.")
+        if self.keep_figure_references and re.search(r"図[\s　]*[0-9０-９]+|\bFigure\s*\d+", sentence):
+            # figure first: the sentence names a figure (its paragraph is
+            # what keeps the figure in the body)
+            instruction += ("　文中の図番号（図N）はそのまま残し、新しい図番号を作らないこと。" if lang_ja
+                            else " Keep the figure number (図N / Figure N) in the sentence; "
+                                 "never invent one.")
         prompt = (
             f"{'あなたはレポート編集者です。対象は一文のみです。' if lang_ja else 'You are a report editor. ONE sentence only.'}\n\n"
             f"{'【エビデンス】' if lang_ja else '[EVIDENCE]'}\n{evidence_text}\n\n"

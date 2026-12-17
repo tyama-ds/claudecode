@@ -238,6 +238,14 @@ def apply_recommended(params: Dict[str, Any],
     # user choose (a valid value wins; anything else = the recommended one)
     chosen_scale = str(out.pop("report_scale", "") or "").strip().lower()
     chosen_scale = REPORT_SCALE_ALIASES.get(chosen_scale, chosen_scale)
+    # 図を先に決める / 図の位置: like the scale, a known value is used and
+    # anything else is dropped (= the config default) instead of failing
+    for key, allowed in (("figure_first", FIGURE_FIRST_OPTIONS),
+                         ("figure_placement", FIGURE_PLACEMENT_OPTIONS)):
+        if key in out:
+            value = out.pop(key)
+            if isinstance(value, str) and value.strip().lower() in allowed:
+                out[key] = value.strip().lower()
     out.update(recommended_params(provider, out.get("source_mode")))
     out.pop("report_scale_chosen", None)
     if chosen_scale in REPORT_SCALES:
