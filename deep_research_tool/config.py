@@ -228,6 +228,14 @@ class APIConfig:
     # Context window for an Ollama model (options.num_ctx); None = the
     # server default (Ollama may silently cut a long prompt to it)
     local_num_ctx: Optional[int] = None
+    # Image-reading model (VLM) on a LOCAL server: measured by the benchmark
+    # (vlm-bench) and used only where ReportConfig.vlm_image_check /
+    # vlm_chart_read say so. Empty = no VLM. The API key is local_api_key;
+    # the client is always provider "local" (never a cloud service).
+    vlm_model: str = ""                  # empty = no VLM
+    vlm_base_url: Optional[str] = None   # None -> local_base_url
+    vlm_backend: Optional[str] = None    # None -> local_backend
+    vlm_timeout: int = 180               # seconds per image request (10-600)
 
     # Transient network failures (dropped connection, timeout) of an LLM
     # request are retried with exponential backoff instead of ending the
@@ -663,6 +671,14 @@ class ResearchConfig:
     imozuru_chunks_per_section: int = 2    # chunks handed to each section (1-6)
     imozuru_max_seconds: int = 600         # wall-clock budget of the pre-pass (30-3600)
 
+    # --- 考察 (skill insight): calculations + other-field hypotheses chapter ---
+    # Off by default in every scale; when off nothing of it runs. Built-in
+    # research engine only. Not the same as ReportConfig.chart_insights.
+    insight: bool = False
+    insight_max_lenses: int = 6       # 0-6 lens calls (0 = calculation layer only)
+    insight_max_checks: int = 5       # 0-8 hypotheses checked = searches = judge calls (0 = no lens calls either)
+    insight_max_seconds: int = 600    # 60-3600 wall clock of the stage
+
     # Evidence importance / gap-fill settings
     importance_threshold: float = 0.6      # Min score to count as high-importance
     min_high_importance_sources: int = 2   # Below this, gap-fill re-search triggers
@@ -807,6 +823,11 @@ class ReportConfig:
     # Parallel workers for the figure stage (per-section image/table
     # extraction, numerical extraction, LLM chart judging)
     figure_max_workers: int = 8
+    # Image-reading model (APIConfig.vlm_model) in the figure stage:
+    # "off" (default) | "auto" (only with a passing benchmark profile) | "on"
+    vlm_image_check: str = "off"   # off | auto | on   (web-image veto)
+    vlm_chart_read: str = "off"    # off | auto | on   (付録E estimates)
+    vlm_max_images: int = 12       # VLM requests per run, both uses together (1-50)
 
     # --- Adaptive length control (finalization pipeline) ---
     # 'adaptive': length is a range derived from unique information units;
@@ -1026,6 +1047,9 @@ class Config:
 
         # --- Report scale ---
         errors.extend(_report_scale_errors(self.research))
+
+        # --- 考察 (skill insight) / image-reading model (VLM) ---
+        errors.extend(_insight_vlm_errors(self))
 
         # --- Figure first / figure placement ---
         for name, check in (("figure_first", normalize_figure_first),
@@ -1271,6 +1295,154 @@ def _local_think(value) -> Optional[bool]:
     raise ValueError(f"local_think must be True, False or None (got {value!r})")
 
 
+# --- 考察 (skill insight) and the image-reading model (VLM) ----------------
+# name: (default, low, high, what it is in Japanese)
+INSIGHT_BOUNDS = {
+    "insight_max_lenses": (6, 0, 6, "考察の視点の数"),
+    "insight_max_checks": (5, 0, 8, "考察で確かめる仮説の数"),
+    "insight_max_seconds": (600, 60, 3600, "考察の制限時間・秒"),
+}
+VLM_MODES = ("off", "auto", "on")
+DEFAULT_VLM_MODE = "off"
+DEFAULT_VLM_MAX_IMAGES = 12
+DEFAULT_VLM_TIMEOUT = 180
+VLM_MAX_IMAGES_BOUNDS = (1, 50)
+VLM_TIMEOUT_BOUNDS = (10, 600)
+# a model name as a local server knows it (Ollama tag, HF id, file name);
+# the Web UI applies the same rule
+# (never a leading "." or "/" and never "..": the name is only sent to the
+# model server, and is no path even where another module files it by name)
+VLM_MODEL_PATTERN = r"^(?![./])(?!.*\.\.)[A-Za-z0-9._:/@+-]{1,100}$"
+_VLM_MODE_LABELS = {"vlm_image_check": "Web 画像の選別", "vlm_chart_read": "グラフの値の読み取り"}
+
+
+def _flag(name: str, value) -> bool:
+    """A switch: True / False (None = False; 0 / 1 accepted)."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    if value in (0, 1) and not isinstance(value, float):
+        return bool(value)
+    raise ValueError(f"{name} は true か false で指定してください（指定値: {value!r}）")
+
+
+def _bounded_int(name: str, value, default: int, low: int, high: int, what: str) -> int:
+    """An integer within [low, high] (None = default; numeric strings and
+    whole floats are accepted; bool is refused)."""
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        raise ValueError(f"{name}（{what}）は {low}〜{high} の整数で指定してください（指定値: {value!r}）")
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name}（{what}）は {low}〜{high} の整数で指定してください（指定値: {value!r}）")
+    if not low <= value <= high:
+        raise ValueError(f"{name}（{what}）は {low}〜{high} の整数で指定してください（指定値: {value}）")
+    return value
+
+
+def normalize_vlm_mode(value, name: str = "vlm_image_check") -> str:
+    """'off' | 'auto' | 'on' (None / '' = 'off'). Raises ValueError."""
+    v = str(value).strip().lower() if isinstance(value, str) else (
+        DEFAULT_VLM_MODE if value is None else None)
+    if v == "":
+        v = DEFAULT_VLM_MODE
+    if v not in VLM_MODES:
+        what = _VLM_MODE_LABELS.get(name, "画像モデルの使い方")
+        raise ValueError(f"{name}（{what}）は off・auto・on のどれかで指定してください（指定値: {value!r}）")
+    return v
+
+
+def normalize_vlm_model(value) -> str:
+    """The image model's name ('' = no VLM). Raises ValueError for a name
+    a local server cannot have (spaces, quotes, path separators other than
+    '/', over 100 characters)."""
+    import re
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"vlm_model（画像を読むモデル）は文字列で指定してください（指定値: {value!r}）")
+    v = value.strip()
+    if v and not re.match(VLM_MODEL_PATTERN, v):
+        raise ValueError("vlm_model（画像を読むモデル）は英数字と . _ : / @ + - だけで、"
+                         "先頭の . / と .. を含まない 100 文字以内で指定してください"
+                         f"（指定値: {value!r}）")
+    return v
+
+
+def normalize_vlm_base_url(value) -> Optional[str]:
+    """The image model's server URL (None / '' = the local LLM's URL).
+    Only http:// and https:// are accepted."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"vlm_base_url（画像モデルのサーバーURL）は文字列で指定してください（指定値: {value!r}）")
+    v = value.strip()
+    if not v:
+        return None
+    if not v.lower().startswith(("http://", "https://")):
+        raise ValueError("vlm_base_url（画像モデルのサーバーURL）は http:// または https:// で"
+                         f"始めてください（指定値: {value!r}）")
+    return v
+
+
+def normalize_vlm_backend(value) -> Optional[str]:
+    """None / '' = the local LLM's backend; else one of LocalLLMBackend."""
+    if value is None:
+        return None
+    if isinstance(value, LocalLLMBackend):
+        return value.value
+    v = str(value).strip().lower()
+    if not v:
+        return None
+    allowed = [b.value for b in LocalLLMBackend]
+    if v not in allowed:
+        raise ValueError(f"vlm_backend（画像モデルのバックエンド）は {'・'.join(allowed)} の"
+                         f"どれかで指定してください（指定値: {value!r}）")
+    return v
+
+
+def _insight_vlm_errors(config) -> List[str]:
+    """Problems with the insight / VLM fields of a Config (Config.validate)."""
+    errors: List[str] = []
+    rc, rp, api = (getattr(config, "research", None), getattr(config, "report", None),
+                   getattr(config, "api", None))
+    if rc is not None:
+        if not isinstance(getattr(rc, "insight", False), bool):
+            errors.append(f"insight は true か false で指定してください（指定値: {rc.insight!r}）")
+        for name, (_default, low, high, what) in INSIGHT_BOUNDS.items():
+            value = getattr(rc, name, _default)
+            if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+                errors.append(f"{name}（{what}）は {low}〜{high} の整数で指定してください（指定値: {value!r}）")
+    if rp is not None:
+        for name in ("vlm_image_check", "vlm_chart_read"):
+            try:
+                normalize_vlm_mode(getattr(rp, name, DEFAULT_VLM_MODE), name)
+            except ValueError as e:
+                errors.append(str(e))
+        value = getattr(rp, "vlm_max_images", DEFAULT_VLM_MAX_IMAGES)
+        low, high = VLM_MAX_IMAGES_BOUNDS
+        if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+            errors.append(f"vlm_max_images（画像を読ませる最大枚数）は {low}〜{high} の整数で"
+                          f"指定してください（指定値: {value!r}）")
+    if api is not None:
+        for check, value in ((normalize_vlm_model, getattr(api, "vlm_model", "")),
+                             (normalize_vlm_base_url, getattr(api, "vlm_base_url", None)),
+                             (normalize_vlm_backend, getattr(api, "vlm_backend", None))):
+            try:
+                check(value)
+            except ValueError as e:
+                errors.append(str(e))
+        value = getattr(api, "vlm_timeout", DEFAULT_VLM_TIMEOUT)
+        low, high = VLM_TIMEOUT_BOUNDS
+        if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+            errors.append(f"vlm_timeout（画像1枚の待ち時間・秒）は {low}〜{high} の整数で"
+                          f"指定してください（指定値: {value!r}）")
+    return errors
+
+
 # bounds of the report-scale settings: (low, high)
 REPORT_SCALE_BOUNDS = {
     "scale_body_chars": (1000, 200000),
@@ -1465,6 +1637,19 @@ def create_config(
     imozuru_max_sources: int = 12,
     imozuru_chunks_per_section: int = 2,
     imozuru_max_seconds: int = 600,
+    # 考察 (skill insight): off by default (None = off)
+    insight: Optional[bool] = False,
+    insight_max_lenses: int = 6,
+    insight_max_checks: int = 5,
+    insight_max_seconds: int = 600,
+    # image-reading model (VLM) on a local server: off by default
+    vlm_model: Optional[str] = "",
+    vlm_base_url: Optional[str] = None,
+    vlm_backend: Optional[str] = None,
+    vlm_timeout: Optional[int] = 180,
+    vlm_image_check: Optional[str] = "off",
+    vlm_chart_read: Optional[str] = "off",
+    vlm_max_images: Optional[int] = 12,
     # Evidence importance / gap-fill parameters
     importance_threshold: float = 0.6,
     min_high_importance_sources: int = 2,
@@ -1722,6 +1907,29 @@ def create_config(
             handed to each section (default 2, 1-6)
         imozuru_max_seconds: imozuru - wall-clock budget in seconds
             (default 600, 30-3600)
+        insight: Add the 考察 chapter (skill insight): the program checks
+            and computes over the collected numbers, LLM lenses propose
+            hypotheses from other fields and the top ones are checked by
+            one search each (default False = nothing of it runs). Built-in
+            research engine only. Not the same as chart_insights
+        insight_max_lenses: insight - lens calls (default 6, 0-6; 0 = the
+            calculation layer only)
+        insight_max_checks: insight - hypotheses checked, i.e. searches and
+            judge calls (default 5, 0-8; 0 = no lens calls either)
+        insight_max_seconds: insight - wall clock of the stage in seconds
+            (default 600, 60-3600)
+        vlm_model: Image-reading model (VLM) on the LOCAL server ('' = no
+            VLM, the default). Only used where vlm_image_check /
+            vlm_chart_read say so
+        vlm_base_url: The VLM's server (None = local_base_url); http/https
+        vlm_backend: The VLM's backend (None = local_backend)
+        vlm_timeout: Seconds per image request (default 180, 10-600)
+        vlm_image_check: Web-image veto by the VLM: 'off' (default) |
+            'auto' (only with a passing benchmark profile) | 'on'
+        vlm_chart_read: Chart reading into 付録E (estimates, never facts):
+            'off' (default) | 'auto' | 'on'
+        vlm_max_images: VLM requests per run, both uses together
+            (default 12, 1-50)
         importance_threshold: min importance score (0-1) to count a source as
             high-importance for the research purpose
         min_high_importance_sources: sections with fewer high-importance sources
@@ -1938,6 +2146,23 @@ def create_config(
             raise ValueError(
                 f"{_name} must be between {_low} and {_high} (got {_value})")
         _imozuru_values[_name] = _value
+    # --- 考察 (skill insight) / VLM: validated even when off, like imozuru
+    insight = _flag("insight", insight)
+    _insight_values: Dict[str, int] = {}
+    for _name, _value in (("insight_max_lenses", insight_max_lenses),
+                          ("insight_max_checks", insight_max_checks),
+                          ("insight_max_seconds", insight_max_seconds)):
+        _default, _low, _high, _what = INSIGHT_BOUNDS[_name]
+        _insight_values[_name] = _bounded_int(_name, _value, _default, _low, _high, _what)
+    vlm_model = normalize_vlm_model(vlm_model)
+    vlm_base_url = normalize_vlm_base_url(vlm_base_url)
+    vlm_backend = normalize_vlm_backend(vlm_backend)
+    vlm_timeout = _bounded_int("vlm_timeout", vlm_timeout, DEFAULT_VLM_TIMEOUT,
+                               *VLM_TIMEOUT_BOUNDS, "画像1枚の待ち時間・秒")
+    vlm_image_check = normalize_vlm_mode(vlm_image_check, "vlm_image_check")
+    vlm_chart_read = normalize_vlm_mode(vlm_chart_read, "vlm_chart_read")
+    vlm_max_images = _bounded_int("vlm_max_images", vlm_max_images, DEFAULT_VLM_MAX_IMAGES,
+                                  *VLM_MAX_IMAGES_BOUNDS, "画像を読ませる最大枚数")
 
     api_config = APIConfig(
         provider=LLMProvider(provider),
@@ -1952,6 +2177,10 @@ def create_config(
         local_concurrency=local_concurrency,
         local_think=_local_think(local_think),
         local_num_ctx=_positive_int_or_none("local_num_ctx", local_num_ctx),
+        vlm_model=vlm_model,
+        vlm_base_url=vlm_base_url,
+        vlm_backend=vlm_backend,
+        vlm_timeout=vlm_timeout,
         llm_retry_attempts=llm_retry_attempts,          # validated below
         llm_retry_backoff_seconds=llm_retry_backoff_seconds,
         **({"temperature": float(temperature)} if temperature is not None else {}),
@@ -2063,6 +2292,8 @@ def create_config(
         preferred_domains=list(preferred_domains),
         imozuru=imozuru,
         **_imozuru_values,
+        insight=insight,
+        **_insight_values,
         importance_threshold=importance_threshold,
         min_high_importance_sources=min_high_importance_sources,
         max_gap_fill_rounds=max_gap_fill_rounds,
@@ -2104,6 +2335,9 @@ def create_config(
         live_report_word=live_report_word,
         auto_figures=auto_figures,
         figure_max_workers=figure_max_workers,
+        vlm_image_check=vlm_image_check,
+        vlm_chart_read=vlm_chart_read,
+        vlm_max_images=vlm_max_images,
         length_mode=length_mode,
         preferred_body_chars=preferred_body_chars,
         hard_min_body_chars=hard_min_body_chars,

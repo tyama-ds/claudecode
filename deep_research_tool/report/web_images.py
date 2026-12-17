@@ -48,6 +48,10 @@ REASON_BLOCKED_URL = "blocked_url"       # not a public http(s) address (or a re
 REASON_ASPECT = "extreme_aspect"
 REASON_LOGO_LIKE = "logo_like"           # few colours / transparent or flat background
 REASON_DUPLICATE = "duplicate"
+# the optional image model (vision.use, off by default) classified an image
+# the rules had accepted as a logo / banner / person photo; it only ever
+# removes, never adds (set by the figure stage, not by these rules)
+REASON_VLM_CLASS = "vlm_class"
 
 DEFAULT_MIN_SCORE = 0.25
 

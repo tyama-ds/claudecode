@@ -187,6 +187,14 @@ function connection() {
   try { persisted = JSON.parse(localStorage.getItem('drt_secrets_persist') || '{}') || {}; } catch (e) {}
   const conn = {provider: ['openai', 'anthropic', 'local'].includes(saved.simple_provider) ? saved.simple_provider : 'openai'};
   CONN_KEYS.forEach(k => { if (saved[k] !== undefined && saved[k] !== '') conn[k] = saved[k]; });
+  // 画像を読むモデル (VLM): the research page's rule — only with a model
+  // and a use that is not 使わない (otherwise nothing is sent)
+  const vlmUses = ['vlm_image_check', 'vlm_chart_read'].filter(k => ['auto', 'on'].includes(saved[k]));
+  if (typeof saved.vlm_model === 'string' && saved.vlm_model.trim() && vlmUses.length) {
+    conn.vlm_model = saved.vlm_model.trim();
+    if (typeof saved.vlm_base_url === 'string' && saved.vlm_base_url.trim()) conn.vlm_base_url = saved.vlm_base_url.trim();
+    vlmUses.forEach(k => { conn[k] = saved[k]; });
+  }
   // レポートの規模: the choice made on the research page (none = the
   // provider's recommended scale)
   let scale = '';

@@ -236,7 +236,7 @@ def test_one_checkbox_shared_by_both_modes():
     assert "data-pro" not in group and "data-simple" not in group
     assert '<label id="skillLabel">skill</label>' in group and 'id="skillList"' in group
     skills = html[html.index("const SKILLS = ["):html.index("];", html.index("const SKILLS = ["))]
-    assert len(re.findall(r"\{id: '", skills)) == 1
+    assert len(re.findall(r"\{id: '", skills)) == 2                          # imozuru, insight
     assert "{id: 'imozuru', box: 'imozuruBox', label: 'imozuru', info: 'skill_imozuru'" in skills
     assert "desc: 'リンク・引用・著者をたどって原文を保存し、根拠に加える'" in skills
     # the long text is behind the ⓘ; the limits are named once
@@ -293,7 +293,8 @@ def test_the_checkbox_is_shown_where_the_web_is_searched(ui_server):
                 _source(page, source)
                 assert page.is_visible("#imozuru") is shown, (mode, source)
                 assert page.is_visible("#imozuruBox") is shown, (mode, source)
-                assert page.is_visible("#skillGroup") is shown, (mode, source)
+                # (the group stays: skill insight runs in every source mode)
+                assert page.is_visible("#skillGroup"), (mode, source)
             _source(page, "web")
             assert not page.is_checked("#imozuru")
             assert page.inner_text("#imozuruBox label").strip() == LABEL

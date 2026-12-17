@@ -356,6 +356,21 @@ class BaseLLMClient(ABC):
         """
         pass
 
+    def generate_with_images(
+        self,
+        prompt: str,
+        images: List[bytes],
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.0,
+        max_tokens: int = 600,
+    ) -> LLMResponse:
+        """Answer ``prompt`` about one or more images (encoded image bytes).
+
+        Only the local client implements it (an image-reading model on a
+        local server). Every other client refuses: images are never sent
+        to a cloud service by this tool."""
+        raise NotImplementedError("この接続先は画像を扱えません")
+
     def analyze_research_query(self, query: str, context: str = "") -> LLMResponse:
         """
         Analyze a research query and generate structured research plan.

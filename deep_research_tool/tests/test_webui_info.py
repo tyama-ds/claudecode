@@ -25,11 +25,13 @@ from deep_research_tool.webui import server as srv
 
 INDEX = Path(srv.STATIC_DIR) / "index.html"
 
-SIMPLE_KEYS = ["form", "source", "skill_imozuru", "scale", "figure_placement"]
-PRO_KEYS = ["form_presets", "form", "run_mode", "source", "skill_imozuru", "scale", "deliverable",
+SIMPLE_KEYS = ["form", "source", "skill_imozuru", "skill_insight", "scale", "figure_placement"]
+PRO_KEYS = ["form_presets", "form", "run_mode", "source", "skill_imozuru", "skill_insight", "scale", "deliverable",
             "figure_placement", "research_preset", "advanced", "parallel_workers", "section_workers", "waf",
             "figure_first", "live_word", "length", "verify", "ai_model", "fermi"]
 WITH_THEIR_FIELDS = ["source_urls", "server_paths", "driver_path"]     # shown when their fields are
+SKILL_KEYS = ["skill_imozuru", "skill_insight"]                       # rendered with their rows
+IN_SETTINGS = ["vlm"]                                                 # in ⚙設定, not on the form
 # the paragraphs that used to be on the page (now behind an ⓘ)
 REMOVED = [
     "細かい設定は プロ モードで変えられます",
@@ -102,8 +104,8 @@ def test_every_info_button_is_the_same_component_and_has_a_text():
     buttons = re.findall(r"<button[^>]*\bclass=\"info\"[^>]*>(.*?)</button>", markup)
     tags = re.findall(r"<button[^>]*\bclass=\"info\"[^>]*>", markup)
     keys = [re.search(r'data-info="(\w+)"', tag).group(1) for tag in tags]
-    # (the skill's button is rendered with its row; three show with their fields only)
-    assert sorted(keys) == sorted(set(PRO_KEYS) - {"skill_imozuru"} | set(WITH_THEIR_FIELDS))
+    # (the skills' buttons are rendered with their rows; three show with their fields only)
+    assert sorted(keys) == sorted(set(PRO_KEYS) - set(SKILL_KEYS) | set(WITH_THEIR_FIELDS) | set(IN_SETTINGS))
     assert set(buttons) == {"i"}
     info = html[html.index("const INFO = {"):html.index("const infoPop = ")]
     for tag in tags:
@@ -111,7 +113,8 @@ def test_every_info_button_is_the_same_component_and_has_a_text():
             assert attr in tag, tag
         key = re.search(r'data-info="(\w+)"', tag).group(1)
         assert re.search(rf"^  {key}: \{{title: '", info, re.M), key
-    assert re.search(r"^  skill_imozuru: \{title: '", info, re.M)
+    for key in SKILL_KEYS:
+        assert re.search(rf"^  {key}: \{{title: '", info, re.M), key
     # the popover's text never goes through innerHTML
     component = html[html.index("const infoPop = "):html.index("// ==================== キーボード操作・フォーカス")]
     assert "innerHTML" not in component and "textContent" in component
@@ -184,7 +187,7 @@ def test_a_skill_is_one_entry_of_the_list(ui_server):
                          desc: '<b>ほかのスキル</b>', available: () => true});
             const was = document.getElementById('imozuru').checked;
             renderSkills(); document.getElementById('imozuru').checked = was; applyModeVisibility(); }""")
-        assert page.locator("#skillList > .skill-row").count() == 2
+        assert page.locator("#skillList > .skill-row").count() == 3          # imozuru, insight, other
         assert page.inner_text("#otherSkillBox label").strip() == "other"
         assert page.inner_text("#otherSkillBox .d") == "<b>ほかのスキル</b>"          # text, not markup
         assert page.locator("#otherSkillBox b").count() == 0

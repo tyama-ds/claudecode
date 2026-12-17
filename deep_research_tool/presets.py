@@ -137,6 +137,8 @@ SIMPLE_INPUT_KEYS = frozenset({
     "local_documents",
     # 芋づる式 (imozuru): the user's own choice, never a recommended setting
     "imozuru",
+    # 考察 (skill insight): the same — the user's choice, never recommended
+    "insight",
     # レポートの規模: the user's choice overrides the recommended scale
     "report_scale",
     # 図を先に決める / 図の位置: the user's own choices (not given = the
@@ -156,6 +158,10 @@ CONNECTION_KEYS = frozenset({
     "local_timeout", "local_concurrency", "local_think", "local_num_ctx",
     "local_llm_role", "local_llm_fallback",
     "http_proxy", "https_proxy", "verify_ssl",
+    # the image-reading model (VLM) belongs to the connection, not to a
+    # deliverable preset (off unless ⚙設定 turns a use on)
+    "vlm_model", "vlm_base_url", "vlm_backend", "vlm_timeout",
+    "vlm_image_check", "vlm_chart_read", "vlm_max_images",
 })
 
 SIMPLE_KEYS = SIMPLE_INPUT_KEYS | CONNECTION_KEYS
@@ -166,6 +172,7 @@ _TEXT_CONNECTION_KEYS = frozenset({
     "model", "openai_api_key", "anthropic_api_key", "local_api_key",
     "openai_base_url", "anthropic_base_url", "local_base_url", "local_backend",
     "local_model", "local_llm_role", "http_proxy", "https_proxy",
+    "vlm_model", "vlm_base_url", "vlm_backend",
 })
 
 DEFAULT_PROVIDER = "openai"          # create_config's default

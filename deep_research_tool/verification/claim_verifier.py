@@ -1549,6 +1549,7 @@ JSON only."""
         exclude_references: bool = True,
         primary_freshness_required: bool = False,
         citation_exempt_sections: Optional[set] = None,
+        claim_exempt_sections: Optional[set] = None,
     ) -> StructuredVerdict:
         """Verify the FINAL candidate body, section by section.
 
@@ -1557,6 +1558,13 @@ JSON only."""
         cited body claims). Their claims are still judged against the
         evidence (open mode), but the per-claim citation requirement is
         waived for them.
+
+        ``claim_exempt_sections``: program-written chapters that are not
+        body text (the insight chapter with its calculations and labelled
+        hypotheses, the image-estimate appendix). They are left out of
+        claim extraction, judging, critical-question coverage, the body
+        length and the per-section redundancy / unused-evidence signals;
+        their [SOURCE N] citations are still machine-validated.
         """
         verdict = StructuredVerdict()
         self.extraction_errors = []
@@ -1564,20 +1572,26 @@ JSON only."""
         self.chunks_failed = 0
         self.skipped_minor = 0
         all_claims: List[Claim] = []
+        # the chapters whose text is body text (everything when no
+        # section is claim-exempt: same keys, same order)
+        claim_exempt = set(claim_exempt_sections or ())
+        body_chapters = {sid: text for sid, text in chapters.items()
+                         if sid not in claim_exempt}
 
         if self.progress is not None:
             self.progress.set_phase("extracting")
             self.progress.set_counts(
                 chunks_done=0,
                 chunks_total=sum(len(self._chunk(
-                    self._strip_limitations(t))) for t in chapters.values()))
+                    self._strip_limitations(t)))
+                    for t in body_chapters.values()))
 
         # machine-generated limitations blocks are DETERMINISTIC text —
         # they are excluded from claim extraction (their content is the
         # already-known unresolved issues), so appending them never
         # forces an LLM re-extraction of the whole section
         extract_inputs = {sid: self._strip_limitations(text)
-                          for sid, text in chapters.items()}
+                          for sid, text in body_chapters.items()}
         # ONE flat parallel map over every chunk of every section — no
         # nested thread pools, in-flight work never exceeds max_workers
         extracted_by_section = self._extract_all(extract_inputs)
@@ -1778,7 +1792,7 @@ JSON only."""
             weighted_supported / weighted_total if weighted_total else 0.0)
 
         # --- fail-closed: an unverifiable factual body never scores 1.0 ---
-        body_text = "\n\n".join(chapters.values())
+        body_text = "\n\n".join(body_chapters.values())
         factual_chars = count_body_chars(
             body_text, exclude_references=exclude_references)
         if not all_claims and factual_chars >= MIN_FACTUAL_BODY_CHARS:
@@ -1809,7 +1823,7 @@ JSON only."""
         if critical_questions:
             if self.progress is not None:
                 self.progress.set_phase("coverage")
-            coverage = self.judge_coverage(critical_questions, chapters)
+            coverage = self.judge_coverage(critical_questions, body_chapters)
             answered = sum(1 for c in coverage if c["answered"])
             verdict.metrics.critical_question_coverage = (
                 answered / len(critical_questions))
@@ -1923,7 +1937,8 @@ JSON only."""
         # --- per-section assessments from REAL verifier/registry data ---
         verdict.section_assessments = self._build_section_assessments(
             chapters, verdict, citation_manager, length_plans,
-            evidence_list, exclude_references)
+            evidence_list, exclude_references,
+            claim_exempt_sections=claim_exempt)
         # Aggregate the per-section assessments into DOCUMENT metrics —
         # these drive the Python decision logic (REWRITE / RESEARCH /
         # COMPRESS / ACCEPT), they are not informational output.
@@ -1960,9 +1975,10 @@ JSON only."""
 
     def _build_section_assessments(
         self, chapters, verdict, citation_manager, length_plans,
-        evidence_list, exclude_references,
+        evidence_list, exclude_references, claim_exempt_sections=None,
     ) -> Dict[str, SectionAssessment]:
         by_id = {getattr(ev, "id", ""): ev for ev in evidence_list}
+        exempt = claim_exempt_sections or set()
         assessments: Dict[str, SectionAssessment] = {}
         for sid, text in chapters.items():
             plan = (length_plans or {}).get(sid)
@@ -1975,6 +1991,15 @@ JSON only."""
                 recommended_chars=getattr(plan, "recommended_chars", 0),
                 recommended_max_chars=getattr(plan, "recommended_max_chars", 0),
             )
+            if sid in exempt:
+                # a claim-exempt chapter is program-written and never
+                # edited: its size is reported, but it raises no
+                # missing-content / redundancy / unused-evidence signal
+                # that would steer the body's rewrite or compress decisions
+                a.recommended_action = decide_section_action(
+                    a, evidence_sufficient=True)
+                assessments[sid] = a
+                continue
             # missing units: unanswered questions / unsupported claims
             # located in this section
             for issue in verdict.issues:

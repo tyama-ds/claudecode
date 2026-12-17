@@ -46,6 +46,8 @@ SHARED_CLAIM_WEIGHT = 0.5
 EXCERPT_CHARS = 200
 # key numbers: at most this many values of one (entity, metric)
 KEY_NUMBERS_PER_SERIES = 2
+# key numbers: bases that are never offered (computed, not sourced)
+KEY_NUMBERS_EXCLUDED_BASIS: Tuple[str, ...] = ("導出", "推定")
 
 
 def _get(obj: Any, name: str, default: Any = None) -> Any:
@@ -153,12 +155,19 @@ class ClaimsLedger:
         return [(str(c.get("text") or ""), float(c.get("importance") or 0.0))
                 for c in claims if c.get("text")]
 
-    def key_numbers(self, n: int = 8) -> List[Dict[str, Any]]:
+    def key_numbers(self, n: int = 8,
+                    exclude_basis: Tuple[str, ...] = KEY_NUMBERS_EXCLUDED_BASIS
+                    ) -> List[Dict[str, Any]]:
         """Up to ``n`` numeric claims, most important first (the later
         period first among equals), at most ``KEY_NUMBERS_PER_SERIES``
-        of one entity and metric while others are left."""
+        of one entity and metric while others are left.
+
+        A value the program worked out (basis 導出 / 推定: a CAGR, an
+        interpolated year) is no sourced number and is never offered
+        (``exclude_basis``; pass ``()`` for every claim)."""
+        excluded = set(exclude_basis or ())
         ranked = sorted(
-            self.numeric(),
+            (c for c in self.numeric() if str(c.get("basis") or "") not in excluded),
             key=lambda c: (-float(c.get("importance") or 0.0),
                            _reverse_text(str(c.get("period") or "")),
                            str(c.get("id") or "")))
@@ -277,13 +286,12 @@ def _support_bonus(sections: List[str]) -> float:
                CHAPTER_SUPPORT_BONUS * max(0, len(sections) - 1))
 
 
-def _statement_claims(parts_by_section: Dict[str, Any], index: _EvidenceIndex
-                      ) -> List[Dict[str, Any]]:
-    from .report.length_planner import DUP_SIMILARITY, _jaccard_bigram, dedupe_units
-
-    # every statement with where it comes from, in report order
+def _statement_units(parts_by_section: Dict[str, Any], index: _EvidenceIndex
+                     ) -> List[Dict[str, Any]]:
+    """Every statement with where it comes from, in report order (before
+    the report-wide dedupe)."""
     units: List[Dict[str, Any]] = []
-    for sid, parts in parts_by_section.items():
+    for sid, parts in (parts_by_section or {}).items():
         sid = str(sid)
         for part in parts or []:
             f = _part_fields(part)
@@ -295,6 +303,25 @@ def _statement_claims(parts_by_section: Dict[str, Any], index: _EvidenceIndex
                 units.append({"text": text, "section": sid, "url": f["url"],
                               "title": f["title"], "score": score,
                               "evidence_id": str(getattr(ev, "id", "") or "")})
+    return units
+
+
+def statement_units(parts_by_section: Optional[Dict[str, Any]], evidence_locker=None
+                    ) -> List[Dict[str, Any]]:
+    """The statements of the collected sources BEFORE the report-wide
+    dedupe: [{"text", "section", "url", "title", "score", "evidence_id"}]
+    in report order. The ledger merges near-identical statements (and
+    with them two sources that say the opposite in nearly the same
+    words); the insight cross-checks read these units instead."""
+    return _statement_units(dict(parts_by_section or {}), _EvidenceIndex(evidence_locker))
+
+
+def _statement_claims(parts_by_section: Dict[str, Any], index: _EvidenceIndex
+                      ) -> List[Dict[str, Any]]:
+    from .report.length_planner import DUP_SIMILARITY, _jaccard_bigram, dedupe_units
+
+    # every statement with where it comes from, in report order
+    units = _statement_units(parts_by_section, index)
 
     unique = dedupe_units([u["text"] for u in units])
     position = {text: i for i, text in enumerate(unique)}

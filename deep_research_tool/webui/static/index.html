@@ -916,6 +916,32 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
         <div id="llmParallelTestResult" class="hint" aria-live="polite" style="margin-top:6px"></div>
         <p class="hint">生成途中の応答も受信します。タイムアウトは最初の応答待ちと、途中でデータが来なくなった時間に適用されます。LM Studioの場合はOpenAI互換を選び、サーバーURLに http://127.0.0.1:1234/v1 を指定してください。</p>
         <p class="hint">ロールルーティングはサーバーURL（この画面、または環境変数 LOCAL_LLM_BASE_URL）がある場合に有効です。調査中のページ抽出・章の合成には使いません。委譲が有効なときは開始前に疎通確認を行い、調査フォームと実行パネルに割り当てを表示します。URLが外部サービスへ自動設定されることはありません。</p>
+        <!-- 画像を読むモデル (VLM): optional, local servers only. Both uses are
+             off by default and disabled while the model name is empty. The
+             bench uses test images the tool draws itself: no path input here -->
+        <div id="vlmBlock" style="margin-top:12px;padding-top:4px;border-top:1px solid var(--line)">
+          <div class="ghead"><label id="vlmLabel" for="set_vlm_model">画像を読むモデル（VLM、任意）</label><button type="button" class="info" data-info="vlm" aria-label="説明" aria-expanded="false" aria-controls="infoPop">i</button></div>
+          <input type="text" id="set_vlm_model" maxlength="100" autocomplete="off" spellcheck="false" placeholder="例: qwen2.5vl:7b（空欄=使わない）">
+          <label for="set_vlm_url">VLM のサーバーURL（空欄ならローカルLLMと同じ）</label>
+          <input type="text" id="set_vlm_url" autocomplete="off" spellcheck="false" placeholder="http://localhost:11434">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px">
+            <button type="button" class="secondary" id="vlmBenchBtn">画像認識の性能を測る</button>
+            <span id="vlmBenchStatus" class="hint" aria-live="polite" style="margin:0"></span>
+          </div>
+          <div id="vlmBenchResult" class="hint" style="margin-top:6px;white-space:pre-wrap"></div>
+          <label for="set_vlm_image_check">Web 画像の選別に使う</label>
+          <select id="set_vlm_image_check">
+            <option value="off">使わない</option>
+            <option value="auto">自動（性能が基準に届いたときだけ）</option>
+            <option value="on">使う</option>
+          </select>
+          <label for="set_vlm_chart_read">グラフの値の読み取り（推定）</label>
+          <select id="set_vlm_chart_read">
+            <option value="off">使わない</option>
+            <option value="auto">自動（性能が基準に届いたときだけ）</option>
+            <option value="on">使う</option>
+          </select>
+        </div>
       </div>
 
       <div class="prov-block">
@@ -1218,7 +1244,9 @@ catch (e) { document.body.dataset.uiMode = 'simple'; }
 
     <!-- skill: optional add-ons to the research, one checkbox each. The rows
          are rendered from SKILLS (renderSkills); today: imozuru (#imozuruBox
-         > #imozuru), in both modes, only with Web search and the built-in loop -->
+         > #imozuru), in both modes, only with Web search and the built-in loop;
+         insight (#insightBox > #insight), in both modes, the built-in loop
+         only and not 検証のみ -->
     <div id="skillGroup" style="margin-top:10px">
       <div class="ghead"><label id="skillLabel">skill</label></div>
       <div class="skill-list" id="skillList" role="group" aria-labelledby="skillLabel"></div>
@@ -1825,10 +1853,16 @@ const $ = (id) => document.getElementById(id);
 // in INFO, available = where it can run) and send its field where the form
 // is collected (collectParams / simpleParams).
 const IMOZURU_LIMITS = {rounds: 3, pages: 12, llmCalls: 5, llmCallsPerSection: 2};   // the defaults of the config
+// 考察 (skill insight): the config's defaults and saving's limits (report_scale.SAVING_INSIGHT_LIMITS)
+const INSIGHT_LIMITS = {lenses: 6, checks: 5, savingLenses: 3, savingChecks: 3};
 const SKILLS = [
   {id: 'imozuru', box: 'imozuruBox', label: 'imozuru', info: 'skill_imozuru',
    desc: 'リンク・引用・著者をたどって原文を保存し、根拠に加える',
    available: (source, engine, runMode) => imozuruAvailable(source, engine, runMode)},
+  {id: 'insight', box: 'insightBox', label: 'insight', info: 'skill_insight',
+   // (one line in both modes; the design's longer sentence wraps in the pro form)
+   desc: '数値を式で突き合わせ、別の視点の仮説を検索で確かめて「考察」の章を加える',
+   available: (source, engine, runMode) => insightAvailable(source, engine, runMode)},
 ];
 function renderSkills() {
   const list = $('skillList');
@@ -2062,6 +2096,12 @@ const SETTINGS_FIELDS = {
   set_engine_embedding: 'engine_embedding_model',
   set_searx_url: 'searx_url',
   set_engine_max_time: 'engine_max_time_seconds',
+  // 画像を読むモデル (VLM): sent only when a model is named and a use is on
+  // (vlmSettingsParams); never a path
+  set_vlm_model: 'vlm_model',
+  set_vlm_url: 'vlm_base_url',
+  set_vlm_image_check: 'vlm_image_check',
+  set_vlm_chart_read: 'vlm_chart_read',
 };
 
 // secrets: NEVER mixed into the non-secret settings object
@@ -2195,6 +2235,7 @@ function loadSettings() {
   // the simple mode's provider (not a request parameter of the pro form)
   if (['openai', 'anthropic', 'local'].includes(saved.simple_provider)) $('set_provider').value = saved.simple_provider;
   syncLangUI();
+  syncVlmFields();
   return saved;
 }
 
@@ -2255,8 +2296,34 @@ function settingsParams() {
   delete p.engine_python_open_deep_research;
   if (Object.keys(enginePython).length) p.engine_python = enginePython;
   delete p.engine_mocks;
+  vlmSettingsParams(p);
   return p;
 }
+
+// 画像を読むモデル (VLM): a run without a model, or with both uses
+// 使わない, sends none of these fields (the request and the history stay
+// as before); a use left at 使わない is not sent either
+const VLM_USE_FIELDS = {set_vlm_image_check: 'vlm_image_check', set_vlm_chart_read: 'vlm_chart_read'};
+const VLM_USES = ['off', 'auto', 'on'];
+function vlmSettingsParams(p) {
+  const uses = Object.values(VLM_USE_FIELDS);
+  const on = uses.filter(k => VLM_USES.includes(p[k]) && p[k] !== 'off');
+  if (!p.vlm_model || !on.length) {
+    ['vlm_model', 'vlm_base_url', ...uses].forEach(k => { delete p[k]; });
+    return p;
+  }
+  uses.forEach(k => { if (!on.includes(k)) delete p[k]; });
+  return p;
+}
+// the two uses cannot be chosen without a model
+function syncVlmFields() {
+  const none = !($('set_vlm_model').value || '').trim();
+  Object.keys(VLM_USE_FIELDS).forEach(id => {
+    $(id).disabled = none;
+    $(id).title = none ? '先に「画像を読むモデル（VLM）」の名前を入力してください' : '';
+  });
+}
+$('set_vlm_model').addEventListener('input', syncVlmFields);
 
 function engineSettingsPython() {
   const out = {};
@@ -2826,6 +2893,10 @@ function collectParams() {
   // (off = the parameter is not sent at all)
   if ($('imozuru').checked && imozuruAvailable(params.source_mode, params.research_engine, params.run_mode))
     params.imozuru = true;
+  // 考察 (skill insight): only where the box is shown (the built-in loop,
+  // not 検証のみ); off = not sent at all
+  if ($('insight').checked && insightAvailable(params.source_mode, params.research_engine, params.run_mode))
+    params.insight = true;
   // レポートの規模: the built-in research engine's (not sent for another engine)
   if (reportScaleAvailable(params.research_engine, params.run_mode))
     params.report_scale = radioValue('report_scale') || 'pro';
@@ -3551,6 +3622,8 @@ const ARTIFACT_LABELS = {
   session: 'セッション（再開用）', evidence_json: 'エビデンス (JSON)',
   evidence_csv: 'エビデンス (CSV)', report: 'レポート', final_body: '検証済み本文',
   verification_html: '検証レポート', figures: '図表',
+  // 考察 (skill insight): insight_<session>.json / insight_<session>.md
+  insight: '考察の記録（式・仮説・確認結果）', insight_log: '考察の作業ログ',
 };
 const STAGE_LABELS = {
   planning: '計画', research: '調査・収集', synthesis: '統合・評価',
@@ -3981,6 +4054,90 @@ function renderImozuru(s, outputDir) {
     <p class="hint">保存した原文は ${folder ? '<code>' + escapeHtml(folder.split(/[\\/]/).pop()) + '/sources/</code>' : '出力フォルダ'} にあります（取得した本文テキスト）。引用は保存したファイルと機械で照合済みです。</p>`;
 }
 
+// 考察 (skill insight): result.insight = the record's summary, or
+// {skipped: reason} when the pass did not run (the key exists only when on).
+// Built as DOM with textContent only; the record / log open through the
+// output-file route (the server only serves files under the output folder).
+const INSIGHT_STATUS = {complete: '完了', partial: '一部のみ', calc_only: '計算の層だけ',
+  empty: '載せる内容がありませんでした', failed: '失敗'};
+function renderInsight(s, outputDir) {
+  if (!s || typeof s !== 'object') return null;
+  const box = document.createElement('div');
+  box.id = 'insightResult';
+  const head = document.createElement('label');
+  head.style.marginTop = '10px'; head.textContent = '💡 skill insight（考察）';
+  box.append(head);
+  if (typeof s.skipped === 'string' && !s.status) {
+    const warn = document.createElement('div');
+    warn.className = 'warn-row';
+    const b = document.createElement('b'); b.textContent = '実行しませんでした:';
+    warn.append(b, ' ' + s.skipped);
+    box.append(warn);
+    return box;
+  }
+  const num = v => (v === null || v === undefined || v === '' || !isFinite(Number(v))) ? null : Number(v);
+  const count = v => Array.isArray(v) ? v.length : (num(v) || 0);
+  const h = (s.hypotheses && typeof s.hypotheses === 'object') ? s.hypotheses : {};
+  const a = count(h.supported), r = count(h.refuted), u = count(h.unconfirmed);
+  const k = num(h.selected) !== null ? num(h.selected) : a + r + u;
+  const grid = document.createElement('div');
+  grid.className = 'exec-summary'; grid.style.marginTop = '4px';
+  const item = (label, value, rest) => {
+    const span = document.createElement('span');
+    const b = document.createElement('b'); b.textContent = String(value);
+    span.append(label, b, rest || '');
+    grid.append(span);
+  };
+  const line = document.createElement('span');
+  line.style.gridColumn = '1/-1';
+  line.textContent = `考察: 計算 ${count(s.calcs)}件・仮説 ${k}件（裏づけあり ${a}・反証あり ${r}・未確認 ${u}）`;
+  grid.append(line);
+  if (s.status) item('状態: ', INSIGHT_STATUS[s.status] || String(s.status));
+  if (num(s.llm_calls) !== null) item('LLM 呼び出し: ', num(s.llm_calls), ' 回');
+  if (num(s.searches) !== null) item('検索: ', num(s.searches), ' 回');
+  if (num(s.fetches) !== null) item('ページ取得: ', num(s.fetches), ' 回');
+  if (num(s.chapter_chars) !== null) item('考察の章: ', num(s.chapter_chars).toLocaleString(), ' 字');
+  box.append(grid);
+  const skippedParts = Array.isArray(s.skipped) ? s.skipped : [];
+  if (skippedParts.length) {
+    const warn = document.createElement('div');
+    warn.className = 'warn-row';
+    const b = document.createElement('b'); b.textContent = '省いた処理:';
+    warn.append(b, ' ' + skippedParts.map(x => (x && typeof x === 'object')
+      ? [x.what, x.reason].filter(Boolean).join('（') + (x.reason ? '）' : '') : String(x)).join(' / '));
+    box.append(warn);
+  }
+  const dir = outputDir ? String(outputDir).replace(/[\\/]+$/, '') : '';
+  // a bare file name is under the run's output folder
+  const full = p => (!/[\\/]/.test(p) && dir) ? dir + '/' + p : p;
+  [[s.record, ARTIFACT_LABELS.insight], [s.log, ARTIFACT_LABELS.insight_log]].forEach(([p, label]) => {
+    if (!p || p === 'None' || p === 'null') return;
+    const path = full(String(p));
+    const row = document.createElement('div');
+    row.className = 'file-row';
+    const name = document.createElement('span');
+    name.className = 'fname'; name.textContent = label + '　';
+    const file = document.createElement('span');
+    file.style.color = 'var(--muted)'; file.style.fontWeight = '400';
+    file.textContent = path.split(/[\\/]/).pop();
+    name.append(file);
+    const actions = document.createElement('span');
+    actions.className = 'actions';
+    const open = document.createElement('a');
+    open.href = '/api/report-file?path=' + encodeURIComponent(path); open.target = '_blank'; open.textContent = '開く';
+    const save = document.createElement('a');
+    save.href = '/api/report-file?path=' + encodeURIComponent(path) + '&download=1'; save.textContent = '保存';
+    actions.append(open, save);
+    row.append(name, actions);
+    box.append(row);
+  });
+  const note = document.createElement('p');
+  note.className = 'hint';
+  note.textContent = '【仮説】は事実ではありません。「裏づけあり」は整合する記述が1件見つかったという意味です。';
+  box.append(note);
+  return box;
+}
+
 function renderEngineSummary(e) {
   if (!e || !e.id) return '';
   const m = e.metrics || {}, ing = e.ingest || {};
@@ -4049,6 +4206,7 @@ function showResults(result, jobId, pinned) {
     ${renderRevision(result.revision)}
     ${renderUrlSources(result.url_sources)}
     ${renderImozuru(result.imozuru, result.output_dir)}
+    ${result.insight && typeof result.insight === 'object' ? '<div id="insightSlot"></div>' : ''}
     ${renderScale(result.scale)}
     ${renderEngineSummary(result.engine)}
     ${renderTimings(result.timings)}
@@ -4057,6 +4215,8 @@ function showResults(result, jobId, pinned) {
     ${renderTokenUsage(result.token_usage)}
     <label style="margin-top:10px">💾 保存済みの成果物（実際に書き込まれたファイルのみ）</label>
     <div class="exec-summary" style="margin-top:4px">${savedRows.join('') || '<span>保存済みの成果物はありません</span>'}</div>`;
+  const insightSlot = $('insightSlot');
+  if (insightSlot) insightSlot.replaceWith(renderInsight(result.insight, result.output_dir));
   $('vSummary').innerHTML = renderVerificationSummary(result.verification_summary);
 
   // --- 本文（ライブスナップショットの最終本文。なければレポートファイル）
@@ -4507,6 +4667,11 @@ function imozuruAvailable(source, engine, runMode) {
   source = source || 'web';
   return source !== 'local' && source !== 'urls'
     && (engine || 'builtin') === 'builtin' && runMode !== 'verify_only';
+}
+// 考察 (skill insight) runs in the built-in research loop, in every source
+// mode (without Web search it checks against the collected material only)
+function insightAvailable(source, engine, runMode) {
+  return (engine || 'builtin') === 'builtin' && runMode !== 'verify_only';
 }
 function flagOn(v) { return v === true || v === "true" || v === 1 || v === "1"; }
 
@@ -5091,7 +5256,7 @@ function renderHistory(records) {
     const canReout = !!saved.session;
     return `<div class="hist-row" data-job="${escapeHtml(r.job_id)}">
       <div class="q">${escapeHtml(r.query || '(無題)')}</div>
-      <div class="meta">${HIST_STATE[r.state] || escapeHtml(r.state || '')} ・ ${fmtDate(r.started_at || r.created_at)} ・ ${fmtSec(r.elapsed_seconds)}${uiModeBadge(ps.auto_research ? 'auto' : ps.ui_mode)}${imozuruBadge(ps, res)}
+      <div class="meta">${HIST_STATE[r.state] || escapeHtml(r.state || '')} ・ ${fmtDate(r.started_at || r.created_at)} ・ ${fmtSec(r.elapsed_seconds)}${uiModeBadge(ps.auto_research ? 'auto' : ps.ui_mode)}${imozuruBadge(ps, res)}${insightBadge(ps, res)}
         ${ps.parent_job_id ? `<div style="margin-top:2px">↳ フィードバック再調査（元: ${escapeHtml((records.find(x => x.job_id === ps.parent_job_id) || {}).query || ps.parent_job_id)}${res.revision ? '・' + escapeHtml(res.revision.mode_label || res.revision.mode) : ''}）</div>` : ''}
         ${axes.verification ? '<div>' + statusBadges(axes, res) + '</div>' : ''}</div>
       ${historyParams(ps, res)}
@@ -5363,7 +5528,7 @@ const FORM_TEXT_IDS = ['requirements', 'language', 'output_format', 'iterations'
   'hard_max_body_chars', 'length_tolerance', 'provider', 'model', 'plan_review_mode',
   'temperature', 'max_tokens', 'max_results', 'target_pages', 'search_region',
   ...Object.keys(VERIFY_FIELDS)];
-const FORM_CHECK_IDS = ['url_crawl_depth', 'imozuru', 'cache_reuse', 'refresh_fetched', 'waf_mitigation', 'auto_figures',
+const FORM_CHECK_IDS = ['url_crawl_depth', 'imozuru', 'insight', 'cache_reuse', 'refresh_fetched', 'waf_mitigation', 'auto_figures',
   'v2_enable_polish', 'live_report_word', 'plan_review', 'verification_cache_enabled',
   'include_toc', 'include_citations', 'include_images'];
 const FORM_RADIOS = ['run_mode', 'research_engine', 'source_mode', 'deliverable', 'research_preset', 'crawl_mode', 'verification_profile',
@@ -5459,6 +5624,7 @@ function applyParamsToForm(params, query) {
   });
   if (p.plan_review_timeout !== undefined) $('plan_review_mode').value = Number(p.plan_review_timeout) > 0 ? 'auto60' : 'explicit';
   $('imozuru').checked = flagOn(p.imozuru);      // not recorded = the run did not use it
+  $('insight').checked = flagOn(p.insight);      // not recorded = the run did not use it
   chooseReportScale(p.report_scale || 'pro');   // not recorded = a pro run
   chooseFigureSettings(p.figure_first, p.figure_placement);   // not recorded = auto / inline
   if (Array.isArray(p.local_documents)) {
@@ -5558,6 +5724,7 @@ function simpleParams() {
     if (docs.length) p.local_documents = docs;
   }
   if ($('imozuru').checked && imozuruAvailable(source, 'builtin', 'research_verify')) p.imozuru = true;
+  if ($('insight').checked && insightAvailable(source, 'builtin', 'research_verify')) p.insight = true;
   // レポートの規模: sent only when chosen by hand (otherwise the server
   // uses the provider's recommended scale — the value the cards show)
   if (scaleChosen) p.report_scale = scaleChosen;
@@ -5618,6 +5785,10 @@ function renderSimpleSummary() {
   if ($('imozuru').checked && imozuruAvailable(source, 'builtin', 'research_verify')) {
     runItems.push(`skill ${b('imozuru')}`);
     detail.push(`skill imozuru: リンク・引用・著者をたどって原文を保存（最大 ${IMOZURU_LIMITS.rounds} 周・${IMOZURU_LIMITS.pages} ページ）`);
+  }
+  if ($('insight').checked && insightAvailable(source, 'builtin', 'research_verify')) {
+    runItems.push(`skill ${b('insight')}`);
+    detail.push(`skill insight: 数値の計算と別の視点の仮説で「考察」の章を加える（視点 最大 ${INSIGHT_LIMITS.lenses}・確認 最大 ${INSIGHT_LIMITS.checks}。saving は ${INSIGHT_LIMITS.savingLenses}・${INSIGHT_LIMITS.savingChecks}）`);
   }
   el.innerHTML = `<div class="simple-rec" title="${escapeHtml(detail.join('\n'))}">`
     + `<span>推奨設定（${kind === 'local' ? 'ローカルLLM' : 'クラウドAPI'}）: ${recItems.join('・')}</span>`
@@ -5689,6 +5860,12 @@ function imozuruBadge(ps, res) {
   const used = s && typeof s === 'object' ? !s.skipped : flagOn((ps || {}).imozuru);
   return used ? ' ・ <span class="mode-badge" title="skill imozuru（芋づる式）で原文をたどった調査">skill imozuru</span>' : '';
 }
+// 考察 (skill insight): the result's summary when there is one, else the request
+function insightBadge(ps, res) {
+  const s = (res || {}).insight;
+  const used = s && typeof s === 'object' ? !(typeof s.skipped === 'string' && !s.status) : flagOn((ps || {}).insight);
+  return used ? ' ・ <span class="mode-badge" title="skill insight（考察）で「考察」の章を加えた調査">skill insight</span>' : '';
+}
 
 // 条件を複製 in the simple mode: only what this mode shows
 function applyParamsToSimple(p, query) {
@@ -5700,6 +5877,7 @@ function applyParamsToSimple(p, query) {
     $('url_crawl_depth').checked = p.url_crawl_depth === true || Number(p.url_crawl_depth) > 0;
   if (Array.isArray(p.preferred_domains)) $('preferred_domains').value = p.preferred_domains.join(', ');
   $('imozuru').checked = flagOn(p.imozuru);      // not recorded = the run did not use it
+  $('insight').checked = flagOn(p.insight);      // not recorded = the run did not use it
   // a simple run records the scale it resolved to; only one the user
   // chose by hand is a choice — otherwise the cards follow the
   // recommendation of the provider again
@@ -5717,7 +5895,7 @@ function applyParamsToSimple(p, query) {
 let INITIAL_FORM = null;            // formSnapshot() when the page opened
 let proUndoSnapshot = null;
 // shared by both modes (the simple mode shows them): never reset
-const SHARED_FORM = {text: ['source_urls', 'preferred_domains', 'provider'], check: ['url_crawl_depth', 'imozuru'],
+const SHARED_FORM = {text: ['source_urls', 'preferred_domains', 'provider'], check: ['url_crawl_depth', 'imozuru', 'insight'],
   radio: ['source_mode', 'figure_placement']};
 
 // the pro values the switch replaces: the form, and the ⚙設定 → 機能 boxes
@@ -5899,6 +6077,90 @@ $('llmParallelTestBtn').addEventListener('click', async () => {
     out.textContent = 'テストできませんでした: ' + e.message;
   } finally {
     $('llmParallelTestBtn').disabled = false;
+  }
+});
+
+// 画像認識の性能を測る (VLM bench): POST /api/vlm-bench, then GET it until
+// the run is over. The server draws its own test images: no path is sent.
+// Every text from the server goes in as text.
+const VLM_BENCH_POLL_MS = 2000;
+const VLM_BENCH_MAX_POLLS = 1800;        // an hour: stop asking after that
+let vlmBenchToken = 0;
+function vlmGradeText(g) {
+  if (!g || typeof g !== 'object') return '';
+  const parts = [];
+  if (g.image_check) parts.push('Web 画像の選別: ' + (g.image_check === 'ok' ? '使える' : '使えない'));
+  if (g.chart_read) parts.push('グラフの読み取り: 評価 ' + String(g.chart_read));
+  return parts.join('・');
+}
+function vlmBenchTarget() {
+  return {model: ($('set_vlm_model').value || '').trim(),
+          url: ($('set_vlm_url').value || '').trim() || ($('set_local_url').value || '').trim()};
+}
+function vlmStatusUrl(t) {
+  const q = new URLSearchParams();
+  if (t.model) q.set('model', t.model);
+  if (t.url) q.set('base_url', t.url);
+  return '/api/vlm-bench' + (q.toString() ? '?' + q.toString() : '');
+}
+// the saved grade of the named model (when it was measured before)
+async function showVlmProfile() {
+  const t = vlmBenchTarget();
+  if (!t.model || $('vlmBenchBtn').disabled) return;
+  try {
+    const res = await fetch(vlmStatusUrl(t));
+    const d = await res.json();
+    if (!res.ok || vlmBenchTarget().model !== t.model || $('vlmBenchBtn').disabled) return;
+    const p = d.profile;
+    $('vlmBenchStatus').textContent = p && typeof p === 'object'
+      ? `前回の測定: ${vlmGradeText(p.grade) || '—'}${p.created ? '（' + String(p.created) + '）' : ''}`
+      : 'まだ測っていません。';
+  } catch (e) { /* the status line stays as it is */ }
+}
+$('set_vlm_model').addEventListener('change', showVlmProfile);
+$('settingsBtn').addEventListener('click', showVlmProfile);
+$('vlmBenchBtn').addEventListener('click', async () => {
+  const status = $('vlmBenchStatus'), out = $('vlmBenchResult');
+  const t = vlmBenchTarget();
+  out.textContent = '';
+  if (!t.model) { status.textContent = '画像を読むモデル（VLM）の名前を入力してください。'; return; }
+  const body = {vlm_model: t.model, set: 'full'};
+  if (t.url) body.vlm_base_url = t.url;
+  const backend = ($('set_local_backend').value || '').trim();
+  if (backend) body.local_backend = backend;
+  const key = ($('set_local_key').value || '').trim();
+  if (key) body.local_api_key = key;
+  const token = ++vlmBenchToken;
+  $('vlmBenchBtn').disabled = true;
+  status.textContent = '測定を始めています…';
+  try {
+    const res = await fetch('/api/vlm-bench', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body)});
+    const d = await res.json().catch(() => ({}));
+    if (res.status === 409) { status.textContent = 'ほかの測定が実行中です。終わってから、もう一度押してください。'; return; }
+    if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
+    for (let i = 0; i < VLM_BENCH_MAX_POLLS && token === vlmBenchToken; i++) {
+      await new Promise(r => setTimeout(r, VLM_BENCH_POLL_MS));
+      const r2 = await fetch(vlmStatusUrl(t));
+      const s = await r2.json().catch(() => ({}));
+      if (!r2.ok) throw new Error(s.error || `HTTP ${r2.status}`);
+      if (s.state === 'running') { status.textContent = `測定中…${s.progress ? '（' + String(s.progress) + '）' : ''}`; continue; }
+      const result = (s.result && typeof s.result === 'object') ? s.result : {};
+      if (s.state === 'error') {
+        status.textContent = '測定できませんでした' + (s.error ? ': ' + String(s.error) : '。');
+        if (result.summary) out.textContent = String(result.summary);
+        return;
+      }
+      // done (or idle: the run is over and only the saved profile is left)
+      const grade = vlmGradeText(result.grade) || vlmGradeText(s.profile && s.profile.grade);
+      status.textContent = '測定しました' + (grade ? ': ' + grade : '。');
+      if (result.summary) out.textContent = String(result.summary);
+      return;
+    }
+  } catch (e) {
+    status.textContent = '測定できませんでした: ' + e.message;
+  } finally {
+    if (token === vlmBenchToken) $('vlmBenchBtn').disabled = false;
   }
 });
 
@@ -6338,6 +6600,25 @@ const INFO = {
     `時間と LLM の呼び出しが増えます（既定の上限: ${IMOZURU_LIMITS.rounds} 周・${IMOZURU_LIMITS.pages} ページ・LLM は約 ${IMOZURU_LIMITS.llmCalls} 回＋章ごとに最大 ${IMOZURU_LIMITS.llmCallsPerSection} 回）。`,
     '使えない場合: Web を検索しない資料（Your files only / Listed URLs only）、外部の調査エンジン、検証のみ。このときは表示されず、送信もされません。',
     '公開されているスキル imozuru の考え方を、このツールの調査の流れに組み込んだものです。']},
+  skill_insight: {title: 'skill insight（考察）', lines: () => [
+    '本文とは別に「考察」の章を加えます。中身は3つの層に分け、行ごとに印を付けます。混ぜることはありません。【事実】出典のある数値・記述／【計算】このツールのプログラムが式で求めた値（年平均成長率・比率・1人あたり・出典どうしの食い違い・章どうしの緊張など）／【仮説】別の分野の視点からの見立て。',
+    `仮説は、経済（誘因と単価）・歴史（過去の似た転換）・工学（ボトルネック）・規制・競合・基準率の視点ごとに、LLM が台帳（本文ではなく、集めた数値と記述の一覧）を読んで立てます。上位の最大 ${INSIGHT_LIMITS.checks} 件だけを1回ずつ検索して確かめ、「裏づけあり」「反証あり」「未確認」を付けます。`,
+    '「裏づけあり」は、整合する記述が1件見つかったという意味で、証明ではありません。仮説は事実として扱わないでください。',
+    '限界: 仮説の質は使う LLM に左右されます。小さなローカルモデルでは平凡な仮説になりがちです。確認の仕組みは誤りを入れないためのもので、鋭さは保証しません。',
+    '計算は、単位・期間・範囲・通貨がそろう値どうしだけで行います。通貨の換算・物価の調整・補間はしません。数値の計算は、図表の自動生成で数値を抽出した実行だけです。',
+    `増えるもの: LLM 最大 ${INSIGHT_LIMITS.lenses + INSIGHT_LIMITS.checks} 回（saving は ${INSIGHT_LIMITS.savingLenses + INSIGHT_LIMITS.savingChecks} 回）、検索 最大 ${INSIGHT_LIMITS.checks} 回。saving で時間の目安に近いときは、仮説を省いて計算の層だけを載せます。`,
+    'Web を検索しない資料モードでは、集めた資料の中だけで確かめます。',
+    'この章は本文の事実確認の対象外で（計算は式の再計算、仮説は追加の検索で別に確かめます）、約3万字などの本文の長さにも数えません。',
+    'DeepThink（深掘り考察）は本文に推敲文を書き足す機能で、層の印がありません。考察の章とは別物です。',
+    '記録: insight_<セッション>.json（式・仮説・確認結果）と insight_<セッション>.md（作業ログ）。',
+    '使えない場合: 外部の調査エンジン、検証のみ。このときは表示されず、送信もされません。']},
+  vlm: {title: '画像を読むモデル（VLM）', lines: [
+    '画像を読めるモデル（VLM）を指定すると、性能を測ったうえで、Web 画像の選別とグラフの読み取りに使えます。既定はどちらも「使わない」です。ローカルのモデルだけに対応します。',
+    '「性能を測る」は、このツールがその場で作った試験用の画像（グラフ・表・図・ロゴ・バナー・数字）をモデルに読ませて採点します。外部の画像は使いません。',
+    '「自動」は、測った結果が基準に届いたモデルのときだけ使います。',
+    '画像から読み取った値は事実として扱いません。付録E に「画像からの推定」として載せ、本文・計算・考察には使いません。値は評価 A のモデルのときだけ載せます。',
+    'Web 画像の選別では、ロゴ・バナーなどと判定した画像を外すだけです。規則で外した画像を戻すことはありません（迷ったら貼らない）。',
+    'LLM と同じサーバーで動かすと、モデルの入れ替えで時間がかかることがあります。']},
   scale: {title: 'レポートの規模', lines: [
     'saving: 本文 約3万字。時間の目安（40 分）で調査を打ち切ります。調査は 1 章 1 回、章の執筆は LLM 1 回です。',
     'neutral: 本文 約3万字。時間では切りません。章ごとの根拠の枠に達するか、新しい根拠が出なくなるまで調べます。根拠が少ない章だけ、再調査を 1 回します。',
@@ -6409,7 +6690,7 @@ const infoPop = (() => {
   pop.setAttribute('role', 'tooltip');
   document.body.appendChild(pop);
   let owner = null, pinned = false, anchor = '', following = false;
-  const MARGIN = 8, GAP = 6;
+  const MARGIN = 8, GAP = 6, WIDE = 560;
   const buttonOf = (t) => (t && t.closest) ? t.closest('button.info') : null;
   function content(key) {
     const d = INFO[key];
@@ -6424,6 +6705,15 @@ const infoPop = (() => {
     const vw = document.documentElement.clientWidth, vh = document.documentElement.clientHeight;
     pop.style.maxWidth = Math.min(380, vw - 2 * MARGIN) + 'px';
     pop.style.maxHeight = (vh - 2 * MARGIN) + 'px';
+    // a long text that fits neither under nor over its button: wider first,
+    // then as tall as the larger side (the box scrolls), never over the button
+    const rb = owner.getBoundingClientRect();
+    // (whole pixels, one spare: the box's height is rounded, the button's place is not)
+    const room = Math.floor(Math.max(vh - MARGIN - rb.bottom - GAP, rb.top - GAP - MARGIN)) - 1;
+    if (pop.offsetHeight > room) {
+      pop.style.maxWidth = Math.min(WIDE, vw - 2 * MARGIN) + 'px';
+      if (pop.offsetHeight > room) pop.style.maxHeight = Math.max(room, 80) + 'px';
+    }
     const r = owner.getBoundingClientRect(), w = pop.offsetWidth, h = pop.offsetHeight;
     const left = Math.max(MARGIN, Math.min(r.left - 12, vw - w - MARGIN));
     let top = r.bottom + GAP;                                      // below; above when there is no room
@@ -6491,7 +6781,8 @@ const infoPop = (() => {
   document.addEventListener('pointerdown', (e) => {
     if (owner && !buttonOf(e.target) && !pop.contains(e.target)) close();
   }, true);
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && owner) close(); });
+  // (an Escape that closes a popover closes only that: the ⚙設定 dialog stays)
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && owner) { close(); e.preventDefault(); } });
   window.addEventListener('resize', place);
   document.addEventListener('scroll', place, true);
   return {open, close, place, current: () => owner};
@@ -6499,7 +6790,7 @@ const infoPop = (() => {
 
 // ==================== キーボード操作・フォーカス ====================
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && $('settingsModal').style.display !== 'none') {
+  if (e.key === 'Escape' && !e.defaultPrevented && $('settingsModal').style.display !== 'none') {
     $('settingsModal').style.display = 'none';
     $('settingsBtn').focus();
   }

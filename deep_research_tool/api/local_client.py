@@ -609,6 +609,60 @@ class LocalLLMClient(BaseLLMClient):
         messages = [Message(role=MessageRole.USER, content=prompt)]
         return self.chat(messages, system_prompt=system_prompt, **kwargs)
 
+    @staticmethod
+    def _image_mime(data: bytes) -> str:
+        """Media type of encoded image bytes (by signature; PNG otherwise)."""
+        if data[:3] == b"\xff\xd8\xff":
+            return "image/jpeg"
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return "image/webp"
+        if data[:6] in (b"GIF87a", b"GIF89a"):
+            return "image/gif"
+        return "image/png"
+
+    def generate_with_images(
+        self,
+        prompt: str,
+        images: List[bytes],
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.0,
+        max_tokens: int = 600,
+    ) -> LLMResponse:
+        """Ask an image-reading model (VLM) on the local server about images.
+
+        The images travel inside the user message, in the format of the
+        endpoint the client routes to:
+        - Ollama native /api/chat: ``{"role": "user", "content": prompt,
+          "images": [base64, ...]}``;
+        - OpenAI-compatible /chat/completions: ``content`` is a list of a
+          text part and ``image_url`` parts holding data URLs.
+        The request goes through ``_send_chat_request`` like any text
+        request, so usage recording, the LLM stage label, the concurrency
+        limiter, retries and the cancel check all apply. The payload's
+        top-level keys are those of a text request."""
+        import base64
+
+        if isinstance(images, (bytes, bytearray)):
+            images = [images]
+        blobs = [bytes(b) for b in (images or []) if isinstance(b, (bytes, bytearray)) and b]
+        if not blobs or len(blobs) != len(images):
+            raise ValueError("画像のデータがありません")
+        encoded = [(self._image_mime(b), base64.b64encode(b).decode("ascii")) for b in blobs]
+
+        api_messages: List[Dict[str, Any]] = []
+        if system_prompt:
+            api_messages.append({"role": "system", "content": system_prompt})
+        if self._use_openai_routing():
+            parts: List[Dict[str, Any]] = [{"type": "text", "text": prompt}]
+            parts.extend({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
+                         for mime, b64 in encoded)
+            api_messages.append({"role": "user", "content": parts})
+        else:
+            api_messages.append({"role": "user", "content": prompt,
+                                 "images": [b64 for _mime, b64 in encoded]})
+        return self._send_chat_request(api_messages, temperature=temperature,
+                                       max_tokens=max_tokens)
+
     _THINK_LEAD = re.compile(r"\A\s*<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
     @classmethod

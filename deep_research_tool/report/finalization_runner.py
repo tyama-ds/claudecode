@@ -34,7 +34,7 @@ import html as _html
 import re
 import threading
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .citations import CitationManager
 from .finalization import (
@@ -55,6 +55,36 @@ _FRESHNESS_MARKERS = re.compile(
     r"最新|直近|現時点|今年|本年|足元|現在の|一次情報|一次資料|"
     r"20\d{2}年(?:時点|現在)|latest|most recent|up[- ]to[- ]date|current",
     re.IGNORECASE)
+
+# Evidence.metadata["layer"] of the pages the insight hypothesis checks
+# register: cited by the claim-exempt insight chapter, never used to judge
+# or edit the body
+HYPOTHESIS_CHECK_LAYER = "hypothesis_check"
+
+# session_contents marker of the program-written layer chapters
+# ("insight" | "image_estimate"); the same string as insight.models.LAYER_MARKER
+_LAYER_MARKER = "layer_chapter"
+
+
+def is_body_evidence(ev: Any) -> bool:
+    """The default ``FinalizationRunner.body_evidence_filter``: True for
+    every evidence item except the hypothesis-check pages."""
+    meta = getattr(ev, "metadata", None)
+    if not isinstance(meta, dict):
+        return True
+    return meta.get("layer") != HYPOTHESIS_CHECK_LAYER
+
+
+def classify_new_evidence(url: str, text: str) -> Tuple[Optional[str], str, bool]:
+    """(published_date, source_type, is_primary) for a newly fetched page.
+
+    ``source_type`` is a ``SourceType`` (a str enum). Shared by the
+    finalization research rounds and the insight page registration."""
+    from ..evidence.locker import SourceType
+    from ..evidence.source_metadata import extract_source_metadata
+    meta = extract_source_metadata(url, text=text)
+    return (meta["published_date"], SourceType(meta["source_type"]),
+            meta["is_primary_source"])
 
 
 class FinalizationRunner:
@@ -178,6 +208,18 @@ class FinalizationRunner:
         # Sections verified WITHOUT the per-claim citation requirement
         # (executive summary — a digest of already-cited body claims)
         self.citation_exempt_sections: set = set()
+        # Program-written chapters that are not body text (the insight
+        # chapter, the image-estimate appendix). Their citations are
+        # registered and machine-validated, but they are never claim-
+        # extracted or judged, never counted in the body length, get no
+        # requirement, length target, edit, research evidence or
+        # limitations note.
+        self.claim_exempt_sections: set = set()
+        # Which locker evidence the body may be judged and edited with.
+        # The default hides the hypothesis-check pages (they still resolve
+        # for the exempt chapter's citations); None = every locker item.
+        self.body_evidence_filter: Optional[Callable[[Any], bool]] = \
+            is_body_evidence
         # figure first: the chapters explain their figures by number
         # (図N). When set, an edit of a text that names a figure is told
         # to keep those references and paragraphs (a figure whose
@@ -295,9 +337,50 @@ class FinalizationRunner:
         self._url_to_id[url] = eid
         return eid
 
+    def _body_evidence(self) -> List:
+        """The LIVE locker evidence the body is judged and edited with.
+
+        ``body_evidence_filter`` drops the hypothesis-check pages. Evidence
+        a body section itself registered always stays: should a hypothesis
+        page ever have been merged into a body source (content-hash dedup),
+        the body must still be able to verify its own citations."""
+        evidence = self.locker.get_all_evidence()
+        keep = self.body_evidence_filter
+        if keep is None:
+            return evidence
+        body_ids = None
+        result = []
+        for ev in evidence:
+            if keep(ev):
+                result.append(ev)
+                continue
+            if body_ids is None:
+                body_ids = {eid for sid in self.citation_mgr.sections()
+                            if sid not in self.claim_exempt_sections
+                            for eid in self.citation_mgr.evidence_ids(sid)}
+            if getattr(ev, "id", None) in body_ids:
+                result.append(ev)
+        return result
+
     # ------------------------------------------------------------------
     # registry / planner setup
     # ------------------------------------------------------------------
+
+    def _exempt_layer_chapters(self, chapters: Dict[str, str]) -> None:
+        """Program-written layer chapters carried in the session (the
+        insight chapter, the image-estimate appendix: entries marked with
+        ``layer_chapter``) are render-only and claim-exempt whoever runs
+        the loop (a live run, verify-only, the ``report`` command); the
+        image estimates also carry no citations. No marked entry: no-op."""
+        for sid in chapters:
+            sdata = self.session_contents.get(sid)
+            layer = sdata.get(_LAYER_MARKER) if isinstance(sdata, dict) else None
+            if not layer:
+                continue
+            self.render_only_sections.add(sid)
+            self.claim_exempt_sections.add(sid)
+            if layer == "image_estimate":
+                self.citation_exempt_sections.add(sid)
 
     def _register_sections(self, chapters: Dict[str, str]) -> None:
         for sid in chapters:
@@ -308,7 +391,10 @@ class FinalizationRunner:
                 urls = [u for u in (sdata.get("sources") or []) if u]
             ids = [self._eid_for_url(u) for u in urls]
             self.citation_mgr.register_section(sid, ids)
-            self.section_evidence[sid] = list(extracted)
+            # a claim-exempt chapter cites its sources (registered above)
+            # but has no section evidence: nothing to plan, edit or judge
+            self.section_evidence[sid] = ([] if sid in self.claim_exempt_sections
+                                          else list(extracted))
 
     def _plan_lengths(self) -> None:
         plan_sections = []
@@ -322,15 +408,18 @@ class FinalizationRunner:
                 plan_sections = []
         if not plan_sections:
             plan_sections = [{"section": sid, "title": ""}
-                             for sid in self.section_evidence]
+                             for sid in self.section_evidence
+                             if sid not in self.claim_exempt_sections]
         self.planner.initial_allocation(plan_sections)
         self._recalc_units()
         # shift budget from low- to high-importance sections
         self.planner.rebalance()
 
     def _recalc_units(self) -> None:
+        # claim-exempt chapters are outside the body length plan
         units = {sid: self.planner.extract_units(sid, evs)
-                 for sid, evs in self.section_evidence.items()}
+                 for sid, evs in self.section_evidence.items()
+                 if sid not in self.claim_exempt_sections}
         if units:
             self.planner.recalc_after_research(units)
 
@@ -404,6 +493,7 @@ class FinalizationRunner:
             # verification slice; live counters move the bar from there
             self.progress_callback("Verifying final report body...", 0)
 
+        self._exempt_layer_chapters(chapters)
         self._register_sections(chapters)
         self._plan_lengths()
         critical_questions = self._critical_questions()
@@ -483,9 +573,10 @@ class FinalizationRunner:
                 return last_verify["verdict"]
 
             # LIVE evidence on every pass — never a loop-start snapshot
+            # (the body's evidence: hypothesis-check pages are hidden)
             verdict = self.claim_verifier.verify_report(
                 chapters=body,
-                evidence_list=self.locker.get_all_evidence(),
+                evidence_list=self._body_evidence(),
                 citation_manager=self.citation_mgr,
                 critical_questions=critical_questions,
                 length_plans=self.planner.plans,
@@ -494,6 +585,7 @@ class FinalizationRunner:
                     "exclude_references_from_count", True),
                 primary_freshness_required=freshness_required,
                 citation_exempt_sections=self.citation_exempt_sections,
+                claim_exempt_sections=self.claim_exempt_sections,
             )
             last_verify["fingerprint"] = fp
             last_verify["verdict"] = verdict
@@ -518,7 +610,11 @@ class FinalizationRunner:
             max_length_passes=(
                 2 if self.verification_settings.max_final_revision_rounds > 0
                 else 1),
-            limitations_skip_sections=self.render_only_sections,
+            # the note never lands in a render-only or claim-exempt chapter
+            limitations_skip_sections=(self.render_only_sections
+                                       | self.claim_exempt_sections),
+            # claim-exempt chapters are outside the body length
+            uncounted_sections=self.claim_exempt_sections,
             hedge_fn=lambda sid, issues: self._edit_section(
                 sid, issues, current, mode="hedge"),
             validate_citations_fn=self.citation_mgr.validate,
@@ -821,11 +917,7 @@ class FinalizationRunner:
 
     def _classify_new_evidence(self, url: str, text: str):
         """(published_date, source_type, is_primary) for researched pages."""
-        from ..evidence.locker import SourceType
-        from ..evidence.source_metadata import extract_source_metadata
-        meta = extract_source_metadata(url, text=text)
-        return (meta["published_date"], SourceType(meta["source_type"]),
-                meta["is_primary_source"])
+        return classify_new_evidence(url, text)
 
     def _is_duplicate_content(self, text: str) -> bool:
         """Reposts (URL-different copies) never count as new sources."""
@@ -892,6 +984,10 @@ class FinalizationRunner:
         """
         from ..evidence.locker import EvidenceType
 
+        if self.claim_exempt_sections:
+            # a claim-exempt chapter never receives research evidence
+            target_sections = [s for s in target_sections
+                               if s not in self.claim_exempt_sections]
         if not self.budget.is_novel_url(url):
             return None
         if page is False:              # prefetched and failed
@@ -965,7 +1061,8 @@ class FinalizationRunner:
         changed_sections: List[str] = []
         per_issue_sections: Dict[str, List] = {}
         for issue in issues:
-            if issue.section_id:
+            if issue.section_id and \
+                    issue.section_id not in self.claim_exempt_sections:
                 per_issue_sections.setdefault(
                     issue.section_id, []).append(issue)
 
@@ -978,7 +1075,8 @@ class FinalizationRunner:
             for r in results[:2]:
                 url = getattr(r, "url", "")
                 target_sections = list(per_issue_sections.keys()) or \
-                    list(self.section_evidence.keys())[:1]
+                    [sid for sid in self.section_evidence
+                     if sid not in self.claim_exempt_sections][:1]
                 if self._fetch_and_register(url, q, target_sections,
                                             changed_sections) is not None:
                     new_sources += 1
@@ -1274,6 +1372,8 @@ class FinalizationRunner:
                 primary_source_required=fresh,
                 expected_evidence_type="primary" if fresh else ""))
         for sid in chapters:
+            if sid in self.claim_exempt_sections:
+                continue        # no body claims to support: no REQ-S
             text = (f"セクション{sid}の事実主張がエビデンスに支持されている"
                     if self.language == "ja" else
                     f"every factual claim in section {sid} is "
@@ -1754,15 +1854,19 @@ class FinalizationRunner:
         target, or None when no target applies / the section is
         render-only. The target splits the report's quota over the
         editable sections in proportion to their current size, after the
-        render-only chapters (which cannot shrink) take their part."""
+        render-only chapters (which cannot shrink) take their part.
+        Claim-exempt chapters are outside the body length: they take no
+        part of the quota and get no target."""
         quota = self.planner.fixed_quota()
         if not quota:
             hard_max = self._rp("hard_max_body_chars")
             quota = int(hard_max * 0.95) if hard_max else None
-        if not quota or sid in self.render_only_sections:
+        if not quota or sid in self.render_only_sections \
+                or sid in self.claim_exempt_sections:
             return None
         from .finalization import count_body_chars
-        sizes = {k: count_body_chars(v or "") for k, v in current.items()}
+        sizes = {k: count_body_chars(v or "") for k, v in current.items()
+                 if k not in self.claim_exempt_sections}
         fixed = sum(n for k, n in sizes.items() if k in self.render_only_sections)
         editable = {k: n for k, n in sizes.items()
                     if k not in self.render_only_sections}
@@ -1790,9 +1894,11 @@ class FinalizationRunner:
         patch is unusable. The controller machine-validates citations
         before accepting any result.
         """
-        if sid in self.render_only_sections:
+        if sid in self.render_only_sections or sid in self.claim_exempt_sections:
             # render-only section (figure semantics): verified, but its
-            # text always mirrors the frozen source — never LLM-edited
+            # text always mirrors the frozen source — never LLM-edited.
+            # A claim-exempt chapter (insight) is program-written: the
+            # same rule holds even when it is not flagged render-only
             return None
 
         text = current.get(sid, "")
@@ -1942,6 +2048,35 @@ class FinalizationRunner:
     # verification report (deterministic HTML)
     # ------------------------------------------------------------------
 
+    def _claim_exempt_note(self, order: Optional[List[str]] = None) -> str:
+        """The verification page's line naming the claim-exempt chapters
+        ("" when there are none). ``order``: chapter keys in report order."""
+        if not self.claim_exempt_sections:
+            return ""
+        ja = self.language == "ja"
+        keys = [k for k in (order or []) if k in self.claim_exempt_sections]
+        keys += sorted((k for k in self.claim_exempt_sections if k not in keys), key=str)
+        parts = []
+        for key in keys:
+            layer = (self.session_contents.get(key) or {}).get(_LAYER_MARKER)
+            if layer == "insight":
+                what = ("考察: 【計算】は式の再計算、【仮説】は追加の検索で別に確認" if ja else
+                        "Analysis: 【Calculation】 lines are re-computed from their formulas, "
+                        "【Hypothesis】 lines are checked separately by additional searches")
+            elif layer == "image_estimate" or str(key).startswith(("付録E", "Appendix E")):
+                what = "画像からの推定" if ja else "values estimated from images"
+            else:
+                what = ""
+            if what:
+                parts.append(f"{key}（{what}）" if ja else f"{key} ({what})")
+            else:
+                parts.append(str(key))
+        if ja:
+            return ("検証の対象外の章: " + "、".join(parts)
+                    + "。本文の事実確認には含めません。")
+        return ("Chapters outside verification: " + ", ".join(parts)
+                + ". They are not part of the body fact-check.")
+
     def _write_html(self, verdict, outcome, path) -> None:
         m = verdict.metrics
         rows = "".join(
@@ -1958,6 +2093,10 @@ class FinalizationRunner:
             for h in outcome.get("history", []))
         errors = "".join(
             f"<li>{_html.escape(e)}</li>" for e in m.extraction_errors)
+        note = self._claim_exempt_note(list(outcome.get("chapters") or {}))
+        # (no line at all without claim-exempt chapters: the page of a run
+        # without them is unchanged)
+        exempt_html = f"<p>{_html.escape(note)}</p>\n" if note else ""
         doc = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
 <title>Final Verification</title>
 <style>body{{font-family:sans-serif;margin:2em}}table{{border-collapse:collapse}}
@@ -1977,7 +2116,7 @@ td,th{{border:1px solid #ccc;padding:4px 8px;font-size:13px}}</style></head><bod
 <li>body chars: {m.actual_body_chars}
  (recommended {m.recommended_min_chars}–{m.recommended_max_chars})</li>
 </ul>
-<h2>判定履歴</h2><ol>{history}</ol>
+{exempt_html}<h2>判定履歴</h2><ol>{history}</ol>
 <h2>抽出エラー ({len(m.extraction_errors)})</h2><ul>{errors}</ul>
 <h2>Issues ({len(verdict.issues)})</h2>
 <table><tr><th>section</th><th>claim</th><th>type</th><th>severity</th>

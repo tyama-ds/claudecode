@@ -520,6 +520,115 @@ def inherit_figure_first(config, parent_run_config: Optional[Dict[str, Any]],
     return changed
 
 
+_INSIGHT_LIMIT_KEYS = ("insight_max_lenses", "insight_max_checks", "insight_max_seconds")
+
+
+def _recorded_on(value) -> bool:
+    """A recorded switch: True / "on" / "true" / 1 = on, anything else off."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value == 1
+    return str(value or "").strip().lower() in ("on", "true", "1", "yes")
+
+
+def inherit_insight(config, parent_run_config: Optional[Dict[str, Any]],
+                    mode: str = "add") -> bool:
+    """Give a run that works on an existing report the 考察 (skill insight)
+    choice that report records.
+
+    Every mode except "full" (a resumed run, a verify-only run, add /
+    revise): the record decides — ``insight`` present and on = on with its
+    recorded limits (a limit that is missing or out of range keeps the
+    current value); absent = off. A revision writes its own request's
+    choice into the record first (``set_insight_record``), so the resumed
+    re-research follows that request. "full": the current settings stay.
+    Returns True when the config was changed."""
+    rc = getattr(config, "research", None)
+    if rc is None or mode == "full":
+        return False
+    from .config import INSIGHT_BOUNDS
+    snapshot = parent_run_config or {}
+    on = _recorded_on(snapshot.get("insight"))
+    changed = bool(getattr(rc, "insight", False)) != on
+    rc.insight = on
+    if on:
+        for name in _INSIGHT_LIMIT_KEYS:
+            value = snapshot.get(name)
+            _default, low, high, _what = INSIGHT_BOUNDS[name]
+            if isinstance(value, int) and not isinstance(value, bool) and low <= value <= high \
+                    and getattr(rc, name, None) != value:
+                setattr(rc, name, value)
+                changed = True
+    return changed
+
+
+def inherit_vlm(config, parent_run_config: Optional[Dict[str, Any]],
+                mode: str = "add") -> bool:
+    """Give a run that works on an existing report the image-model (VLM)
+    uses that report records (``run_config["vlm"]`` = {"model",
+    "image_check", "chart_read", "max_images"}, present only when a use
+    was on).
+
+    Every mode except "full": the record decides — present = its model,
+    modes and cap (the server URL stays this run's connection); absent =
+    both uses off (the model name is left as it is: without a use it does
+    nothing). "full": the current settings stay.
+    Returns True when the config was changed."""
+    api, rp = getattr(config, "api", None), getattr(config, "report", None)
+    if rp is None or mode == "full":
+        return False
+    from .config import (VLM_MAX_IMAGES_BOUNDS, normalize_vlm_mode,
+                         normalize_vlm_model)
+    recorded = (parent_run_config or {}).get("vlm")
+    wanted: Dict[str, Any] = {"vlm_image_check": "off", "vlm_chart_read": "off"}
+    model = None
+    if isinstance(recorded, dict):
+        for key, name in (("image_check", "vlm_image_check"), ("chart_read", "vlm_chart_read")):
+            try:
+                wanted[name] = normalize_vlm_mode(recorded.get(key), name)
+            except ValueError:
+                wanted[name] = "off"
+        low, high = VLM_MAX_IMAGES_BOUNDS
+        cap = recorded.get("max_images")
+        if isinstance(cap, int) and not isinstance(cap, bool) and low <= cap <= high:
+            wanted["vlm_max_images"] = cap
+        try:
+            model = normalize_vlm_model(recorded.get("model")) or None
+        except ValueError:
+            model = None
+        if model is None:
+            # a record without a usable model cannot turn a use on
+            wanted["vlm_image_check"] = wanted["vlm_chart_read"] = "off"
+    changed = False
+    for name, value in wanted.items():
+        if getattr(rp, name, None) != value:
+            setattr(rp, name, value)
+            changed = True
+    if model is not None and api is not None and getattr(api, "vlm_model", "") != model:
+        api.vlm_model = model
+        changed = True
+    return changed
+
+
+def set_insight_record(run_config: Dict[str, Any], config) -> None:
+    """Write this config's 考察 (skill insight) choice into ``run_config``
+    (in place): on = ``insight`` True plus its limits; off = those keys
+    removed — the same shape ``main._run_config_snapshot`` records. A
+    revision calls it so that the resumed re-research follows the
+    request's choice (``inherit_insight`` reads it back)."""
+    if run_config is None:
+        return
+    rc = getattr(config, "research", None)
+    if rc is not None and bool(getattr(rc, "insight", False)):
+        run_config["insight"] = True
+        for name in _INSIGHT_LIMIT_KEYS:
+            run_config[name] = int(getattr(rc, name))
+    else:
+        for name in ("insight",) + _INSIGHT_LIMIT_KEYS:
+            run_config.pop(name, None)
+
+
 def parent_figure_plan(parent_session_path, parent: ResearchSession,
                        kept_sections: Sequence[str]) -> Optional[Dict[str, Any]]:
     """What a revision (add / revise) takes over from its parent's figure
