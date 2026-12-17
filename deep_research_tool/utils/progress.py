@@ -26,6 +26,7 @@ STAGE_LABELS = {
     "evidence_review": "根拠の見直し",
     "fermi": "フェルミ推定",
     "figures": "図表生成",
+    "insight": "考察",
     "writing": "レポート生成",
     "verification": "検証",
     "rendering": "出力",
@@ -36,7 +37,7 @@ STAGE_LABELS = {
 # (計画 / 調査・収集 / 統合・評価 / レポート生成)
 STAGE_STEP = {
     "plan": 0, "research": 1,
-    "deep_think": 2, "evidence_review": 2, "fermi": 2, "figures": 2,
+    "deep_think": 2, "evidence_review": 2, "fermi": 2, "figures": 2, "insight": 2,
     "writing": 3, "verification": 3, "rendering": 3, "done": 3,
 }
 
@@ -81,6 +82,11 @@ class ProgressPlan:
             stages.append(("fermi", 3.0))
         if getattr(rep, "auto_figures", False):
             stages.append(("figures", 4.0))
+        research = getattr(config, "research", None)
+        if getattr(research, "insight", False) and \
+                str(getattr(research, "research_engine", "builtin") or "builtin") == "builtin":
+            # skill insight (考察): only when on and run by the built-in loop
+            stages.append(("insight", 3.0))
         verify = bool(getattr(config, "enable_verification", False))
         if v1:
             if verify:

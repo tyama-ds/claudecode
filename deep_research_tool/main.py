@@ -948,6 +948,21 @@ class DeepResearchTool:
                 **({"figure_first": "on",
                     "figure_placement": _figure_placement(c)}
                    if resolve_figure_first(c) else {}),
+                # 考察 (skill insight): recorded only when on (an off run's
+                # snapshot is unchanged); resume / verify-only follow it
+                **({"insight": True,
+                    "insight_max_lenses": c.research.insight_max_lenses,
+                    "insight_max_checks": c.research.insight_max_checks,
+                    "insight_max_seconds": c.research.insight_max_seconds}
+                   if getattr(c.research, "insight", False) else {}),
+                # image-reading model: recorded only when a use is on
+                **({"vlm": {"model": c.api.vlm_model,
+                            "image_check": c.report.vlm_image_check,
+                            "chart_read": c.report.vlm_chart_read,
+                            "max_images": c.report.vlm_max_images}}
+                   if getattr(c.api, "vlm_model", "") and
+                   (getattr(c.report, "vlm_image_check", "off") != "off" or
+                    getattr(c.report, "vlm_chart_read", "off") != "off") else {}),
             }
         except Exception:
             return {}
@@ -1201,6 +1216,11 @@ class DeepResearchTool:
             session.run_config["figure_parent"] = {"session_path": str(parent_path.resolve()),
                                                    "kept": list(kept_ids)}
         inherit_figure_first(self.config, session.run_config, mode)
+        # 考察 (skill insight): this request's choice, not the parent's — the
+        # resumed re-research reads it back (the old chapter is never carried:
+        # only plan chapters are copied)
+        from .revision import set_insight_record
+        set_insight_record(session.run_config, self.config)
         # never inherit an earlier revision's material list
         session.run_config.pop("external_reports", None)
         if materials:
@@ -1595,6 +1615,9 @@ class DeepResearchTool:
                 text = "計画した図表を作成し、本文の「図N」と結び付けています"
             else:
                 text = "数値データから図表を生成しています"
+        elif stage == "insight":
+            # 考察: the pass reports its step (lenses / checks done)
+            text = getattr(self, "activity_note", "") or "台帳の数値を計算で突き合わせています"
         elif stage == "writing":
             total = None
             try:
@@ -1821,6 +1844,14 @@ class DeepResearchTool:
         # bar reaches 100 only when the run is complete. `raw_progress`
         # receives overall values; `progress_callback` below takes
         # stage-relative ones (None = a note, negative = error marker).
+        # A resumed run (also a revision's re-research) follows the 考察
+        # (skill insight) and image-model choices its session records —
+        # decided before the progress plan, which gives insight a slice
+        recorded = self._recorded_run_config(resume_from) if resume_from else None
+        if recorded is not None:
+            from .revision import inherit_insight, inherit_vlm
+            inherit_insight(self.config, recorded, "add")
+            inherit_vlm(self.config, recorded, "add")
         from .utils.progress import ProgressPlan
         self.progress_plan = ProgressPlan.for_config(self.config)
         self.activity_note = ""
@@ -1846,7 +1877,6 @@ class DeepResearchTool:
         # stopped instead of starting a fresh time budget.
         carried_minutes = 0.0
         if resume_from:
-            recorded = self._recorded_run_config(resume_from)
             if recorded is not None:
                 from .revision import inherit_figure_first, inherit_report_scale
                 inherit_report_scale(self.config, recorded, "add")
@@ -1907,6 +1937,9 @@ class DeepResearchTool:
             self.search_client.cancel_check = _cancel_checkpoint
         except Exception:
             pass
+        # image model (VLM): made on first need, once per run (and wired
+        # like the clients above); nothing when both uses are off
+        self._vlm_reset()
 
         # --- delegated local LLM (ロールルーティング / 工程別=ローカル) ---
         # announce it in the progress log and check the server ONCE now,
@@ -2114,6 +2147,10 @@ class DeepResearchTool:
         research_search = getattr(self.researcher, "search", None)
         if research_search is not None:
             self.search_client = research_search
+        # a resumed session may still hold the 考察 / 付録E chapter of the
+        # interrupted run: never seen by DeepThink, Fermi or the figures —
+        # it is rebuilt from its record (no-op when nothing is marked)
+        self._drop_layer_chapters(session)
         # figure first: ledger on disk, a reloaded plan bound to the session
         self._figure_first_after_research(session, evidence_locker)
 
@@ -2331,6 +2368,9 @@ class DeepResearchTool:
         v2_tables: list = []
         if self.config.report.auto_figures:
             self.progress_plan.enter("figures")
+            # image model: made here too when the figures are restored (a
+            # resume makes no VLM call; 付録E is rebuilt from the figures)
+            self._vision_use()
             figures_dir = Path(self.config.report.output_dir) / "reports" / "figures"
             collection_path = figures_dir / "figures_tables.json"
             figures_artifact = self.run_state.artifact("figures") if self.run_state else None
@@ -2371,6 +2411,24 @@ class DeepResearchTool:
                 else:
                     self._mark_stage("figures")
 
+        # --- 考察 (skill insight): calculations + other viewpoints ---------
+        # Between the figures and the writing: the ledger, the locker and
+        # the numbers exist; nothing is verified yet and the warnings
+        # appendix has not taken its snapshot. Off = nothing runs (no file,
+        # key, slice or result key).
+        insight_record = None
+        insight_key = None
+        self._insight_files = {}
+        self._insight_failed = ""
+        self._insight_reused = False
+        if self._insight_enabled():
+            self.progress_plan.enter("insight")
+            insight_record = self._run_insight_stage(
+                session, evidence_locker, query, progress_callback)
+        elif getattr(self.config.research, "insight", False):
+            self._insight_warn(ResearchWarnings.LOW,
+                               "外部の調査エンジンでは skill insight（考察）は実行しません")
+
         extras_flags = {}
         semantic_freeze_hash = None
         result = None      # V2/V3 GenerationResult (V1 writes from the session)
@@ -2390,6 +2448,9 @@ class DeepResearchTool:
             self._report_titles = [getattr(getattr(result, "context", None), "report_title", "") or ""]
             # figure first: the summary's key numbers / key figure open the report
             key_numbers_key = self._add_key_numbers_chapter(result, session, figure_collection)
+            # 考察: after the body chapters (render-only, claim-exempt)
+            insight_key = self._attach_insight_chapter(result, session, insight_record,
+                                                       evidence_locker)
 
             # Finalization loop: verify the final candidate body — with
             # Fermi / glossary / warnings / FIGURE SEMANTICS already IN
@@ -2415,7 +2476,11 @@ class DeepResearchTool:
                             progress_callback=progress_callback,
                             extra_chapters=extra_chapters,
                             render_only=[extras_flags.get("figures_key"), key_numbers_key],
-                            citation_exempt=[key_numbers_key],
+                            citation_exempt=[key_numbers_key]
+                            + self._layer_keys(extras_flags.get("vlm_key")),
+                            **({"claim_exempt": self._layer_keys(insight_key,
+                                                                 extras_flags.get("vlm_key"))}
+                               if insight_key or extras_flags.get("vlm_key") else {}),
                         )
                     if extras_flags.get("fermi"):
                         fermi_markdown = ""    # already in the verified body
@@ -2432,6 +2497,9 @@ class DeepResearchTool:
                 figure_collection = self._figure_first_reconcile(
                     {sid: ch.content for sid, ch in result.chapters.items()},
                     figure_collection, fig_generator)
+                # 付録E (image model's estimates): a chapter of its own
+                self._add_image_estimate_chapter(result, figure_collection)
+                self._insight_checkpoint(insight_key)
 
             # Warnings text for the DOCX: with a FROZEN body nothing is
             # appended after the freeze (the verified snapshot is already
@@ -2475,6 +2543,9 @@ class DeepResearchTool:
             self._report_titles = [getattr(getattr(result, "context", None), "report_title", "") or ""]
             # figure first: the summary's key numbers / key figure open the report
             key_numbers_key = self._add_key_numbers_chapter(result, session, figure_collection)
+            # 考察: after the body chapters (render-only, claim-exempt)
+            insight_key = self._attach_insight_chapter(result, session, insight_record,
+                                                       evidence_locker)
 
             # Finalization loop: verify the final candidate body — with
             # Fermi / glossary / warnings already IN it — act on
@@ -2503,7 +2574,11 @@ class DeepResearchTool:
                             progress_callback=progress_callback,
                             extra_chapters=extra_chapters,
                             render_only=[extras_flags.get("figures_key"), key_numbers_key],
-                            citation_exempt=[key_numbers_key],
+                            citation_exempt=[key_numbers_key]
+                            + self._layer_keys(extras_flags.get("vlm_key")),
+                            **({"claim_exempt": self._layer_keys(insight_key,
+                                                                 extras_flags.get("vlm_key"))}
+                               if insight_key or extras_flags.get("vlm_key") else {}),
                         )
                     if extras_flags.get("fermi"):
                         fermi_markdown = ""    # already in the verified body
@@ -2520,6 +2595,9 @@ class DeepResearchTool:
                 figure_collection = self._figure_first_reconcile(
                     {sid: ch.content for sid, ch in result.chapters.items()},
                     figure_collection, fig_generator)
+                # 付録E (image model's estimates): a chapter of its own
+                self._add_image_estimate_chapter(result, figure_collection)
+                self._insight_checkpoint(insight_key)
 
             # Generate final document as markdown
             self.progress_plan.enter("rendering")
@@ -2601,11 +2679,17 @@ class DeepResearchTool:
             # V1: common finalization on the session sections BEFORE the
             # deterministic render. The Fermi section joins the body
             # first so it is part of what gets verified (audit item 5).
+            # 考察: a session entry after the body chapters (the V1 renderer
+            # prints entries outside the plan in insertion order)
+            insight_key = self._attach_insight_chapter(None, session, insight_record,
+                                                       evidence_locker)
             finalized = False
             if self.config.enable_verification:
                 if fermi_markdown:
+                    # never appended to a layer chapter (考察 / 付録E)
                     v1_keys = [k for k in session.section_contents
-                               if not k.startswith("_")]
+                               if not k.startswith("_")
+                               and not self._is_layer_chapter(session.section_contents[k])]
                     if v1_keys:
                         last = v1_keys[-1]
                         prev = session.section_contents[last].get("content", "")
@@ -2618,6 +2702,9 @@ class DeepResearchTool:
                     verification_result = None
                     verification_html = self._restored_verification_html
                 else:
+                    # 付録E (image model's estimates): verified after 付録D
+                    # as a render-only, citation- and claim-exempt chapter
+                    vlm_appendix = self._image_estimate_appendix(figure_collection)
                     verification_result, verification_html = \
                         self.stage_timings.call("verification", self._run_finalization_v1,
                             session=session,
@@ -2626,6 +2713,7 @@ class DeepResearchTool:
                             requirements=requirements,
                             progress_callback=progress_callback,
                             figure_collection=figure_collection,
+                            **({"vlm_appendix": vlm_appendix[1]} if vlm_appendix else {}),
                         )
                     self._mark_verification_done(session, verification_html)
                 finalized = True
@@ -2651,6 +2739,10 @@ class DeepResearchTool:
                      for sid, sd in session.section_contents.items()
                      if not sid.startswith("_") and sd.get("content")},
                     figure_collection, fig_generator)
+                # 付録E: a marked session entry after 考察 (kept by a later
+                # verify-only / re-output; never cut by the length adjustment)
+                vlm_key = self._attach_image_estimate_entry(session, figure_collection)
+                self._insight_checkpoint(insight_key or vlm_key)
 
             # After finalization the body is FROZEN: the legacy length
             # adjustment must never rewrite a verified body, so the
@@ -2898,6 +2990,18 @@ class DeepResearchTool:
         figure_first_summary = self._figure_first_summary(session, figure_collection)
         if figure_first_summary is not None:
             performance["figure_first"] = figure_first_summary
+        # 考察 (skill insight): the keys exist only when it is on
+        insight_summary = self._insight_summary(insight_record)
+        if insight_summary is not None:
+            performance["insight"] = {
+                **insight_summary,
+                **({"seconds": ({} if insight_summary.get("reused")
+                                else dict((insight_record or {}).get("seconds") or {}))}
+                   if isinstance(insight_record, dict) else {})}
+        # image model (VLM): the key exists only when a use was active
+        vlm_summary = self._vlm_summary()
+        if figure_first_summary is not None or insight_summary is not None \
+                or vlm_summary is not None:
             try:
                 performance["llm_calls_by_stage"] = run_token_stats.stage_calls()
             except Exception:
@@ -2974,7 +3078,10 @@ class DeepResearchTool:
                 # figure first: the plan, the registry and the claims ledger
                 **({k: v for k, v in figure_first_summary.items()
                     if k in ("figure_plan", "figure_registry", "claims") and v}
-                   if figure_first_summary is not None else {})},
+                   if figure_first_summary is not None else {}),
+                # 考察: the record and the work log (only when written)
+                **{k: str(v) for k, v in (getattr(self, "_insight_files", None) or {}).items()
+                   if k in ("insight", "insight_log") and v}},
             "resume_plan": self._resume_plan_for_result(),
             # which engine did the research (None = the built-in loop) and
             # what it reported: version, elapsed, metrics, ingestion counts
@@ -3001,6 +3108,10 @@ class DeepResearchTool:
             # figure first: the key exists only when the run planned its figures
             **({"figure_first": figure_first_summary}
                if figure_first_summary is not None else {}),
+            # 考察 (skill insight): the key exists only when it is on
+            **({"insight": insight_summary} if insight_summary is not None else {}),
+            # image model (VLM): the key exists only when a use was active
+            **({"vlm": vlm_summary} if vlm_summary is not None else {}),
         }
 
     @staticmethod
@@ -3021,6 +3132,10 @@ class DeepResearchTool:
         "fermi": "フェルミ推定",
         "table_extraction": "表の抽出",
         "web_image_collection": "Web 画像の収集",
+        # 考察: only the hypotheses are dropped (the calculation layer stays)
+        "insight": "考察の仮説（別の視点）",
+        # image model (VLM): no further requests (the rule decisions stay)
+        "web_image_vlm": "画像モデル（VLM）による Web 画像の選別とグラフの読み取り",
     }
 
     def _scale_time_skip(self, stage: str) -> bool:
@@ -3075,6 +3190,391 @@ class DeepResearchTool:
             print(f"[Scale] budget file not written: {e}")
         return summary
 
+    # ------------------------------------------------------------------
+    # 考察 (skill insight): the calculation / other-viewpoint chapter
+    # ------------------------------------------------------------------
+    # what the result shows when the pass did not run although it is on
+    _INSIGHT_SKIPPED = {
+        "engine": "外部の調査エンジンでは実行しません",
+        "error": "エラーのため作れませんでした（要確認事項を参照）",
+    }
+
+    def _insight_enabled(self) -> bool:
+        """skill insight is on and the built-in research loop ran."""
+        rc = getattr(getattr(self, "config", None), "research", None)
+        return bool(getattr(rc, "insight", False)) and \
+            str(getattr(rc, "research_engine", "builtin") or "builtin") == "builtin"
+
+    @staticmethod
+    def _is_layer_chapter(sdata) -> bool:
+        """A session entry the program wrote as a layer chapter (考察 /
+        the image-estimate appendix): render-only, claim-exempt, not body."""
+        from .insight.models import LAYER_MARKER
+        return isinstance(sdata, dict) and bool(sdata.get(LAYER_MARKER))
+
+    @staticmethod
+    def _is_image_estimate_key(key) -> bool:
+        """The image-estimate appendix (付録E): V2 / V3 carry it without a
+        session entry, so it is known by its key."""
+        k = str(key or "")
+        return k.startswith("付録E") or k.startswith("Appendix E")
+
+    def _uncounted_layer_keys(self, session) -> set:
+        """Keys of the session's layer chapters (outside the body length)."""
+        contents = getattr(session, "section_contents", None) or {}
+        return {str(k) for k, sd in contents.items() if self._is_layer_chapter(sd)}
+
+    def _drop_layer_chapters(self, session) -> List[str]:
+        """Pop every section_contents entry carrying the layer marker (a
+        resumed session can still hold the interrupted run's chapter);
+        returns the keys. The chapter is rebuilt from its record."""
+        contents = getattr(session, "section_contents", None)
+        if not isinstance(contents, dict):
+            return []
+        keys = [sid for sid, sd in contents.items() if self._is_layer_chapter(sd)]
+        for sid in keys:
+            contents.pop(sid, None)
+        if keys:
+            print(f"[Insight] stale layer chapter(s) removed before the stages: {keys}")
+        return keys
+
+    def _insight_warn(self, severity: str, message: str) -> None:
+        """One report warning (付録C) of the insight pass, never twice."""
+        collector = ResearchWarnings.get_instance()
+        if any(w.get("source") == "Insight" and w.get("message") == message
+               for w in collector.to_dict_list()):
+            return
+        collector.add(severity, "Insight", message)
+
+    def _insight_forward_warnings(self, record) -> None:
+        """The record's own warnings join the report's: LOW, except an
+        error in the hypothesis step (MEDIUM)."""
+        from .insight.runner import WARNINGS
+        error_heads = {WARNINGS[lang]["error"].split("{error}")[0] for lang in WARNINGS}
+        for text in (record or {}).get("warnings") or []:
+            text = str(text or "").strip()
+            if not text:
+                continue
+            severity = (ResearchWarnings.MEDIUM if any(text.startswith(h) for h in error_heads)
+                        else ResearchWarnings.LOW)
+            self._insight_warn(severity, text)
+
+    def _insight_store(self, session=None, evidence_locker=None):
+        """(numbers, source) for the insight pass — the run's existing
+        extraction, NEVER a new one (``_numerical_store_for`` can start
+        one): the figure-first pass, the classic figure stage's cached
+        pass of this locker, or (a resumed run) the saved
+        numerical_data.json of the same query; else (None, "none")."""
+        planned = getattr(self, "_figure_first_numbers", None)
+        if planned not in (None, False):
+            return planned, "figure_first"
+        cached = getattr(self, "_numerical_store_cache", None)
+        if cached and cached[1] is not None:
+            key = cached[0]
+            if evidence_locker is None or (isinstance(key, tuple) and key
+                                           and key[0] == id(evidence_locker)):
+                return cached[1], "classic"
+        if getattr(self, "_resuming", False):
+            path = self._figures_dir() / "numerical_data.json"
+            if path.is_file():
+                try:
+                    store = NumericalDataStore.load_from_json(path)
+                    query = str(getattr(session, "query", "") or "")
+                    if query and str(store.research_topic or "") == query:
+                        return store, "file"
+                except Exception as e:
+                    print(f"[Insight] numerical data file unreadable: {e}")
+        return None, "none"
+
+    def _insight_plan_top_ids(self, session) -> List[str]:
+        try:
+            return [str(it.section) for it in session.research_plan.table_of_contents.items]
+        except Exception:
+            return [str(sid) for sid in (session.section_contents or {})
+                    if not str(sid).startswith("_") and "." not in str(sid)]
+
+    def _insight_inputs(self, session, evidence_locker, query, *, allow_llm: bool,
+                        deadline: float, llm_skip_reason: str = "", progress=None):
+        """InsightInputs of this run, collected with no LLM call."""
+        from .api.delegation import provider_name
+        from .chartkit.data_layer import DEFAULT_PRIMARY_DOMAINS, SourcePolicy
+        from .claims_ledger import build_ledger, statement_units
+        from .insight.chapter import insight_section_key
+        from .insight.lenses import small_context
+        from .insight.runner import InsightInputs
+        from .report.finalization_runner import classify_new_evidence
+        from .report_scale import insight_chapter_max_chars
+        rc, rp = self.config.research, self.config.report
+        language = rc.language
+        contents = session.section_contents or {}
+        body = {sid: sd for sid, sd in contents.items()
+                if not str(sid).startswith("_") and isinstance(sd, dict)
+                and not self._is_layer_chapter(sd)}
+        parts = {sid: sd.get("extracted_content") or [] for sid, sd in body.items()}
+        store, store_source = self._insight_store(session, evidence_locker)
+        ledger = getattr(self.researcher, "claims_ledger", None)
+        ledger_source = "figure_first"
+        if ledger is None:
+            ledger, ledger_source = build_ledger(parts, evidence_locker), "built"
+        summary = contents.get("_executive_summary") or {}
+        key_ids = [str(k.get("id")) for k in (summary.get("key_numbers") or [])
+                   if isinstance(k, dict) and k.get("id")]
+        scale = ScaleSettings.from_config(self.config).scale
+        eval_llm, writing_llm = self._finalization_llms()
+        lens_llm = writing_llm or self.llm_client
+        judge_llm = eval_llm or self.llm_client
+        lenses = int(rc.insight_max_lenses)
+        policy = SourcePolicy.for_style(
+            str(getattr(rp, "chart_style", "enhanced") or "enhanced"),
+            tuple(DEFAULT_PRIMARY_DOMAINS) + tuple(getattr(rp, "chart_primary_domains", None) or ()))
+        checkpoint = getattr(self.researcher, "_checkpoint", None)
+        return InsightInputs(
+            query=query, language=language,
+            key=insight_section_key(self._insight_plan_top_ids(session),
+                                    taken=set(contents) | {"0"}, language=language),
+            scale=scale, session_id=session.session_id,
+            store_points=list(store.data_points) if store is not None else None,
+            store_source=store_source, ledger=ledger, ledger_source=ledger_source,
+            units=statement_units(parts, evidence_locker), locker=evidence_locker,
+            policy=policy, body_texts={sid: str(sd.get("content") or "") for sid, sd in body.items()},
+            key_number_ids=key_ids,
+            limits={"lenses": lenses, "checks": int(rc.insight_max_checks),
+                    "seconds": int(rc.insight_max_seconds),
+                    "chapter_chars": insight_chapter_max_chars(scale, language)},
+            allow_llm=bool(allow_llm),
+            allow_search=bool(getattr(rc.source_mode, "uses_web_search", True)),
+            deadline=float(deadline), current_year=datetime.now().year,
+            lens_llm=lens_llm, judge_llm=judge_llm, search_client=self.search_client,
+            content_filter=getattr(self.researcher, "content_filter", None),
+            local_small_context=small_context(provider_name(lens_llm) == "local",
+                                              getattr(self.config.api, "local_num_ctx", None)),
+            workers=max(1, min(max(lenses, 1), self._parallel_cap())),
+            progress=progress,
+            cancel_check=getattr(self, "_cancel_checkpoint", None),
+            checkpoint=((lambda: checkpoint("insight", "insight check pages"))
+                        if callable(checkpoint) else None),
+            classify=classify_new_evidence,
+            llm_skip_reason=llm_skip_reason,
+        )
+
+    def _run_insight_stage(self, session, evidence_locker, query,
+                           progress_callback=None) -> Optional[Dict[str, Any]]:
+        """The insight pass (two steps: the program's calculations, then
+        hypotheses from other viewpoints checked by one search each).
+        Returns its record, or None when it failed (a MEDIUM warning;
+        the run goes on without the chapter). A cancel propagates."""
+        from .insight import record as insight_rec
+        from .insight.runner import run_insight_pass
+        from .report_scale import (INSIGHT_SAVING_END_FRACTION,
+                                   INSIGHT_SAVING_START_FRACTION)
+        if self.config.deep_think.enabled:
+            self._insight_warn(ResearchWarnings.LOW,
+                               "DeepThink の推敲文は本文に入り、層の印がありません（考察の章とは別物です）")
+        # resume: a completed pass is reloaded (no LLM, no search)
+        path = self._stage_json_path("insight")
+        if self._skip_stage("insight", progress_callback, require=str(path)):
+            rec = self._load_stage_json("insight")
+            if isinstance(rec, dict) and insight_rec.evidence_present(rec, evidence_locker):
+                self._insight_forward_warnings(rec)
+                # its calls and seconds are the earlier attempt's, not this run's
+                self._insight_reused = True
+                return rec
+            print("[Resume] insight: the saved record cites evidence that is gone; computed again")
+            state = getattr(self, "run_state", None)
+            if state is not None and "insight" in state.resumed_from:
+                state.resumed_from.remove("insight")
+        # gates: the hypotheses (LLM / search) only while time allows
+        allow_llm, skip_reason = True, ""
+        budget = getattr(self, "scale_budget", None)
+        if self._scale_time_skip("insight"):
+            allow_llm, skip_reason = False, "time_budget"
+        elif budget is not None and budget.settings.timed and \
+                budget.elapsed_minutes() > (INSIGHT_SAVING_START_FRACTION
+                                            * budget.settings.time_budget_minutes):
+            budget.skip_stage("insight_hypotheses")
+            self._insight_warn(ResearchWarnings.LOW,
+                               "時間の目安に近いため、考察の仮説を省き、計算の層だけを載せました。")
+            allow_llm, skip_reason = False, "start_gate"
+        now = time.time()
+        deadline = now + float(self.config.research.insight_max_seconds)
+        if budget is not None and budget.settings.timed:
+            left = (INSIGHT_SAVING_END_FRACTION * budget.settings.time_budget_minutes
+                    - budget.elapsed_minutes()) * 60.0
+            deadline = min(deadline, now + max(0.0, left))
+
+        def progress(text: str) -> None:
+            self.activity_note = str(text or "")
+            if progress_callback:
+                progress_callback(self.activity_note, None)
+
+        try:
+            inputs = self._insight_inputs(session, evidence_locker, query, allow_llm=allow_llm,
+                                          deadline=deadline, llm_skip_reason=skip_reason,
+                                          progress=progress)
+            rec = self.stage_timings.call("insight", run_insight_pass, inputs)
+        except RunCancelled:
+            raise
+        except Exception as e:  # noqa: BLE001 - the run goes on without the chapter
+            print(f"[Insight] the pass failed: {e}")
+            self._insight_failed = f"{type(e).__name__}: {str(e)[:160]}"
+            self._insight_warn(ResearchWarnings.MEDIUM,
+                               f"考察（skill insight）を作れなかったため、考察の章はありません: {self._insight_failed}")
+            return None
+        finally:
+            self.activity_note = ""
+        self._insight_forward_warnings(rec)
+        saved = self._save_stage_json("insight", rec)
+        if saved is not None:
+            self._mark_stage("insight", insight=saved)
+        return rec
+
+    def _insight_save(self, record) -> None:
+        """The record (rechecked, with its chapter block) and its work log
+        next to the other run files."""
+        from .insight import record as insight_rec
+        files: Dict[str, Any] = {}
+        saved = self._save_stage_json("insight", record)
+        if saved is not None:
+            files["insight"] = saved.resolve()
+        try:
+            sid = str(record.get("session_id") or "") or "run"
+            log = insight_rec.write_log(
+                Path(self.config.report.output_dir) / f"insight_{sid}.md", record)
+            files["insight_log"] = Path(log).resolve()
+        except Exception as e:
+            print(f"[Insight] work log not written: {e}")
+        self._insight_files = files
+
+    def _attach_insight_chapter(self, result, session, record,
+                                evidence_locker=None) -> Optional[str]:
+        """Re-check the record against the locker, render the chapter and
+        check its layers; put it into the session (V1, and the citations
+        of every version) and into ``result.chapters`` (V2 / V3). Returns
+        its key, or None when there is no chapter (nothing printable, a
+        failed layer check: warned)."""
+        if not isinstance(record, dict):
+            return None
+        from .insight import record as insight_rec
+        from .insight.chapter import (chapter_title, insight_section_key,
+                                      render_insight_chapter, validate_layers)
+        from .insight.models import LAYER_CHAPTER_INSIGHT, LAYER_MARKER
+        from .insight.runner import WARNINGS
+        from .report_scale import insight_chapter_max_chars
+        language = self.config.research.language
+        lang = "en" if language == "en" else "ja"
+        contents = session.section_contents
+        key = None
+        nothing = False
+        try:
+            dropped = insight_rec.recheck(record, evidence_locker)
+            note = insight_rec.recheck_note(dropped, language)
+            if note:
+                self._insight_warn(ResearchWarnings.LOW, note)
+            # the key: after the body chapters, never an existing one
+            taken = {str(k) for k, sd in contents.items() if not self._is_layer_chapter(sd)}
+            taken |= {str(k) for k in (getattr(result, "chapters", None) or {})} | {"0"}
+            if str(record.get("key") or "") in taken or not record.get("key"):
+                record["key"] = insight_section_key(self._insight_plan_top_ids(session),
+                                                    taken=taken, language=language)
+            scale = str(record.get("scale") or ScaleSettings.from_config(self.config).scale)
+            cap = int((record.get("limits") or {}).get("chapter_chars")
+                      or insight_chapter_max_chars(scale, lang))
+            md, sources = render_insight_chapter(
+                record, language=language, max_chars=cap,
+                model_name=str((record.get("model") or {}).get("lens") or ""))
+            if not md.strip():
+                nothing = True
+                self._insight_warn(ResearchWarnings.LOW, WARNINGS[lang]["empty"])
+            else:
+                problems = validate_layers(md, record, language)
+                if problems:
+                    self._insight_warn(ResearchWarnings.MEDIUM,
+                                       "考察の章の書式の確認に失敗したため、載せませんでした: "
+                                       + "; ".join(str(p) for p in problems[:3]))
+                    record.setdefault("chapter", {})["chars"] = 0
+                else:
+                    key = str(record["key"])
+        except RunCancelled:
+            raise
+        except Exception as e:  # noqa: BLE001 - the report goes on without it
+            print(f"[Insight] the chapter could not be attached: {e}")
+            self._insight_warn(ResearchWarnings.MEDIUM,
+                               f"考察の章を作れなかったため、載せませんでした: {type(e).__name__}: {str(e)[:160]}")
+            key = None
+        if key is None:
+            self._insight_not_attached(record, evidence_locker, empty=nothing)
+        if key is not None:
+            urls = [str(s.get("url")) for s in sources if isinstance(s, dict) and s.get("url")]
+            contents[key] = {"title": chapter_title(language), "content": md, "summary": "",
+                             "sources": urls, "extracted_content": [],
+                             LAYER_MARKER: LAYER_CHAPTER_INSIGHT}
+            if result is not None and getattr(result, "chapters", None) is not None:
+                chapter = self._make_extra_chapter(key, md)
+                chapter.citations = list(urls)
+                result.chapters[key] = chapter
+        self._insight_save(record)
+        return key
+
+    def _insight_not_attached(self, record, evidence_locker, *, empty: bool) -> None:
+        """No chapter: the record says so (no key, nothing printed; status
+        "empty" when nothing was printable, else "not_attached") and the
+        check pages the pass registered leave the locker (nothing cites
+        them)."""
+        from .insight.checker import drop_check_pages
+        chapter = record.setdefault("chapter", {})
+        record["key"] = None
+        chapter["chars"] = 0
+        chapter["printed"] = {"findings": [], "hypotheses": [], "calcs": []}
+        record["status"] = "empty" if empty else "not_attached"
+        try:
+            gone = drop_check_pages(evidence_locker)
+        except Exception as e:  # noqa: BLE001 - the report goes on
+            print(f"[Insight] check pages not removed: {e}")
+            gone = []
+        if gone:
+            checkpoint = getattr(getattr(self, "researcher", None), "_checkpoint", None)
+            if callable(checkpoint):
+                try:
+                    checkpoint("insight_not_attached", "insight check pages removed")
+                except Exception as e:
+                    print(f"[Insight] session checkpoint after removing check pages failed: {e}")
+
+    def _insight_checkpoint(self, insight_key) -> None:
+        """An unverified run: the session on disk gets the attached 考察
+        entry (a later verify-only / regenerate finds it there)."""
+        if not insight_key:
+            return
+        checkpoint = getattr(getattr(self, "researcher", None), "_checkpoint", None)
+        if callable(checkpoint):
+            try:
+                checkpoint("insight_attached", "insight chapter attached")
+            except Exception as e:
+                print(f"[Insight] session checkpoint after the chapter failed: {e}")
+
+    def _insight_summary(self, record) -> Optional[Dict[str, Any]]:
+        """``result["insight"]``: None when skill insight is off; the
+        record's summary (with the files' full paths); or
+        {"skipped": reason} when it is on but did not run."""
+        if not getattr(self.config.research, "insight", False):
+            return None
+        if not self._insight_enabled():
+            return {"skipped": self._INSIGHT_SKIPPED["engine"]}
+        if not isinstance(record, dict):
+            return {"skipped": self._INSIGHT_SKIPPED["error"]}
+        from .insight import record as insight_rec
+        files = getattr(self, "_insight_files", None) or {}
+        named = dict(record)
+        named["files"] = {"record": str(files.get("insight") or ""),
+                          "log": str(files.get("insight_log") or "")}
+        out = insight_rec.summary(named)
+        if getattr(self, "_insight_reused", False):
+            # reloaded on resume: this run made no insight call
+            out["reused"] = True
+            out["earlier_attempt"] = {k: out[k] for k in ("llm_calls", "searches", "fetches")}
+            out["earlier_attempt"]["seconds"] = dict(record.get("seconds") or {})
+            out.update({"llm_calls": 0, "searches": 0, "fetches": 0})
+        return out
+
 
     # ------------------------------------------------------------------
     # figure first (the figures are planned before the chapters are written)
@@ -3097,8 +3597,183 @@ class DeepResearchTool:
     def _figures_dir(self) -> Path:
         return Path(self.config.report.output_dir) / "reports" / "figures"
 
+    # ------------------------------------------------------------------
+    # image-reading model (VLM): the optional web-image veto and chart
+    # reading (付録E). Off by default; with both uses off nothing here runs
+    # (no import, no client, no file, no result key).
+    # ------------------------------------------------------------------
+    # the run's vision.use.VisionUse, made once on first need (None = off)
+    _vlm_use = None
+    _vlm_use_made = False
+
+    def _vlm_reset(self) -> None:
+        """A new run makes its own use (the request cap and the counters
+        are per run)."""
+        self._vlm_use = None
+        self._vlm_use_made = False
+
+    def _vlm_requested(self) -> bool:
+        """One of the two VLM uses is not "off" (the model and the saved
+        benchmark profile decide later whether it runs)."""
+        rp = getattr(getattr(self, "config", None), "report", None)
+        return any(str(getattr(rp, name, "off") or "off").strip().lower() != "off"
+                   for name in ("vlm_image_check", "vlm_chart_read"))
+
+    def _vision_use(self):
+        """The run's VisionUse, made once (thread-safe) and handed to every
+        figure generator of the run; None when both uses are off, no model
+        is set, the client cannot be built or the profile allows neither
+        use (make_vision_use adds the LOW warnings)."""
+        if self._vlm_use_made:
+            return self._vlm_use
+        lock = self.__dict__.setdefault("_vlm_lock", threading.Lock())
+        with lock:
+            if self._vlm_use_made:
+                return self._vlm_use
+            use = None
+            if self._vlm_requested():
+                try:
+                    from .vision.use import make_vision_use
+                    use = make_vision_use(self.config, should_stop=self._vlm_should_stop,
+                                          cache_dir=self._figures_dir())
+                except RunCancelled:
+                    raise
+                except Exception as e:  # noqa: BLE001 - the VLM is optional
+                    print(f"[VLM] the image model is not used: {e}")
+                    ResearchWarnings.get_instance().add(
+                        ResearchWarnings.LOW, "VLM",
+                        f"画像モデルを準備できなかったため、使いませんでした: {type(e).__name__}")
+                    use = None
+                if use is not None:
+                    self._wire_vision_llm(use)
+            self._vlm_use = use
+            self._vlm_use_made = True
+        return use
+
+    def _wire_vision_llm(self, use) -> None:
+        """The run's concurrency limiter, token statistics, cancel check and
+        retry settings on the image model's local client (as on every other
+        client of the run); the client's own notes (a model name the client
+        replaced) join the report's warnings."""
+        llm = getattr(use, "llm", None)
+        if llm is not None:
+            try:
+                if getattr(self, "run_limits", None) is not None:
+                    llm.concurrency_limiter = self.run_limits
+                if getattr(self, "run_token_stats", None) is not None:
+                    llm.token_stats = self.run_token_stats
+                cancel = getattr(self, "_cancel_checkpoint", None)
+                if callable(cancel):
+                    llm.cancel_check = cancel
+                self._wire_retry(llm)
+            except Exception:
+                pass
+        collector = ResearchWarnings.get_instance()
+        for note in list(getattr(getattr(use, "client", None), "warnings", None) or []):
+            note = str(note or "").strip()
+            if note and not any(w.get("source") == "VLM" and w.get("message") == note
+                                for w in collector.to_dict_list()):
+                collector.add(ResearchWarnings.LOW, "VLM", note)
+
+    def _vlm_should_stop(self) -> bool:
+        """Asked before every image-model request: a saving run past its time
+        budget stops them (recorded once as the skipped stage
+        "web_image_vlm"). The figure stage asks from parallel threads."""
+        if getattr(self, "scale_budget", None) is None:
+            return False
+        lock = self.__dict__.setdefault("_vlm_stop_lock", threading.Lock())
+        with lock:
+            return self._scale_time_skip("web_image_vlm")
+
+    def _vlm_summary(self) -> Optional[Dict[str, Any]]:
+        """``result["vlm"]``: the use's summary, or None when no use exists."""
+        use = self._vlm_use if self._vlm_use_made else None
+        if use is None:
+            return None
+        try:
+            return dict(use.summary())
+        except Exception as e:
+            print(f"[VLM] summary unavailable: {e}")
+            return None
+
+    def _image_estimate_appendix(self, figure_collection) -> Optional[Tuple[str, str]]:
+        """(key, markdown) of 付録E — what the image model read from the web
+        figures, printed as estimates (never facts; values only for a model
+        graded A) — or None. Built from ``Figure.vlm_estimate`` alone (no
+        VLM call), so a resumed run rebuilds it from the restored figures.
+        Only when chart reading is asked for; render-only, citation-exempt,
+        claim-exempt and outside the body length wherever it is placed."""
+        rp = getattr(getattr(self, "config", None), "report", None)
+        if figure_collection is None or \
+                str(getattr(rp, "vlm_chart_read", "off") or "off").strip().lower() == "off":
+            return None
+        try:
+            from .vision.estimate_chapter import SECTION_ID, build_estimate_appendix
+            language = self.config.research.language
+            use = self._vlm_use if self._vlm_use_made else None
+            summary = use.summary() if use is not None else {}
+            markdown = build_estimate_appendix(figure_collection, language, summary)
+        except RunCancelled:
+            raise
+        except Exception as e:  # noqa: BLE001 - the report goes on without it
+            print(f"[VLM] the image-estimate appendix could not be built: {e}")
+            return None
+        if not markdown or not markdown.strip():
+            return None
+        key = SECTION_ID["en" if str(language).lower().startswith("en") else "ja"]
+        return key, markdown.strip()
+
+    @staticmethod
+    def _image_estimate_marker() -> Dict[str, str]:
+        """The session marker of 付録E (render-only, citation- and
+        claim-exempt, outside the body; dropped before a resume's stages)."""
+        from .insight.models import LAYER_CHAPTER_IMAGE_ESTIMATE, LAYER_MARKER
+        return {LAYER_MARKER: LAYER_CHAPTER_IMAGE_ESTIMATE}
+
+    @staticmethod
+    def _layer_keys(*keys) -> List[str]:
+        """The layer chapters' keys that exist (考察 / 付録E)."""
+        return [str(k) for k in keys if k]
+
+    def _add_image_estimate_chapter(self, result, figure_collection) -> Optional[str]:
+        """V2 / V3 without verification: 付録E as a chapter of the result
+        (after the body chapters; never verified). Returns its key."""
+        if result is None or getattr(result, "chapters", None) is None:
+            return None
+        built = self._image_estimate_appendix(figure_collection)
+        if built is None:
+            return None
+        key, markdown = built
+        result.chapters[key] = self._make_extra_chapter(key, markdown)
+        return key
+
+    def _attach_image_estimate_entry(self, session, figure_collection) -> Optional[str]:
+        """V1 without verification: 付録E as a marked session entry (after
+        the body and 考察; the V1 renderer prints entries outside the plan
+        in insertion order; never cut by the length adjustment). Returns
+        its key, or None."""
+        built = self._image_estimate_appendix(figure_collection)
+        if built is None:
+            return None
+        key, markdown = built
+        session.section_contents.pop(key, None)
+        session.section_contents[key] = {
+            "title": key, "content": markdown, "summary": "",
+            "sources": [], "extracted_content": [],
+            **self._image_estimate_marker()}
+        return key
+
     def _new_figure_generator(self, figures_dir=None) -> FigureTableGenerator:
-        """The FigureTableGenerator of the figure stage."""
+        """The FigureTableGenerator of the figure stage (with the run's
+        image-model use, when one is active)."""
+        generator = self._build_figure_generator(figures_dir)
+        use = self._vision_use()
+        if use is not None:
+            # on the instance, never the class: parallel Web jobs share it
+            generator.vlm_use = use
+        return generator
+
+    def _build_figure_generator(self, figures_dir=None) -> FigureTableGenerator:
         proxies = None
         if self.config.proxy.is_configured():
             proxies = self.config.proxy.get_proxies_dict()
@@ -3590,9 +4265,18 @@ class DeepResearchTool:
         # file = pro — never the recommended settings or this request's:
         # a body budget must not compress a report that was not made
         # under one. No ledger: nothing is researched here.
-        from .revision import inherit_figure_first, inherit_report_scale
+        from .revision import (inherit_figure_first, inherit_insight,
+                               inherit_report_scale, inherit_vlm)
         _recorded = (self._recorded_run_config(session_path) or {}) if session_path else {}
         inherit_report_scale(self.config, _recorded, "add")
+        # 考察 / image model: the report's own record (never re-run here)
+        inherit_insight(self.config, _recorded, "add")
+        inherit_vlm(self.config, _recorded, "add")
+        if getattr(self.config.research, "insight", False):
+            ResearchWarnings.get_instance().add(
+                ResearchWarnings.LOW, "Insight",
+                "検証のみの実行では skill insight（考察）は実行しません。保存済みの考察の章は"
+                "そのまま載せ、本文の事実確認の対象外のままにします")
         apply_report_scale(self.config)
         self.scale_budget = None
         # figure first: the report's own recorded choice (absent, or an
@@ -4535,12 +5219,16 @@ class DeepResearchTool:
         body = report.get("body_chars")
         if body is None:
             texts = []
+            # 考察 / 付録E are not body (claim-exempt, outside the length)
+            uncounted = self._uncounted_layer_keys(session)
             chapters = outcome.get("raw_chapters") or outcome.get("chapters")
             if chapters:
-                texts = list(chapters.values())
+                texts = [t for k, t in chapters.items() if str(k) not in uncounted
+                         and not self._is_image_estimate_key(k)]
             elif gen_result is not None and getattr(gen_result, "chapters", None):
                 texts = [getattr(ch, "content", "") or ""
-                         for ch in gen_result.chapters.values()]
+                         for k, ch in gen_result.chapters.items()
+                         if str(k) not in uncounted and not self._is_image_estimate_key(k)]
             elif session is not None:
                 # V1 without verification: count what the generator
                 # RENDERED (the legacy page/character adjustment renders a
@@ -4552,7 +5240,9 @@ class DeepResearchTool:
                     rendered = session
                 texts = [d.get("content", "") or ""
                          for k, d in (rendered.section_contents or {}).items()
-                         if not str(k).startswith("_") and isinstance(d, dict)]
+                         if not str(k).startswith("_") and isinstance(d, dict)
+                         and not self._is_layer_chapter(d)
+                         and not self._is_image_estimate_key(k)]
                 texts.append(self._executive_summary_markdown(rendered))
             exclude = bool(getattr(rp, "exclude_references_from_count", True))
             body = sum(count_body_chars(t, exclude_references=exclude)
@@ -4635,9 +5325,12 @@ class DeepResearchTool:
     def _run_finalization_loop(self, result, session, evidence_locker,
                                query, progress_callback=None,
                                requirements="", extra_chapters=None,
-                               render_only=None, citation_exempt=None):
+                               render_only=None, citation_exempt=None,
+                               claim_exempt=None):
         """Verify and finalize the exact body that will be rendered
-        (V2 / V3 chapter form).
+        (V2 / V3 chapter form). ``claim_exempt``: program-written layer
+        chapters (考察 / 付録E) — render-only, outside claim extraction,
+        judging and the body length; their citations are still checked.
 
         Returns (verdict, verification_html_path). After this returns, the
         chapters inside `result` are FROZEN and already display-numbered:
@@ -4662,6 +5355,10 @@ class DeepResearchTool:
         for key in (citation_exempt or []):
             if key:
                 runner.citation_exempt_sections.add(key)
+        for key in (claim_exempt or []):
+            if key:
+                runner.render_only_sections.add(key)
+                runner.claim_exempt_sections.add(key)
         self.finalization_runner = runner
         self.claim_verifier = runner.claim_verifier
 
@@ -4735,11 +5432,14 @@ class DeepResearchTool:
 
     def _run_finalization_v1(self, session, evidence_locker, query,
                              requirements="", progress_callback=None,
-                             figure_collection=None):
+                             figure_collection=None, vlm_appendix: Optional[str] = None):
         """Common finalization for the V1 path: the session sections ARE
         the chapters; the frozen, display-numbered text is written back
         before the deterministic V1 render. Figure semantics join the
-        verified body as a render-only section."""
+        verified body as a render-only section. ``vlm_appendix``: 付録E
+        (the image model's estimates), after 付録D — render-only,
+        citation-exempt and claim-exempt, written back as a marked entry.
+        Marked session entries (考察) are exempted by the runner itself."""
         getattr(self, "_cancel_checkpoint", lambda: None)()
         runner = self._build_finalization_runner(
             session, evidence_locker, query, requirements,
@@ -4773,6 +5473,15 @@ class DeepResearchTool:
             if fig_md.strip():
                 chapters[key] = fig_md
                 runner.render_only_sections.add(key)
+        vlm_key = None
+        if vlm_appendix and vlm_appendix.strip():
+            from .vision.estimate_chapter import SECTION_ID
+            language = str(self.config.research.language or "ja")
+            vlm_key = SECTION_ID["en" if language.lower().startswith("en") else "ja"]
+            chapters[vlm_key] = vlm_appendix.strip()
+            runner.render_only_sections.add(vlm_key)
+            runner.citation_exempt_sections.add(vlm_key)
+            runner.claim_exempt_sections.add(vlm_key)
         if not chapters:
             return None, None
 
@@ -4794,6 +5503,9 @@ class DeepResearchTool:
                 session.section_contents[sid] = {
                     "title": sid, "content": text,
                     "sources": [], "extracted_content": [],
+                    # 付録E stays marked: a later verify-only keeps it
+                    # exempt, a resume rebuilds it from the figures
+                    **(self._image_estimate_marker() if sid == vlm_key else {}),
                 }
 
         self._warn_on_finalization_outcome(outcome)
@@ -4909,6 +5621,13 @@ class DeepResearchTool:
                 flags["figures"] = True
                 flags["figures_key"] = key
 
+        # 付録E: the image model's estimates (render-only, citation- and
+        # claim-exempt: flags["vlm_key"]); only when chart reading is on
+        vlm = self._image_estimate_appendix(figure_collection)
+        if vlm is not None:
+            extras[vlm[0]] = vlm[1]
+            flags["vlm_key"] = vlm[0]
+
         if fermi_markdown and fermi_markdown.strip():
             num = "付録A" if ja else "Appendix A"
             title = "フェルミ推定" if ja else "Fermi Estimation"
@@ -4995,6 +5714,7 @@ class DeepResearchTool:
             state.resumed_from.append(stage)
         label = {"deep_think": "DeepThink", "evidence_review": "根拠の見直し",
                  "fermi": "フェルミ推定", "figures": "図表生成",
+                 "insight": "考察",
                  "verification": "検証"}.get(stage, stage)
         print(f"[Resume] {stage}: completed in an earlier attempt, skipped")
         if progress_callback:
@@ -5011,7 +5731,9 @@ class DeepResearchTool:
         if state is None:
             return
         checkpoint = getattr(getattr(self, "researcher", None), "_checkpoint", None)
-        if callable(checkpoint) and stage in ("deep_think", "evidence_review"):
+        # (insight: the check pages it registered must be on disk with the
+        # session, or a resume would cite evidence that is not there)
+        if callable(checkpoint) and stage in ("deep_think", "evidence_review", "insight"):
             try:
                 saved = checkpoint(f"{stage}_done", f"{stage} completed") or {}
             except Exception as e:
@@ -5182,7 +5904,10 @@ class DeepResearchTool:
                 elif cid != exec_key:
                     session.section_contents[cid] = {
                         "title": cid, "content": text,
-                        "sources": [], "extracted_content": []}
+                        "sources": [], "extracted_content": [],
+                        # 付録E (image estimates): marked again, as written
+                        **(self._image_estimate_marker()
+                           if self._is_image_estimate_key(cid) else {})}
         print(f"[Resume] verification: frozen body of the earlier attempt "
               f"reused ({len(chapters)} chapter(s), decision={self.finalization_outcome['decision']})")
         return True
@@ -5724,6 +6449,11 @@ Output only the text (no JSON, no heading):"""
                                         self.config.research.parallel_max_workers),
                         concurrency_limiter=getattr(self, "run_limits", None),
         )
+        # the run's image model (VLM), when a use is active: it may veto an
+        # accepted web image and read web charts (付録E); set on the instance
+        vlm_use = self._vision_use()
+        if vlm_use is not None:
+            generator.vlm_use = vlm_use
 
         # Step 5: Generate figures/tables/charts
         use_spec = (self.config.report.chart_engine == "spec"
@@ -7515,6 +8245,11 @@ def run_manual_research(
         **api_key_param,
         **kwargs,
     )
+    if getattr(config.research, "insight", False):
+        # 考察 (skill insight) belongs to the built-in research pipeline
+        ResearchWarnings.get_instance().add(
+            ResearchWarnings.LOW, "Insight",
+            "手動調査モードでは skill insight（考察）は実行しません")
 
     # Reset token stats
     reset_token_stats()

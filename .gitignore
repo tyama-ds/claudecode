@@ -56,3 +56,6 @@ stock-tracker/research/jquants_data.json
 
 # per-engine Python environments (deep_research_tool/scripts/setup_engine_venv.py)
 engines_venv/
+
+# image-model (VLM) benchmark profiles and reports (deep_research_tool vlm-bench)
+vlm_profiles/

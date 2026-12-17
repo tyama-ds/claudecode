@@ -28,6 +28,11 @@ from ..utils.concurrency import ContextThreadPoolExecutor
 from ..utils.url_guard import check_public_http_url, UNRESOLVED
 from . import web_images
 
+# session entries carrying this key are layer chapters (考察 / 付録E) added
+# after the figure stage; the same string as insight.models.LAYER_MARKER.
+# They are never a source of images, image context or tables.
+_LAYER_MARKER = "layer_chapter"
+
 
 class BlockedUrl(Exception):
     """A URL (or a redirect target) that is not a public http(s) address."""
@@ -81,6 +86,14 @@ class Figure:
     plan_id: Optional[str] = None
     # one line: what the figure shows (printed in the appendix)
     shows: Optional[str] = None
+    # optional image model (VLM), web images only: what it classified the
+    # image as ({"class", "confidence", ...}) and what it read from it
+    # (vision.use.VisionUse.read_chart; printed only in 付録E as an
+    # estimate). Never part of caption / alt_text / chart_data and never
+    # read by the semantic manifest. Unset without a VLM: to_dict() is
+    # the dictionary it always was.
+    vlm: Optional[Dict[str, Any]] = None
+    vlm_estimate: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
@@ -98,7 +111,7 @@ class Figure:
             "height": self.height,
             "chart_data": self.chart_data,
         }
-        for key in ("number", "placement", "anchor", "plan_id", "shows"):
+        for key in ("number", "placement", "anchor", "plan_id", "shows", "vlm", "vlm_estimate"):
             if getattr(self, key) is not None:
                 data[key] = getattr(self, key)
         return data
@@ -123,6 +136,9 @@ class Figure:
             chart_data=data.get("chart_data"),
             number=data.get("number"), placement=data.get("placement"),
             anchor=data.get("anchor"), plan_id=data.get("plan_id"), shows=data.get("shows"),
+            vlm=data.get("vlm") if isinstance(data.get("vlm"), dict) else None,
+            vlm_estimate=(data.get("vlm_estimate")
+                          if isinstance(data.get("vlm_estimate"), dict) else None),
         )
 
 
@@ -378,6 +394,11 @@ class FigureTableGenerator:
     # Common image extensions
     IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg'}
 
+    # the run's optional image model (vision.use.VisionUse; set by the
+    # pipeline only when a VLM use is active). None = the rules alone, as
+    # always.
+    vlm_use = None
+
     # Patterns for numerical data extraction
     NUMBER_PATTERN = re.compile(r'[\d,]+\.?\d*')
     YEAR_PATTERN = re.compile(r'(19|20)\d{2}')
@@ -493,7 +514,8 @@ class FigureTableGenerator:
         """
         import concurrent.futures
         items = [(sid, sdata) for sid, sdata in sections.items()
-                 if not sid.startswith("_")]
+                 if not sid.startswith("_")
+                 and not (isinstance(sdata, dict) and sdata.get(_LAYER_MARKER))]
         if not items:
             return []
         workers = min(self.max_workers, len(items))
@@ -1135,7 +1157,7 @@ class FigureTableGenerator:
             pass
         out: Dict[str, List[Tuple[str, float]]] = {}
         for sid, data in sections.items():
-            if str(sid).startswith("_") or not isinstance(data, dict):
+            if str(sid).startswith("_") or not isinstance(data, dict) or data.get(_LAYER_MARKER):
                 continue
             texts: List[Tuple[str, float]] = [
                 (str(data.get("title", "") or ""), 3.0),
@@ -1308,7 +1330,7 @@ class FigureTableGenerator:
         to_fetch: List[Tuple[str, str, str]] = []
         queued: set = set()
         for sid, data in sections.items():
-            if str(sid).startswith("_") or not isinstance(data, dict):
+            if str(sid).startswith("_") or not isinstance(data, dict) or data.get(_LAYER_MARKER):
                 continue
             usable = 0
             for img in data.get("images", []) or []:
@@ -1462,6 +1484,17 @@ class FigureTableGenerator:
                 if reason:
                     rej.append(_reject(cand, reason, section=sid, properties=props))
                     continue
+                # the optional image model sees only what the rules accepted
+                # and registered: it can remove an image, never bring one
+                # back. A vetoed image stays registered (its duplicates stay
+                # out) and its place goes to the next candidate.
+                vlm_block = self._vlm_check(image_path, image_data, cand)
+                if vlm_block is not None and vlm_block.pop("_veto", False):
+                    rej.append(_reject(cand, web_images.REASON_VLM_CLASS, section=sid,
+                                       properties=props, vlm=vlm_block))
+                    continue
+                if vlm_block is not None:
+                    props = {**(props or {}), "vlm": vlm_block}
                 chosen.append({"cand": cand, "detail": detail, "image_path": image_path,
                                "image_data": image_data, "props": props})
             return chosen, rej
@@ -1475,6 +1508,62 @@ class FigureTableGenerator:
         finally:
             self._image_limits = None
         return result
+
+    def _vlm_check(self, image_path, image_data, cand) -> Optional[Dict[str, Any]]:
+        """The image model's verdict on an accepted, registered web image
+        as the web_images.json ``vlm`` block (plus ``_veto`` when it removes
+        the image), or None: no image check, a skip or an error (the rule
+        decision stays)."""
+        use = self.vlm_use
+        if use is None or not getattr(use, "image_check_on", False):
+            return None
+        self._bind_vlm_cache(use)
+        try:
+            verdict = use.check_image(image_path, image_data, cand)
+        except Exception as e:                  # noqa: BLE001 - keep the rule decision
+            from ..vision.client import _is_cancellation
+            if _is_cancellation(e):
+                raise
+            print(f"[FigureTableGenerator] image model check failed: {e}")
+            return None
+        if verdict is None or not getattr(verdict, "cls", ""):
+            return None
+        block = verdict.to_dict()
+        if getattr(verdict, "veto", False):
+            block["_veto"] = True
+        return block
+
+    def _bind_vlm_cache(self, use) -> None:
+        """The reply cache lives in the figures folder unless the run gave
+        one (vision.use.VisionUse.use_cache_dir)."""
+        bind = getattr(use, "use_cache_dir", None)
+        if callable(bind):
+            try:
+                bind(self.output_dir)
+            except Exception:
+                pass
+
+    def _vlm_read(self, image_path, image_data, props: Dict[str, Any]
+                  ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """(asked, estimate): the image model's reading of an accepted web
+        image, when chart reading is on and the image is a chart / table
+        (or its class is unknown). Never raises (a cancel excepted)."""
+        use = self.vlm_use
+        if use is None or getattr(use, "chart_read_mode", "off") == "off":
+            return False, None
+        cls = (props.get("vlm") or {}).get("class") if isinstance(props.get("vlm"), dict) else None
+        if cls and cls not in ("chart", "table"):
+            return False, None
+        self._bind_vlm_cache(use)
+        try:
+            est = use.read_chart(image_path, image_data)
+        except Exception as e:                  # noqa: BLE001 - the figure stays as it is
+            from ..vision.client import _is_cancellation
+            if _is_cancellation(e):
+                raise
+            print(f"[FigureTableGenerator] image model reading failed: {e}")
+            return True, None
+        return True, (dict(est) if isinstance(est, dict) else None)
 
     @staticmethod
     def _web_image_reject(cand, reason, **extra):
@@ -1534,6 +1623,25 @@ class FigureTableGenerator:
             },
             "caption": figure.caption,
         }
+        # optional image model: its class (from select_web_images) and its
+        # reading of a chart, kept apart from the caption, alt text and
+        # chart data (付録E prints the reading as an estimate)
+        vlm = props.get("vlm") if isinstance(props.get("vlm"), dict) else None
+        if vlm is not None:
+            figure.vlm = {k: vlm[k] for k in ("class", "confidence") if k in vlm}
+        asked, est = self._vlm_read(selection.get("image_path"), selection.get("image_data"), props)
+        if est is not None:
+            try:
+                host = urlsplit(page_url or src).hostname or ""
+            except ValueError:
+                host = ""
+            # 付録E names the page the image came from
+            est["page_host"] = host
+            figure.vlm_estimate = est
+        if vlm is not None or asked:
+            entry["vlm"] = {**{k: v for k, v in (vlm or {}).items()
+                               if k in ("class", "confidence", "seconds")},
+                            "read": est is not None}
         return figure, entry
 
     def _collect_web_images(self, session, evidence_locker,
@@ -1580,6 +1688,12 @@ class FigureTableGenerator:
                 "accepted": list(self.web_image_record.get("accepted", [])),
                 "rejected": list(self.web_image_record.get("rejected", [])),
             }
+            if self.vlm_use is not None:
+                # the run's image model: what it was used for and how often
+                try:
+                    record["vlm"] = self.vlm_use.summary()
+                except Exception:
+                    pass
             with open(path, 'w', encoding='utf-8') as f:
                 json.dump(record, f, ensure_ascii=False, indent=2)
             return path

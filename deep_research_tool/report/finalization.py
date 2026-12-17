@@ -599,8 +599,14 @@ class FinalizationController:
         limitations_skip_sections=None,
         no_expand: bool = False,
         fit_ceiling_chars: Optional[int] = None,
+        uncounted_sections: Optional[set] = None,
     ):
         self.verify_fn = verify_fn
+        # chapters outside the body length (the claim-exempt insight
+        # chapter, the image-estimate appendix): the room left under the
+        # hard maximum is measured without them, like the verifier's
+        # actual_body_chars
+        self.uncounted_sections = set(uncounted_sections or ())
         # report scale (neutral / saving): an LLM edit may keep or
         # shorten a section, never lengthen it — a longer result is
         # rejected like an edit with broken citations
@@ -757,7 +763,8 @@ class FinalizationController:
         if not ceiling:
             return None
         total = sum(count_body_chars(text or "") for sid, text in chapters.items()
-                    if not str(sid).startswith("_"))
+                    if not str(sid).startswith("_")
+                    and sid not in self.uncounted_sections)
         return max(0, int(ceiling) - total)
 
     def _apply_edit(self, chapters: Dict[str, str], section_id: str,
@@ -856,8 +863,11 @@ class FinalizationController:
         if not lines:
             return False
         keys = list(chapters.keys())
-        eligible = [k for k in keys if k not in self.limitations_skip_sections]
-        last_key = (eligible or keys or [None])[-1]
+        # an uncounted (claim-exempt) chapter never receives the note, not
+        # even as the fallback when every other section is skipped
+        counted = [k for k in keys if k not in self.uncounted_sections]
+        eligible = [k for k in counted if k not in self.limitations_skip_sections]
+        last_key = (eligible or counted or [None])[-1]
         if last_key is None:
             return False
         chapters[last_key] = chapters[last_key].rstrip() + "\n" + "\n".join(lines)

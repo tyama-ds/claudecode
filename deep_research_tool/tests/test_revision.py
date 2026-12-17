@@ -174,6 +174,37 @@ class TestRevisedSession:
         assert notes and "炭素繊維の市場調査" in notes[0] and "市場規模の推移" in notes[0]
 
 
+    def test_an_earlier_insight_s_check_pages_are_not_handed_on(self, tmp_path):
+        parent_dir = tmp_path / "p"
+        locker = EvidenceLocker(research_id="parent01", output_dir=parent_dir / "evidence")
+        locker.add_evidence(url="https://a.example/x", title="A", content_excerpt="e", extracted_text="本文 " * 100,
+                            section_reference="1")
+        locker.add_evidence(url="https://check.example/h01", title="C", content_excerpt="e",
+                            extracted_text="確認 " * 100, section_reference="3",
+                            metadata={"layer": "hypothesis_check", "hypothesis_id": "h01"})
+        ev_path = locker.export_to_json()
+        parent = _session()
+        parent.saved_artifacts = {"evidence_json": str(ev_path)}
+        # the parent's 考察 took key 3
+        parent.section_contents["3"] = {"title": "考察", "content": "考" * 500, "layer_chapter": "insight"}
+        session_path = parent_dir / "session_parent01.json"
+        parent.save(session_path)
+        seeded = rev.seed_locker(ev_path, "child01", tmp_path / "c")
+        assert [e.url for e in seeded.get_all_evidence()] == ["https://a.example/x"]
+        assert seeded.get_section_evidence("3") == []
+        docs, info = rev.reference_documents([str(session_path)])
+        assert [d["path"] for d in docs] == ["https://a.example/x"] and info[0]["evidence"] == 1
+        # an added chapter that takes number 3 has no earlier text
+        rp = rev.parse_revision_response(json.dumps({
+            "items": [{"section": "1", "action": "keep"}, {"section": "2", "action": "keep"}],
+            "additions": [{"title": "需要の見通し", "instructions": "加える", "queries": ["q"]}]},
+            ensure_ascii=False), parent, "add", k=3)
+        assert rp.actions[-1].section == "3"
+        new = rev.build_revised_session(parent, rp, k=3, session_id="child01", feedback="f")
+        row = next(r for r in rev.revision_summary(parent, new, rp, locker)["sections"] if r["section"] == "3")
+        assert row["action"] == "add" and row["chars_before"] == 0 and row["evidence_after"] == 0
+
+
 def _run_v1(tmp_path, llm=None, search=None):
     tool = build_tool(tmp_path, llm or RevLLM(), search or FakeSearchClient(),
                       enable_verification=False, research_iterations=1)

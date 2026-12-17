@@ -84,6 +84,28 @@ def print_config_summary(config: Config):
             f"on (max {rc.imozuru_max_rounds} rounds, {rc.imozuru_max_sources} sources, "
             f"{rc.imozuru_chunks_per_section} chunks/section, {rc.imozuru_max_seconds}s)")
 
+    # 考察 (skill insight): listed only when switched on, with the limits the
+    # run will use (saving tightens them)
+    if getattr(rc, "insight", False):
+        lenses, checks = int(rc.insight_max_lenses), int(rc.insight_max_checks)
+        if scale_or_default(getattr(rc, "report_scale", "pro")) == "saving" \
+                and getattr(rc, "research_engine", "builtin") == "builtin":
+            from .report_scale import SAVING_INSIGHT_LIMITS
+            lenses = min(lenses, SAVING_INSIGHT_LIMITS["insight_max_lenses"])
+            checks = min(checks, SAVING_INSIGHT_LIMITS["insight_max_checks"])
+        detail = f"オン（視点 最大{lenses}・確認 最大{checks}）"
+        if getattr(rc, "research_engine", "builtin") != "builtin":
+            detail += "　※外部の調査エンジンでは実行しません"
+        table.add_row("考察", detail)
+
+    # image-reading model (VLM): listed only when a use is switched on
+    api, rp_ = config.api, config.report
+    image_check = getattr(rp_, "vlm_image_check", "off")
+    chart_read = getattr(rp_, "vlm_chart_read", "off")
+    if getattr(api, "vlm_model", "") and (image_check != "off" or chart_read != "off"):
+        table.add_row("VLM", f"{api.vlm_model}／Web画像の選別 {image_check}／"
+                             f"グラフの読み取り {chart_read}")
+
     # report scale: listed only when not pro (the classic run)
     scale = scale_or_default(getattr(rc, "report_scale", "pro"))
     if scale != "pro":
@@ -121,6 +143,35 @@ def print_config_summary(config: Config):
 def cli():
     """Deep Research Tool - Automated research with AI assistance."""
     pass
+
+
+def _vlm_model_option(ctx, param, value):
+    """--vlm-model (research): a name a local server can have (the config's
+    rule); None = not given."""
+    from .config import normalize_vlm_model
+    if value is None:
+        return None
+    try:
+        return normalize_vlm_model(value) or None
+    except ValueError as e:
+        raise click.BadParameter(str(e))
+
+
+def _vlm_model_name(ctx, param, value):
+    """--vlm-model (vlm-bench): the same rule, and a name is required."""
+    name = _vlm_model_option(ctx, param, value)
+    if not name:
+        raise click.BadParameter("画像を読むモデルの名前を指定してください")
+    return name
+
+
+def _vlm_url(ctx, param, value):
+    """--vlm-base-url: http:// or https:// only (None = not given)."""
+    from .config import normalize_vlm_base_url
+    try:
+        return normalize_vlm_base_url(value)
+    except ValueError as e:
+        raise click.BadParameter(str(e))
 
 
 @cli.command()
@@ -472,6 +523,69 @@ def cli():
     help="imozuru: wall-clock budget in seconds (default: 600)"
 )
 @click.option(
+    "--insight/--no-insight",
+    default=None,
+    help="考察 (skill insight): add a chapter that checks and computes over "
+         "the collected numbers and states hypotheses from other fields, "
+         "each top one checked by one search (off by default; built-in "
+         "research engine only)"
+)
+@click.option(
+    "--insight-max-lenses",
+    type=click.IntRange(0, 6),
+    default=6,
+    help="insight: lens (viewpoint) LLM calls, 0 = the calculation layer only "
+         "(default: 6; saving: at most 3)"
+)
+@click.option(
+    "--insight-max-checks",
+    type=click.IntRange(0, 8),
+    default=5,
+    help="insight: hypotheses checked = searches = judge calls, 0 = no lens "
+         "calls either (default: 5; saving: at most 3)"
+)
+@click.option(
+    "--insight-max-seconds",
+    type=click.IntRange(60, 3600),
+    default=600,
+    help="insight: wall-clock budget of the stage in seconds "
+         "(default: 600; saving: at most 240)"
+)
+@click.option(
+    "--vlm-model",
+    default=None,
+    callback=_vlm_model_option,
+    help="Image-reading model (VLM) on the LOCAL server, e.g. qwen2.5vl:7b "
+         "(default: none). Used only with --vlm-image-check / --vlm-chart-read; "
+         "measure it first with `deep-research vlm-bench`"
+)
+@click.option(
+    "--vlm-base-url",
+    default=None,
+    callback=_vlm_url,
+    help="The VLM's server URL (default: the local LLM server URL)"
+)
+@click.option(
+    "--vlm-image-check",
+    type=click.Choice(["off", "auto", "on"]),
+    default="off",
+    help="Drop web images the VLM sees as logos / banners: off (default), "
+         "auto (only with a passing benchmark) or on"
+)
+@click.option(
+    "--vlm-chart-read",
+    type=click.Choice(["off", "auto", "on"]),
+    default="off",
+    help="Read web chart images into 付録E as estimates (never facts): off "
+         "(default), auto (only with a passing benchmark) or on"
+)
+@click.option(
+    "--vlm-max-images",
+    type=click.IntRange(1, 50),
+    default=12,
+    help="VLM requests per run, both uses together (default: 12; saving: at most 6)"
+)
+@click.option(
     "--report-scale",
     type=ReportScaleChoice(),
     default="pro",
@@ -692,6 +806,15 @@ def research(
     imozuru_max_sources: int,
     imozuru_chunks_per_section: int,
     imozuru_max_seconds: int,
+    insight: Optional[bool],
+    insight_max_lenses: int,
+    insight_max_checks: int,
+    insight_max_seconds: int,
+    vlm_model: Optional[str],
+    vlm_base_url: Optional[str],
+    vlm_image_check: str,
+    vlm_chart_read: str,
+    vlm_max_images: int,
     report_scale: str,
     scale_body_chars: int,
     scale_time_budget: int,
@@ -799,6 +922,15 @@ def research(
         imozuru_max_sources=imozuru_max_sources,
         imozuru_chunks_per_section=imozuru_chunks_per_section,
         imozuru_max_seconds=imozuru_max_seconds,
+        insight=insight,
+        insight_max_lenses=insight_max_lenses,
+        insight_max_checks=insight_max_checks,
+        insight_max_seconds=insight_max_seconds,
+        vlm_model=vlm_model or "",
+        vlm_base_url=vlm_base_url,
+        vlm_image_check=vlm_image_check,
+        vlm_chart_read=vlm_chart_read,
+        vlm_max_images=vlm_max_images,
         report_scale=report_scale,
         scale_body_chars=scale_body_chars,
         scale_time_budget_minutes=scale_time_budget,
@@ -1468,6 +1600,103 @@ def add_figures(
         import traceback
         console.print(traceback.format_exc())
         sys.exit(1)
+
+
+@cli.command("vlm-bench")
+@click.option(
+    "--vlm-model", required=True, callback=_vlm_model_name,
+    help="Image-reading model (VLM) on the local server, e.g. qwen2.5vl:7b"
+)
+@click.option(
+    "--vlm-base-url", envvar="LOCAL_LLM_BASE_URL", default=None, callback=_vlm_url,
+    help="The VLM's server URL (default: env LOCAL_LLM_BASE_URL)"
+)
+@click.option(
+    "--backend",
+    type=click.Choice(["ollama", "openai", "openai_compatible", "vllm"]),
+    default=None,
+    help="Server API: ollama or openai (= OpenAI-compatible /v1). "
+         "Default: detected from the URL / model"
+)
+@click.option(
+    "--local-api-key", envvar="LOCAL_LLM_API_KEY", default=None,
+    help="Optional auth token for the local server (default: env LOCAL_LLM_API_KEY)"
+)
+@click.option(
+    "--set", "set_name",
+    type=click.Choice(["quick", "full"]),
+    default="full",
+    help="Benchmark set: quick (14 images) or full (25 images; grade A needs it). "
+         "Default: full"
+)
+@click.option(
+    "--images", "images_dir",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=None,
+    help="Also measure a folder of your own labelled images (DIR/labels.json)"
+)
+@click.option(
+    "--past-runs", "past_runs_dir",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=None,
+    help="Also measure the web images of past runs under DIR "
+         "(weak labels: reported separately, never graded)"
+)
+@click.option(
+    "--timeout",
+    type=click.IntRange(10, 600),
+    default=180,
+    help="Seconds per image request (default: 180)"
+)
+@click.option(
+    "--seed", type=int, default=None,
+    help="Seed of the synthetic images (default: the benchmark's own)"
+)
+@click.option(
+    "--keep-images", is_flag=True, default=False,
+    help="Keep the synthetic images instead of deleting them"
+)
+@click.option(
+    "--json", "as_json", is_flag=True, default=False,
+    help="Print the result as JSON"
+)
+def vlm_bench(vlm_model: str, vlm_base_url: Optional[str], backend: Optional[str],
+              local_api_key: Optional[str], set_name: str, images_dir: Optional[Path],
+              past_runs_dir: Optional[Path], timeout: int, seed: Optional[int],
+              keep_images: bool, as_json: bool):
+    """
+    Measure how well a local image-reading model (VLM) reads images.
+
+    The tool draws test images itself (charts, tables, diagrams, logos,
+    banners, numbers), asks the model about each and grades the answers.
+    The result is saved as a profile that the 'auto' settings of
+    --vlm-image-check / --vlm-chart-read use. Values read from images are
+    never treated as facts.
+
+    \b
+    Example:
+        deep-research vlm-bench --vlm-model qwen2.5vl:7b
+        deep-research vlm-bench --vlm-model qwen2.5vl:7b --set quick --json
+    """
+    try:
+        from .vision.cli import bench_command
+    except ImportError as e:
+        console.print(f"[red]画像モデルの性能測定を読み込めませんでした: {e}[/red]")
+        sys.exit(1)
+    code = bench_command(
+        vlm_model=vlm_model,
+        vlm_base_url=vlm_base_url,
+        backend="openai_compatible" if backend == "openai" else backend,
+        api_key=local_api_key,
+        set_name=set_name,
+        images_dir=images_dir,
+        past_runs_dir=past_runs_dir,
+        timeout=timeout,
+        seed=seed,
+        keep_images=keep_images,
+        as_json=as_json,
+    )
+    sys.exit(int(code or 0))
 
 
 @cli.command()

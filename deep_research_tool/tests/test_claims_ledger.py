@@ -12,8 +12,9 @@ import pytest
 
 from deep_research_tool import report_scale as rs
 from deep_research_tool.chartkit import build_section_catalog
-from deep_research_tool.claims_ledger import (CHAPTER_SUPPORT_BONUS, PRIMARY_BASIS_BONUS,
-                                              SHARED_CLAIM_WEIGHT, ClaimsLedger, build_ledger)
+from deep_research_tool.claims_ledger import (CHAPTER_SUPPORT_BONUS, KEY_NUMBERS_EXCLUDED_BASIS,
+                                              PRIMARY_BASIS_BONUS, SHARED_CLAIM_WEIGHT, ClaimsLedger,
+                                              build_ledger, statement_units)
 from deep_research_tool.evidence.locker import EvidenceLocker
 from deep_research_tool.evidence.numerical_extractor import NumericalDataPoint
 
@@ -278,6 +279,84 @@ class TestUses:
         assert loaded.weights() == ledger.weights()
         assert loaded.key_numbers() == ledger.key_numbers()
         assert loaded.profile_texts("2") == ledger.profile_texts("2")
+
+
+class TestStatementUnits:
+    """statement_units: the statements BEFORE the report-wide dedupe (the
+    insight cross-checks read them); the ledger itself is unchanged."""
+
+    SAME_UP = "国内の炭素繊維市場は2024年に2,000億円へ拡大した"
+    SAME_UP_2 = "国内の炭素繊維市場は2024年に2,000億円に拡大した"
+
+    def _parts(self):
+        return {"1": [part([self.SAME_UP, "点A の記述"], url=NEWS, score=0)],
+                "2": [part([self.SAME_UP_2], url=BLOG, score=0.4),
+                      part([], url=GOV, score=0.5, text="要点のない資料の本文。" * 40)]}
+
+    def test_every_statement_with_its_source_in_report_order(self, tmp_path):
+        locker, ids = locker_with(tmp_path, [(NEWS, "1", 0.9), (BLOG, "2", 0.3)])
+        units = statement_units(self._parts(), locker)
+        assert [(u["text"][:12], u["section"], u["url"]) for u in units] == [
+            (self.SAME_UP[:12], "1", NEWS), ("点A の記述", "1", NEWS),
+            (self.SAME_UP_2[:12], "2", BLOG), (("要点のない資料の本文。" * 2)[:12], "2", GOV)]
+        assert units[0]["text"] == self.SAME_UP and units[2]["text"] == self.SAME_UP_2
+        # a part without a score takes the locker's; the part's own score wins
+        assert units[0]["score"] == pytest.approx(0.9) and units[2]["score"] == pytest.approx(0.4)
+        assert units[0]["evidence_id"] == ids[(NEWS, "1")] and units[3]["evidence_id"] == ""
+        assert len(units[3]["text"]) <= 200
+        assert set(units[0]) == {"text", "section", "url", "title", "score", "evidence_id"}
+        # the ledger merged the two near-identical statements; the units keep both
+        ledger = build_ledger(self._parts(), locker, None)
+        assert len(ledger.statements()) == 3
+        assert statement_units(None) == [] and statement_units({}) == []
+
+    def test_the_ledger_is_the_same_with_or_without_them(self, tmp_path):
+        from deep_research_tool.report.length_planner import dedupe_units
+        locker, _ids = locker_with(tmp_path, [(NEWS, "1", 0.9), (BLOG, "2", 0.3)])
+        parts, cats = self._parts(), market_catalogs()
+        before = build_ledger(parts, locker, cats).to_dict()
+        units = statement_units(parts, locker)
+        units[0]["text"] = "書き換え"                   # the units are copies
+        after = build_ledger(parts, locker, cats)
+        assert after.to_dict() == before
+        # the ledger's statements are the deduped units, in their order
+        assert [c["text"] for c in after.statements()] == \
+            dedupe_units([u["text"] for u in statement_units(parts, locker)])
+
+
+class TestKeyNumberBasis:
+    """D9: a value the program worked out (導出 / 推定) is never a key number."""
+
+    @staticmethod
+    def claim(cid, metric, period, basis, importance):
+        return {"id": cid, "kind": "numeric", "text": f"A社 {metric} {period}", "entity": "A社",
+                "metric": metric, "period": period, "value": 1.0, "unit": "億円", "basis": basis,
+                "sections": ["1"], "source_urls": [NEWS], "importance": importance}
+
+    def test_derived_and_estimated_values_are_skipped(self):
+        ledger = ClaimsLedger([
+            self.claim("c0001", "売上高 年平均成長率", "2020-2024", "導出", 1.0),
+            self.claim("c0002", "売上高", "2022", "推定", 0.95),
+            self.claim("c0003", "売上高", "2024", "公表", 0.9),
+            self.claim("c0004", "営業利益", "2024", "二次", 0.5)])
+        assert KEY_NUMBERS_EXCLUDED_BASIS == ("導出", "推定")
+        assert [n["id"] for n in ledger.key_numbers(8)] == ["c0003", "c0004"]
+        assert [n["id"] for n in ledger.key_numbers(8, exclude_basis=())] == \
+            ["c0001", "c0002", "c0003", "c0004"]
+        assert [n["id"] for n in ledger.key_numbers(1)] == ["c0003"]
+
+    def test_an_interpolated_catalog_value_is_left_out(self):
+        points = [
+            dp("炭素繊維市場", "市場規模", 2022, 50, "億円", GOV, section_id="1", evidence_id="ev-gov"),
+            dp("炭素繊維市場", "市場規模", 2024, 60, "億円", GOV, section_id="1", evidence_id="ev-gov"),
+            dp("炭素繊維市場", "市場規模", 2023, 55, "億円", GOV, section_id="1", evidence_id="ev-gov",
+               is_derived=True, raw_text="interpolated between 2022 and 2024"),
+        ]
+        ledger = build_ledger({"1": []}, None, {"1": build_section_catalog(points, "1", new_forms=True)})
+        estimated = [c for c in ledger.numeric() if c["basis"] == "推定"]
+        assert [c["period"] for c in estimated] == ["2023"]
+        assert [n["period"] for n in ledger.key_numbers(8)] == ["2024", "2022"]
+        assert "2023" in [n["period"] for n in ledger.key_numbers(8, exclude_basis=())]
 
 
 # ---------------------------------------------------------------------------

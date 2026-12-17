@@ -561,6 +561,30 @@ class EvidenceLocker:
                     ordered[eid] = evidence
             self._evidence = ordered
 
+    def remove_evidence(self, evidence_ids: List[str]) -> List[str]:
+        """Remove these evidence items and every index entry pointing at
+        them (citation key, section lists, the References selection).
+        Ids not present are ignored. Returns the ids actually removed."""
+        with self._lock:
+            gone = []
+            for eid in dict.fromkeys(str(i) for i in (evidence_ids or [])):
+                ev = self._evidence.pop(eid, None)
+                if ev is None:
+                    continue
+                gone.append(eid)
+                key = getattr(ev, "citation_key", None)
+                if key is not None and self._citation_map.get(key) == eid:
+                    del self._citation_map[key]
+            if gone:
+                drop = set(gone)
+                self._section_evidence = {
+                    k: [i for i in v if i not in drop]
+                    for k, v in self._section_evidence.items()}
+                refs = getattr(self, "_reference_ids", None)
+                if refs:
+                    self._reference_ids = [i for i in refs if i not in drop] or None
+            return gone
+
     def update_reliability(self, evidence_id: str, score: float) -> None:
         """Update reliability score for evidence."""
         if evidence_id in self._evidence:

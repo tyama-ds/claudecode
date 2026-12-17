@@ -64,6 +64,16 @@ _CONFIG_PARAM_MAP = {
     "preferred_domains": "preferred_domains",
     # 芋づる式 (imozuru): trace links / citations / authors to the originals
     "imozuru": "imozuru",
+    # 考察 (skill insight): the switch only (the limits are CLI / config only)
+    "insight": "insight",
+    # image-reading model (VLM) on the local server: ⚙設定 → ローカルLLM
+    "vlm_model": "vlm_model",
+    "vlm_base_url": "vlm_base_url",
+    "vlm_backend": "vlm_backend",
+    "vlm_timeout": "vlm_timeout",
+    "vlm_image_check": "vlm_image_check",
+    "vlm_chart_read": "vlm_chart_read",
+    "vlm_max_images": "vlm_max_images",
     # レポートの規模 (report scale): saving / neutral / pro
     "report_scale": "report_scale",
     "scale_body_chars": "scale_body_chars",
@@ -351,12 +361,61 @@ def _crawl_depth(value, name):
     return _int_range(0, 1)(value, name)
 
 
+def _model_name(value, name):
+    """A model name as a local server knows it: letters, digits and
+    . _ : / @ + - (1-100 characters). Never a path to a file of this
+    machine: it is only sent to the model server."""
+    import re
+    from ..config import VLM_MODEL_PATTERN
+    v = value.strip() if isinstance(value, str) else None
+    if not v or not re.match(VLM_MODEL_PATTERN, v):
+        raise ValueError(f"{name} はモデル名（英数字と . _ : / @ + - の 100 文字以内。先頭の . / と .. は不可）で指定してください")
+    return v
+
+
+def _http_url(value, name):
+    """An http:// or https:// URL with a host (nothing else: no file:,
+    no bare path)."""
+    v = value.strip() if isinstance(value, str) else ""
+    parsed = urlparse(v)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or any(c.isspace() for c in v):
+        raise ValueError(f"{name} は http:// または https:// で始まる URL で指定してください")
+    return v
+
+
+def _vlm_mode(value, name):
+    """'off' | 'auto' | 'on' — nothing else."""
+    from ..config import VLM_MODES
+    v = value.strip().lower() if isinstance(value, str) else None
+    if v not in VLM_MODES:
+        raise ValueError(f"{name} は off・auto・on のどれかで指定してください（指定値: {value!r}）")
+    return v
+
+
+def _local_backend(value, name):
+    """'ollama' | 'vllm' | 'openai_compatible'."""
+    from ..config import LocalLLMBackend
+    v = value.strip().lower() if isinstance(value, str) else None
+    allowed = [b.value for b in LocalLLMBackend]
+    if v not in allowed:
+        raise ValueError(f"{name} は {' / '.join(allowed)} のどれかで指定してください")
+    return v
+
+
 _PARAM_CONVERTERS = {
     "source_urls": _url_list,
     "preferred_domains": _domain_list,
     "url_crawl_depth": _crawl_depth,
     "url_max_pages": _int_range(1, 100),
     "imozuru": _opt_bool,
+    "insight": _opt_bool,
+    "vlm_model": _model_name,
+    "vlm_base_url": _http_url,
+    "vlm_backend": _local_backend,
+    "vlm_timeout": _int_range(10, 600),
+    "vlm_image_check": _vlm_mode,
+    "vlm_chart_read": _vlm_mode,
+    "vlm_max_images": _int_range(1, 50),
     "report_scale": _report_scale,
     "scale_body_chars": _int_range(1000, 200000),
     "scale_time_budget_minutes": _int_range(5, 1440),
@@ -1429,6 +1488,11 @@ class JobManager:
         # the option on (off = the result and the history have no such key)
         if result.get("imozuru") is not None:
             job.result["imozuru"] = result["imozuru"]
+        # 考察 (skill insight) / the image model's uses (VLM): only for a run
+        # that had them on (off = no such key in the result or the history)
+        for key in ("insight", "vlm"):
+            if result.get(key) is not None:
+                job.result[key] = result[key]
         # レポートの規模: the budget ledger, only for a saving / neutral
         # run (a full run's result and history have no such key)
         if result.get("scale") is not None:
@@ -2096,6 +2160,11 @@ class WebUIHandler(BaseHTTPRequestHandler):
             self._serve_evidence((query.get("job_id") or [""])[0])
         elif route == "/api/version":
             self._send_json({"version": __version__})
+        elif route == "/api/vlm-bench":
+            # the benchmark's state and the saved grade of a model
+            query = parse_qs(parsed.query)
+            self._send_json(*vlm_bench_status((query.get("model") or [""])[0],
+                                              (query.get("base_url") or [""])[0]))
         elif route == "/api/presets":
             # 仕上がり / 時間のかけ方 and the simple mode's recommended
             # settings: defined only on the server, the page just shows them
@@ -2212,7 +2281,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
                                "/api/verify", "/api/engines", "/api/feedback",
                                "/api/history/forget", "/api/fermi",
                                "/api/llm-parallel-test", "/api/precheck-urls",
-                               "/api/precheck-external"):
+                               "/api/precheck-external", "/api/vlm-bench"):
             self._send_json({"error": "not found"}, 404)
             return
 
@@ -2288,6 +2357,13 @@ class WebUIHandler(BaseHTTPRequestHandler):
             # LOCAL server only (never a paid API): send N short requests
             # at once and report how many the server really ran together
             self._send_json(*llm_parallel_test(params))
+            return
+
+        if parsed.path == "/api/vlm-bench":
+            # the image model's benchmark on synthetic images (one at a
+            # time; 409 while one runs). Only the connection fields go on:
+            # no path of any kind is taken from the request
+            self._send_json(*vlm_bench_start(params))
             return
 
         if parsed.path == "/api/fermi":
@@ -2823,6 +2899,63 @@ def llm_parallel_test(params: Dict[str, Any]):
         "effective_concurrency": round(effective, 1),
         "verdict": verdict,
     }, 200)
+
+
+# POST /api/vlm-bench: the only fields passed on (connection + set name);
+# anything else in the body — paths above all — is dropped here
+VLM_BENCH_KEYS = ("vlm_model", "vlm_base_url", "local_base_url", "local_backend",
+                  "vlm_backend", "local_api_key", "vlm_timeout", "set")
+
+
+def _secret_text(value, name):
+    """An API key: one line of text (it is only sent to the model server)."""
+    if not isinstance(value, str) or not value.strip() or any(c in value for c in "\r\n"):
+        raise ValueError(f"{name} は 1 行の文字列で指定してください")
+    return value.strip()
+
+
+def vlm_bench_start(params: Dict[str, Any]):
+    """POST /api/vlm-bench -> vision.web.start_bench (payload, status).
+    The model name and the URLs are checked here too (400 with the field)."""
+    if not isinstance(params, dict):
+        return {"error": "invalid JSON body"}, 400
+    body = {k: params[k] for k in VLM_BENCH_KEYS if params.get(k) not in (None, "")}
+    for key, check in (("vlm_model", _model_name), ("vlm_base_url", _http_url),
+                       ("local_base_url", _http_url), ("vlm_timeout", _int_range(10, 600)),
+                       ("local_backend", _local_backend), ("vlm_backend", _local_backend),
+                       ("local_api_key", _secret_text)):
+        if key in body:
+            try:
+                body[key] = check(body[key], key)
+            except ValueError as e:
+                return {"error": str(e), "field": key}, 400
+    if "vlm_model" not in body:
+        return {"error": "画像を読むモデル（VLM）の名前を入力してください", "field": "vlm_model"}, 400
+    if body.get("set") not in (None, "quick", "full"):
+        return {"error": "set は quick か full で指定してください", "field": "set"}, 400
+    try:
+        from ..vision.web import start_bench
+    except ImportError as e:
+        return {"error": f"画像モデルの性能測定を読み込めませんでした: {e}"}, 500
+    return start_bench(body)
+
+
+def vlm_bench_status(model: str = "", base_url: str = ""):
+    """GET /api/vlm-bench[?model=&base_url=] -> vision.web.bench_status."""
+    model = (model or "").strip() or None
+    base_url = (base_url or "").strip() or None
+    try:
+        if model is not None:
+            model = _model_name(model, "model")
+        if base_url is not None:
+            base_url = _http_url(base_url, "base_url")
+    except ValueError as e:
+        return {"error": str(e)}, 400
+    try:
+        from ..vision.web import bench_status
+    except ImportError as e:
+        return {"error": f"画像モデルの性能測定を読み込めませんでした: {e}"}, 500
+    return bench_status(model, base_url)
 
 
 class _UIServer(ThreadingHTTPServer):

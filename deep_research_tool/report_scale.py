@@ -62,6 +62,26 @@ SAVING_EXTRACTION_MAX_CHUNKS = 3    # as the local recommended settings
 SAVING_EXTRACTION_MAX_TOKENS = 3000
 SAVING_IMOZURU_LIMITS = {"imozuru_max_rounds": 2, "imozuru_max_sources": 6,
                             "imozuru_max_seconds": 180}
+# 考察 (skill insight): the stage's limits in a timed run, and its time
+# gates measured against the run's time budget
+SAVING_INSIGHT_LIMITS = {"insight_max_lenses": 3, "insight_max_checks": 3,
+                         "insight_max_seconds": 240}
+INSIGHT_SAVING_START_FRACTION = 0.6    # hypotheses only if elapsed <= 60% of the time budget
+INSIGHT_SAVING_END_FRACTION = 0.75     # the stage ends by 75% of the time budget
+# the most characters of the 考察 chapter, per scale (Japanese)
+INSIGHT_CHAPTER_MAX_CHARS = {"saving": 3000, "neutral": 4000, "pro": 6000}
+# English takes about this many times the characters for the same content
+INSIGHT_CHAPTER_EN_FACTOR = 1.8
+
+
+def insight_chapter_max_chars(scale: str, language: str = "ja") -> int:
+    """The 考察 chapter's character cap for a scale and report language."""
+    base = INSIGHT_CHAPTER_MAX_CHARS.get(str(scale or ""), INSIGHT_CHAPTER_MAX_CHARS["pro"])
+    return int(round(base * INSIGHT_CHAPTER_EN_FACTOR)) if language == "en" else int(base)
+
+
+# image-reading model (VLM): requests per run in a timed run
+SAVING_VLM_MAX_IMAGES = 6
 # after the time budget is exceeded
 TIME_EXCEEDED_QUOTA_FACTOR = 0.5       # reduced quota of a minimal pass
 TIME_EXCEEDED_QUERIES = 1              # queries of a minimal pass
@@ -253,6 +273,11 @@ def apply_report_scale(config) -> ScaleSettings:
             SAVING_EXTRACTION_MAX_TOKENS))
         for name, limit in SAVING_IMOZURU_LIMITS.items():
             tighten("research", name, min(int(getattr(rc, name)), limit))
+        # 考察 / VLM: each name tightened exactly once (a second tighten of
+        # the same name would overwrite the value it restores)
+        for name, limit in SAVING_INSIGHT_LIMITS.items():
+            tighten("research", name, min(int(getattr(rc, name)), limit))
+        tighten("report", "vlm_max_images", min(int(rp.vlm_max_images), SAVING_VLM_MAX_IMAGES))
     return settings
 
 
