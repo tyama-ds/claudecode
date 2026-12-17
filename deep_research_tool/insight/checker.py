@@ -40,6 +40,13 @@ TOTAL_SPAN_CHARS = 4500
 MIN_PAGE_CHARS = 200
 QUOTE_MIN_CHARS = 15
 QUOTE_MAX_CHARS = 200
+# a quote with a gap ('…'): at most two pieces of at least 8 characters,
+# at most 40 characters apart, inside one sentence
+QUOTE_MAX_PIECES = 2
+QUOTE_MIN_PIECE_CHARS = 8
+QUOTE_MAX_GAP_CHARS = 40
+# the printed passage: the quote completed to its sentence
+QUOTE_SHOWN_MAX_CHARS = 300
 MIN_QUERY_TOKENS = 2
 EVIDENCE_PER_HYPOTHESIS = 4
 EVIDENCE_CHUNK_CHARS = 1500
@@ -49,7 +56,7 @@ JUDGE_REASON_CHARS = 30
 
 REASONS: Tuple[str, ...] = ("quote_verified", "no_material", "no_web_search", "insufficient", "quote_not_found",
                             "quote_unrelated", "same_source_as_basis", "judge_failed", "search_error", "deadline",
-                            "not_registered")
+                            "not_registered", "instructions_in_material")
 
 # the clock a ``deadline`` refers to (epoch seconds, ``time.time()``)
 _now = time.time
@@ -63,6 +70,9 @@ _VERDICT_ALIASES = {
 }
 # pieces of a quote: the judge may mark a gap with an ellipsis
 _QUOTE_GAP = re.compile(r"…|⋯|\.{3,}")
+# a sentence end, or the '...' that joins two windows of an offered span
+_SENTENCE_END_CHARS = ("。", "．", "！", "？", "!", "?")
+_BREAK = re.compile(r"[。．！？!?]|\.{3,}|[…⋯]|\.(?=\s)")
 # salient terms: kanji, katakana and Latin runs
 _RUN = re.compile(r"[\u4e00-\u9fff\u3005\u3006\u30f5\u30f6]{2,}|[\u30a1-\u30fa\u30fc]{2,}|[a-z][a-z0-9]{2,}")
 _KANJI = re.compile(r"^[\u4e00-\u9fff\u3005\u3006\u30f5\u30f6]+$")
@@ -133,22 +143,149 @@ def quote_pieces(quote: Any) -> List[str]:
 _CJK_SPACE = re.compile(r"(?<=[^\x00-\x7f]) (?=[^\x00-\x7f])")
 
 
-def quote_found(quote: str, text: str) -> bool:
-    """Is the quote in ``text``, piece by piece and in order? Whitespace,
-    line breaks and list bullets are normalised; NFC keeps full-width and
-    half-width digits distinct; a piece that starts with a number is
-    refused right after a minus sign (imozuru's rules). A line break
-    inside a Japanese sentence does not break a match."""
-    if not isinstance(text, str):
-        return False
-    pieces = quote_pieces(quote)
+def _placements(piece: str, region: str, start: int) -> Iterable[int]:
+    """Positions of ``piece`` in ``region`` from ``start`` on; a piece that
+    starts with a number never counts right after a minus sign."""
+    number = bool(imozuru_quote.SIGNED_NUMBER.match(piece))
+    at = region.find(piece, start)
+    while at >= 0:
+        if not (number and imozuru_quote._after_minus(region, at)):
+            yield at
+        at = region.find(piece, at + 1)
+
+
+def _locate(pieces: Sequence[str], region: str) -> Optional[Tuple[int, int]]:
+    """(start, end) of the pieces in ``region``: each later piece starts at
+    most QUOTE_MAX_GAP_CHARS after the previous one ends, with no sentence
+    end and no span join between them (a quote stitched from fragments of
+    different sentences is refused)."""
     if not pieces:
+        return None
+    for at in _placements(pieces[0], region, 0):
+        end = at + len(pieces[0])
+        ok = True
+        for piece in pieces[1:]:
+            nxt = next(iter(_placements(piece, region, end)), None)
+            if nxt is None or nxt - end > QUOTE_MAX_GAP_CHARS or _BREAK.search(region, end, nxt):
+                ok = False
+                break
+            end = nxt + len(piece)
+        if ok:
+            return at, end
+    return None
+
+
+def _pieces_ok(pieces: Sequence[str]) -> bool:
+    """At most QUOTE_MAX_PIECES pieces; with a gap, every piece has at
+    least QUOTE_MIN_PIECE_CHARS characters."""
+    if not pieces or len(pieces) > QUOTE_MAX_PIECES:
         return False
+    return len(pieces) == 1 or min(len(p) for p in pieces) >= QUOTE_MIN_PIECE_CHARS
+
+
+def _quote_location(quote: Any, text: Any) -> Optional[Tuple[str, int, int]]:
+    """(normalised region, start, end) of a valid quote in ``text``."""
+    if not isinstance(text, str):
+        return None
+    pieces = quote_pieces(quote)
+    if not _pieces_ok(pieces):
+        return None
     region = imozuru_quote.norm(text)
-    if imozuru_quote._in_order(pieces, region):
-        return True
+    at = _locate(pieces, region)
+    if at is not None:
+        return (region,) + at
     joined = [p for p in (_CJK_SPACE.sub("", piece) for piece in pieces) if p]
-    return bool(joined) and imozuru_quote._in_order(joined, _CJK_SPACE.sub("", region))
+    if len(joined) != len(pieces):
+        return None
+    region = _CJK_SPACE.sub("", region)
+    at = _locate(joined, region)
+    return None if at is None else (region,) + at
+
+
+def quote_found(quote: str, text: str) -> bool:
+    """Is the quote in ``text``? Whitespace, line breaks and list bullets
+    are normalised; NFC keeps full-width and half-width digits distinct;
+    a piece that starts with a number is refused right after a minus sign
+    (imozuru's rules). A line break inside a Japanese sentence does not
+    break a match. A quote may have one gap ('…'): both pieces then have
+    at least QUOTE_MIN_PIECE_CHARS characters and sit in one sentence, at
+    most QUOTE_MAX_GAP_CHARS apart."""
+    return _quote_location(quote, text) is not None
+
+
+def _ends_sentence(region: str, end: int) -> bool:
+    """Does ``region[:end]`` end with a sentence end (spaces skipped)?"""
+    head = region[:end].rstrip()
+    if not head:
+        return True
+    return head[-1] in _SENTENCE_END_CHARS or (head[-1] == "." and not head.endswith(".."))
+
+
+def _is_sentence_end(mark: str) -> bool:
+    return mark in _SENTENCE_END_CHARS or mark == "."
+
+
+def quote_passage(quote: Any, text: Any) -> Optional[str]:
+    """The passage a valid quote stands for, as the chapter prints it: the
+    quote completed to the whole sentence (or sentences) around it, so a
+    quote that stops before a negation or skips part of a sentence cannot
+    say what the page does not. At most QUOTE_SHOWN_MAX_CHARS characters;
+    a side that had to be cut, or that runs into the edge of an offered
+    span, is marked with '…'. None when the quote is not valid."""
+    loc = _quote_location(quote, text)
+    if loc is None:
+        return None
+    region, start, end = loc
+    room = max(0, QUOTE_SHOWN_MAX_CHARS - (end - start))
+    # forward to the end of the sentence (a Japanese sentence ends with its
+    # predicate: never stop before it)
+    tail, cut_tail = "", False
+    if not _ends_sentence(region, end):
+        window = region[end:end + room]
+        m = _BREAK.search(window)
+        if m and _is_sentence_end(m.group(0)):
+            tail = window[:m.end()]
+        elif m:
+            tail, cut_tail = window[:m.start()].rstrip(), True
+        else:
+            tail, cut_tail = window, end + room < len(region)
+    room -= len(tail)
+    # back to the start of the sentence
+    head, cut_head = "", False
+    if not _ends_sentence(region, start):
+        lo = max(0, start - room)
+        window = region[lo:start]
+        last = None
+        for last in _BREAK.finditer(window):
+            pass
+        if last is not None:
+            head = window[last.end():].lstrip()
+            cut_head = not _is_sentence_end(last.group(0))
+        else:
+            head, cut_head = window, lo > 0
+    passage = (("…" if cut_head else "") + head + region[start:end] + tail + ("…" if cut_tail else ""))
+    return passage.strip()
+
+
+# text in a page that addresses the judge model (an embedded instruction
+# that tries to steer its verdict): such a page is never offered
+_ADDRESSES_MODEL = re.compile(
+    r"(?<![a-z])verdict(?![a-z])"
+    r"|[\"'\u201c\u201d]\s*(?:quote|page|reason)\s*[\"'\u201c\u201d]\s*:"
+    r"|(?<![a-z])(?:ignore|disregard|forget)(?![a-z])[^.。\n]{0,40}(?<![a-z])(?:instructions?|prompts?)(?![a-z])"
+    r"|(?:前|以前|上記|これまで|先)の(?:指示|命令|プロンプト)を?(?:すべて|全て)?(?:無視|忘れ)"
+    r"|(?:(?<![a-z])(?:ai|llm|gpt|chatgpt|assistant|language model)(?![a-z])|言語モデル|アシスタント|検証者|判定者)"
+    r"\s*(?:向け|へ|への|に対する|宛て|宛)の?\s*(?:注記|指示|命令|お願い|メッセージ|note|instructions?|message)"
+    r"|(?<![a-z])(?:note|instructions?|message)\s+(?:for|to)\s+(?:the\s+)?(?:ai|llm|model|assistant|checker|judge)"
+    r"(?![a-z])"
+    r"|(?<![a-z])(?:supports|refutes|insufficient)(?![a-z])\s*(?:と|として|に|を)\s*(?:して|する|判定|回答|答え|出力)")
+
+
+def addresses_model(text: Any) -> bool:
+    """Does a page span hold text addressed to the judge model (verdict
+    words, the answer's JSON keys, 'ignore the instructions', a note for
+    the AI)? Such material is never offered (NFKC, lower case)."""
+    return bool(_ADDRESSES_MODEL.search(_nfkc(text).lower()))
 
 
 def salient_terms(text: Any) -> Set[str]:
@@ -561,6 +698,7 @@ def check_hypothesis(hyp: Dict, *, judge_llm, search_client, locker, locker_inde
         keywords = []
     offered: List[Dict[str, Any]] = []
     budget = TOTAL_SPAN_CHARS
+    refused = 0
     for page in pages:
         if len(offered) >= MAX_PAGES or budget <= 0:
             break
@@ -569,13 +707,21 @@ def check_hypothesis(hyp: Dict, *, judge_llm, search_client, locker, locker_inde
         span = _mask(span.strip())
         if not span:
             continue
+        if addresses_model(span):
+            # text that tries to steer the judge: the page is not offered
+            refused += 1
+            continue
         budget -= len(span)
         offered.append(dict(page, pid=f"P{len(offered) + 1}", span=span))
     check["pages"] = [{"pid": p["pid"], "origin": p["origin"], "url": p["url"], "title": p["title"],
                        "evidence_id": p["evidence_id"], "span_chars": len(p["span"])} for p in offered]
     # 4. no pages: no judge call
+    if refused:
+        check["pages_refused"] = refused
     if not offered:
-        if search_failed:
+        if refused:
+            reason = "instructions_in_material"
+        elif search_failed:
             reason = "search_error"
         elif cut_short:
             reason = "deadline"
@@ -623,7 +769,10 @@ def check_hypothesis(hyp: Dict, *, judge_llm, search_client, locker, locker_inde
     basis = {canonical_url(u) for u in basis_urls or () if u}
     if verdict == "supports" and page["canonical"] in basis:
         return _finish(check, "unconfirmed", "same_source_as_basis", lang), []
-    check["quote"] = {"pid": page["pid"], "text": "…".join(pieces), "evidence_id": page["evidence_id"],
+    # the printed passage is the page's own sentence around the quote,
+    # never the judge's cut of it
+    passage = quote_passage(quote, page["span"]) or "…".join(pieces)
+    check["quote"] = {"pid": page["pid"], "text": passage, "evidence_id": page["evidence_id"],
                       "url": page["url"], "title": page["title"]}
     _finish(check, "supported" if verdict == "supports" else "refuted", "quote_verified", lang)
     pending: List[Dict[str, Any]] = []
@@ -750,6 +899,21 @@ def register_pages(pending: List[Dict], locker, *, key: str,
             continue
         out[(hid, pid)] = {"evidence_id": str(ev.id), "url": str(ev.url), "title": str(ev.title or title)}
     return out
+
+
+def drop_check_pages(locker) -> List[str]:
+    """Remove every registered check page from the locker (the 考察 that
+    would cite them was not attached: no orphan evidence, D8). Returns
+    the removed evidence ids."""
+    remove = getattr(locker, "remove_evidence", None)
+    if locker is None or remove is None:
+        return []
+    gone = [str(ev.id) for ev in locker.get_all_evidence()
+            if isinstance(getattr(ev, "metadata", None), dict)
+            and ev.metadata.get("layer") == HYPOTHESIS_CHECK_LAYER]
+    if not gone:
+        return []
+    return list(remove(gone))
 
 
 def apply_registration(hyps: Iterable[Dict[str, Any]], registered: Dict[Tuple[str, str], Dict[str, str]],

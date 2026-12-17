@@ -68,8 +68,18 @@ SAVING_INSIGHT_LIMITS = {"insight_max_lenses": 3, "insight_max_checks": 3,
                          "insight_max_seconds": 240}
 INSIGHT_SAVING_START_FRACTION = 0.6    # hypotheses only if elapsed <= 60% of the time budget
 INSIGHT_SAVING_END_FRACTION = 0.75     # the stage ends by 75% of the time budget
-# the most characters of the 考察 chapter, per scale
+# the most characters of the 考察 chapter, per scale (Japanese)
 INSIGHT_CHAPTER_MAX_CHARS = {"saving": 3000, "neutral": 4000, "pro": 6000}
+# English takes about this many times the characters for the same content
+INSIGHT_CHAPTER_EN_FACTOR = 1.8
+
+
+def insight_chapter_max_chars(scale: str, language: str = "ja") -> int:
+    """The 考察 chapter's character cap for a scale and report language."""
+    base = INSIGHT_CHAPTER_MAX_CHARS.get(str(scale or ""), INSIGHT_CHAPTER_MAX_CHARS["pro"])
+    return int(round(base * INSIGHT_CHAPTER_EN_FACTOR)) if language == "en" else int(base)
+
+
 # image-reading model (VLM): requests per run in a timed run
 SAVING_VLM_MAX_IMAGES = 6
 # after the time budget is exceeded

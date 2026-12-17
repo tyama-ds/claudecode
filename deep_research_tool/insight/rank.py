@@ -346,8 +346,9 @@ def score_hypothesis(h: Dict[str, Any], *, top_ids: Set[str], key_ids: Set[str],
 def rank_hypotheses(hyps, findings, facts, *, k: int, per_lens: int = 2,
                     key_number_ids: Iterable[str] = ()) -> List[Dict]:
     """Score every hypothesis that was not rejected and select at most
-    ``k``: first the best of each lens (in the order the lenses appear),
-    then the rest by total with at most ``per_lens`` per lens. Swap-in:
+    ``k``: first the best of each lens (the lens with the best hypothesis
+    first, so that when ``k`` is smaller than the number of lenses the
+    weakest lens is the one left out), then the rest by total with at most ``per_lens`` per lens. Swap-in:
     when no selected hypothesis refers to the top finding and an
     unselected one does with a total of at least 0.8 × the k-th total,
     it replaces the k-th (the lowest of its own lens instead when the
@@ -377,17 +378,14 @@ def rank_hypotheses(hyps, findings, facts, *, k: int, per_lens: int = 2,
     k = max(0, int(k or 0))
     per_lens = max(1, int(per_lens or 1))
     selected: List[Dict[str, Any]] = []
-    lens_order: List[str] = []
-    for h in live:
-        if h.get("lens") not in lens_order:
-            lens_order.append(h.get("lens"))
-    # diversity: the best of each lens, in lens order
-    for lens in lens_order:
+    best_of: Dict[Any, Dict[str, Any]] = {}
+    for h in sorted(live, key=sort_key):
+        best_of.setdefault(h.get("lens"), h)
+    # diversity: the best of each lens, the strongest lens first
+    for h in sorted(best_of.values(), key=sort_key):
         if len(selected) >= k:
             break
-        best = sorted((h for h in live if h.get("lens") == lens), key=sort_key)
-        if best:
-            selected.append(best[0])
+        selected.append(h)
 
     def lens_count(lens: Any, among: List[Dict[str, Any]]) -> int:
         return sum(1 for h in among if h.get("lens") == lens)

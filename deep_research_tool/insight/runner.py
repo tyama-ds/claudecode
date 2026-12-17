@@ -280,7 +280,8 @@ def run_insight_pass(inp: InsightInputs) -> Dict:
     except Exception as exc:  # noqa: BLE001 - the calculation layer still stands
         error = f"{type(exc).__name__}: {str(exc)[:160]}"
         st.warn(rec, "error", error=error)
-    st.cancel()
+    # no cancel check here: the registered pages are on disk, so the pass is
+    # returned, saved and marked (a cancel takes effect at the next stage)
 
     # the chapter block of the record (the pipeline renders again at insertion)
     t = _now()

@@ -91,6 +91,7 @@ PIPELINE_LLM_STAGES = {
     "evidence_enhancement": "writing",
     "deep_think": "deep_think",
     "fermi": "fermi",
+    "insight": "insight",
 }
 
 

@@ -265,6 +265,40 @@ class TestGrading:
         _run, g = _grade(full_set, seconds=61.0)
         assert g["chart_read"] == "B"
 
+    def test_a_failed_blank_request_is_not_measured(self, full_set):
+        def blank_timeout(item, prompt):
+            if item.kind == "blank" and prompt == prompts.READ_CHART:
+                return VisionReply("", 180.0, error="Local LLM read inactivity exceeded 180s")
+            return perfect_reply(item, prompt)
+        run, g = _grade(full_set, blank_timeout)
+        assert run["metrics"]["blank_hallucination"] is None
+        assert g["chart_read"] == "B"
+        assert "空白画像で値を作らない（未測定）" in bench.grade_reasons(run["metrics"])["chart_a"]
+
+    def test_a_veto_class_the_run_does_not_use_is_no_removal(self, full_set):
+        def photo_person(item, prompt):
+            if prompt == prompts.CLASSIFY and item.truth.get("class") in ("logo", "banner"):
+                return '{"class": "photo_person", "confidence": 0.9, "what": "人物"}'
+            return perfect_reply(item, prompt)
+        run, g = _grade(full_set, photo_person)
+        m = run["metrics"]
+        assert m["veto_recall"] == 0.0 and m["veto_count"] == 0
+        assert all(v["vetoed"] == 0 for v in m["veto_by_class"].values())
+        assert g["image_check"] == "ng" and g["veto_classes"] == ["logo", "banner"]
+
+    def test_a_slow_model_still_tells_logos_apart(self, full_set):
+        result = _result(full_set, seconds=25.0)
+        assert result["grade"]["image_check"] == "ng"
+        rows = {q: (a, why) for q, a, why in bench._answers(result)}
+        answer, basis = rows["ロゴ・バナーと本物の図を見分けられるか"]
+        assert answer.startswith("見分けられる（ただし次の条件を満たさないため選別には使いません: 応答時間の中央値 25.0秒")
+        assert "100%" in basis
+        assert "見分けられる（ただし" in bench.summary_text(result)
+        assert "十分には見分けられない" not in bench.render_report(result)
+        logo = _result(full_set, logo_happy)
+        assert dict((q, a) for q, a, _w in bench._answers(logo))["ロゴ・バナーと本物の図を見分けられるか"] \
+            == "十分には見分けられない"
+
     def test_transport_errors_count_as_invalid(self, quick_set):
         def errors(item, prompt):
             if item.kind == "logo":
@@ -389,8 +423,8 @@ def profile_dir(tmp_path, monkeypatch):
 
 
 def _result(items, behaviour=perfect_reply, model="qwen2.5vl:7b", base_url="http://127.0.0.1:11434",
-            created=None, set_name="full"):
-    run = bench.run_bench(FakeVisionClient(items, behaviour), items)
+            created=None, set_name="full", seconds=1.0):
+    run = bench.run_bench(FakeVisionClient(items, behaviour, seconds=seconds), items)
     return bench.make_result(run, model=model, base_url=base_url, backend="ollama", set_name=set_name,
                              seed=SEED, created=created or datetime(2026, 12, 17, 10, 0, 0))
 

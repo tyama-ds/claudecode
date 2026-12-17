@@ -212,13 +212,13 @@ class TestStatements:
         statements = build_statements(ledger)
         extra, found = check([], statements, units)
         (d,) = of_kind(found, "direction_conflict")
-        assert d["title"] == "同じ話題で向きが逆の記述が2件（判定: 方向語の対）"
+        assert d["title"] == "同じ話題（共通の語: 国内、EV、充電器、設置台数）で向きが逆の記述が2件（判定: 方向語の対）"
         assert [q["direction"] for q in d["quotes"]] == ["up", "down"]
         assert [q["text"] for q in d["quotes"]] == [self.UP, self.DOWN]
         assert d["statements"] == [statements[0]["id"]]
         (calc,) = [c for c in extra if c["id"] in d["calcs"]]
         assert calc["rule"] == "count" and calc["value"] == 2 and calc["formula"] == ""
-        assert "拡大／縮小" in calc["method"]
+        assert "拡大／縮小" in calc["method"] and "文字の重なり 100% で判定" in calc["method"]
 
     def test_the_same_page_and_negated_words_are_skipped(self):
         same_page = [unit(self.UP, NEWS, "1"), unit(self.DOWN, NEWS + "?utm_source=x", "3")]
@@ -374,6 +374,52 @@ class TestRanking:
                                            "s0", "s1", "s2", "s3"]
         assert all(f["key"] != "d0" for f in pro)                     # a low discrepancy is never printed
         assert X.PRINT_CAPS["saving"] == {"findings": 5, "growth": 1, "discrepancy": 2, "gaps": 2}
+
+
+class TestReviewFixes:
+
+    def test_two_unnamed_markets_of_different_pages_are_a_scope_question(self):
+        _x, found = check([F("f1", "", "市場規模", 2023, 800, "億円", sections=("2",)),
+                           F("f2", "", "市場規模", 2023, 5, "兆円", url=NEWS, sections=("4",))])
+        (d,) = of_kind(found, "discrepancy")
+        assert [e["code"] for e in d["explanations"]] == ["market_scope"] and d["severity"] == "medium"
+
+    def test_a_percent_discrepancy_title_is_unsigned(self):
+        _x, found = check([F("f1", "A社", "営業利益率", 2023, 12, "%"),
+                           F("f2", "A社", "営業利益率", 2023, 15, "%", url=NEWS)])
+        (d,) = of_kind(found, "discrepancy")
+        assert d["title"] == "A社の営業利益率 2023年は、出典によって 12% と 15%（差 3.0 pt）"
+        assert d["title_en"].endswith("(3.0 pt apart)")
+
+    def test_a_negative_operand_is_in_parentheses(self):
+        extra, _f = check(TestNumericTension().series(90))
+        gap = next(c for c in extra if c["rule"] == "growth_gap")
+        assert gap["formula"] == "0.2 - (-0.0345) = 0.235"
+
+    def test_forecasts_and_stated_rates_count_as_base_rate_material(self):
+        texts = ("需要が拡大している", "生産能力の増強が続く", "価格が下がっている", "過去の転換と似ている",
+                 "競合の参入が相次ぐ")
+        statements = TestGaps().statements(*texts)
+        for fact, gap in ((F("f1", "A社", "販売台数", 2023, 50, "万台"), True),
+                          (F("f1", "A社", "販売台数", 2030, 50, "万台", forecast=True), False),
+                          (F("f1", "A社", "販売台数 年平均成長率", 2024, 5, "%", span=(2020, 2024)), False)):
+            _x, found = check([fact], statements)
+            assert ("base_rate" in [f["lens_hint"] for f in of_kind(found, "gap_viewpoint")]) is gap
+        extra, found = check([F("f1", "A社", "販売台数", 2023, 50, "万台")], statements)
+        g = next(f for f in of_kind(found, "gap_viewpoint") if f["lens_hint"] == "base_rate")
+        calc = next(c for c in extra if c["id"] in g["calcs"])
+        assert calc["method"].endswith("を含む指標名・記述と、見通しの値・記載の成長率を数えた")
+
+    def test_a_repeat_takes_no_place_under_the_caps(self):
+        fs = [{"id": "x1", "kind": "pace", "calcs": ["k3", "k1", "k2"], "interest": 0.9, "key": "a"},
+              {"id": "x2", "kind": "growth", "calcs": ["k1"], "interest": 0.8, "key": "b"},
+              {"id": "x3", "kind": "growth", "calcs": ["k2"], "interest": 0.7, "key": "c"},
+              {"id": "x4", "kind": "growth", "calcs": ["k4"], "interest": 0.6, "key": "d"},
+              {"id": "x5", "kind": "growth", "calcs": ["k5"], "interest": 0.5, "key": "e"},
+              {"id": "x6", "kind": "share", "calcs": ["k5"], "interest": 0.4, "key": "f"}]
+        assert [f["id"] for f in X.select_printed(fs, "pro")] == ["x1", "x4", "x5"]
+        # one growth at saving: x5 is not printed, so x6 is no repeat of it
+        assert [f["id"] for f in X.select_printed(fs, "saving")] == ["x1", "x4", "x6"]
 
 
 def test_keys_and_ids_are_stable_across_runs(tmp_path):

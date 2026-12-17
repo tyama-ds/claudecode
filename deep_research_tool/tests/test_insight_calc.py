@@ -251,7 +251,7 @@ class TestPace:
         assert gap["formula"] == "0.1 / 0.02 = 5"
         assert gap["args"] == {"hist": ["f1", "f2"], "fc": ["f2", "f3"], "op": "ratio"}
         assert fnd["severity"] == "high" and fnd["calcs"][0] == gap["id"]
-        assert "の 5倍" in fnd["title"]
+        assert fnd["title"] == "A社の売上高の見通し（2023→2026年）の年平均成長率 10.0% は、実績（2020→2023年）の 2.0% の約5倍"
         assert_recompute(calcs, facts)
 
     def test_a_sign_flip_and_a_stated_outlook_rate(self):
@@ -326,6 +326,84 @@ class TestShares:
         fc = F("f2", "A社", "売上高", 2023, 100, "億円", forecast=True)
         calcs, _f, refusals = run(F("f1", "", "市場規模", 2023, 1000, "億円"), fc)
         assert calcs == [] and refusals == {"forecast": 1}
+
+
+# ----------------------------------------------------------------------
+# review fixes: which stated rates are CAGRs, disputed values, peers
+# ----------------------------------------------------------------------
+
+class TestReviewFixes:
+
+    def test_a_cumulative_growth_rate_is_not_read_as_a_cagr(self):
+        facts = [F("f1", "A社", "売上高", 2019, 100, "億円"), F("f2", "A社", "売上高", 2024, 150, "億円"),
+                 F("f3", "A社", "売上高 成長率", 2024, 50, "%", span=(2019, 2024))]
+        assert C.is_stated_growth(facts[2]) and not C.is_stated_cagr(facts[2])
+        assert not {"stated_vs_implied", "pace"} & set(kinds(run(*facts)[1]))
+        assert C.is_stated_cagr(F("f4", "A社", "売上高 年平均成長率", 2024, 5, "%", span=(2019, 2024)))
+        assert C.is_stated_cagr(F("f5", "A社", "売上高 成長率", 2024, 5, "%", span=(2023, 2024)))
+        assert C.is_stated_cagr(F("f6", "A社", "売上高 CAGR", 2024, 5, "%", span=(2019, 2024)))
+
+    def test_an_unnamed_rate_needs_its_metric_in_its_own_sentence(self):
+        facts = [F("f1", "A社", "従業員数", 2019, 1000, "人"), F("f2", "A社", "従業員数", 2024, 1100, "人"),
+                 F("f3", "A社", "年平均成長率", 2024, 10, "%", span=(2019, 2024))]
+        assert C.growth_target(facts[2]) == ("", "")
+        assert "stated_vs_implied" not in kinds(run(*facts)[1])
+        facts[2]["raw_text"] = "A社の従業員数の年平均成長率は10%だった"
+        assert "stated_vs_implied" in kinds(run(*facts)[1])
+
+    def test_a_fiscal_rate_is_not_set_against_calendar_values(self):
+        facts = [F("f1", "A社", "売上高", 2019, 100, "億円"), F("f2", "A社", "売上高", 2024, 160, "億円"),
+                 F("f3", "A社", "売上高 年平均成長率", 2024, 5, "%", span=(2019, 2024), fiscal=True)]
+        assert "stated_vs_implied" not in kinds(run(*facts)[1])
+        facts[2]["fiscal"] = False
+        assert "stated_vs_implied" in kinds(run(*facts)[1])
+
+    def test_a_past_rate_is_not_the_outlook(self):
+        def facts(span, metric="売上高 伸び率"):
+            return [F("f1", "A社", "売上高", 2019, 100, "億円"), F("f2", "A社", "売上高", 2024, 128, "億円"),
+                    F("f3", "A社", metric, 2024, 15, "%", span=span, url=NEWS)]
+        for span in ((2023, 2024), (2024, 2025)):        # one-year rates: annual, but already past
+            assert C.is_stated_cagr(facts(span)[2])
+            assert "pace" not in kinds(C.compute(facts(span), current_year=2026)[1]), span
+        calcs, findings, _r = C.compute(facts((2024, 2028), "売上高 年平均成長率"), current_year=2026)
+        (fnd,) = [f for f in findings if f["kind"] == "pace"]
+        assert "見通し（2024→2028年）" in fnd["title"] and "実績（2019→2024年）" in fnd["title"]
+
+    def test_a_disputed_part_is_chosen_by_date_and_named(self):
+        blog = "https://blog.example.com/c"
+        facts = [F("f1", "", "市場規模", 2023, 1000, "億円"),
+                 F("f2", "A社", "売上高", 2023, 600, "億円", url=NEWS),
+                 F("f3", "A社", "売上高", 2023, 400, "億円", url=blog),
+                 F("f4", "B社", "売上高", 2023, 500, "億円")]
+        facts[1]["published_date"], facts[2]["published_date"] = "2023-05-01", "2024-02-01"
+        for order in (facts, facts[::-1]):
+            calcs, findings, _r = run(*order)
+            a = next(c for c in calcs if c["rule"] == "share" and "f3" in c["inputs"])
+            assert a["display"] == "40.0%" and not any("f2" in c["inputs"] for c in calcs)
+            assert "A社の売上高（2023年）は出典によって 400億円・600億円 と異なります。ここでは 400億円 で計算しました" \
+                in a["caveats"]
+            # 400 + 500 is within the whole whichever value is right: no sum finding
+            assert "sum_vs_total" not in kinds(findings)
+
+    def test_a_share_uses_the_market_on_the_parts_own_page(self):
+        facts = [F("f1", "", "市場規模", 2023, 800, "億円", url=GOV), F("f2", "", "市場規模", 2023, 5, "兆円", url=NEWS),
+                 F("f3", "A社", "売上高", 2023, 300, "億円", url=GOV)]
+        calcs, _f, _r = run(*facts)
+        (share,) = [c for c in calcs if c["rule"] == "share"]
+        assert share["formula"] == "300 / 800 = 0.375" and "disputed0" in share["caveat_codes"]
+
+    def test_printed_operands_reproduce_the_result(self):
+        assert C.fmt_operands(lambda a, b: a / b, 0.25992 / 0.10753, 0.25992, 0.10753) == ["0.2599", "0.1075"]
+        assert C.fmt_operands(lambda a, b: a - b, 0.1447 + 0.0286, 0.1447, -0.0286) == ["0.1447", "(-0.0286)"]
+        assert C.fmt_operands(lambda a, b: a / b, 0.1 / 0.02, 0.1, 0.02) == ["0.1", "0.02"]
+
+    def test_growth_rates_rank_by_their_distance_from_their_peers(self):
+        facts = [F("a0", "A社", "売上高", 2020, 100, "億円"), F("a1", "A社", "売上高", 2023, 110, "億円"),
+                 F("b0", "B社", "売上高", 2020, 100, "億円"), F("b1", "B社", "売上高", 2023, 112, "億円"),
+                 F("c0", "C社", "売上高", 2020, 100, "億円"), F("c1", "C社", "売上高", 2023, 200, "億円")]
+        _c, findings, _r = run(*facts)
+        surprise = {f["facts"][0][0]: f["surprise"] for f in findings if f["kind"] == "growth"}
+        assert surprise["c"] == 1.0 and surprise["b"] == 0.5 and 0.5 < surprise["a"] < 1.0
 
 
 # ----------------------------------------------------------------------

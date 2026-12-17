@@ -222,6 +222,8 @@ def summary(record: Dict) -> Dict:
     counts = record.get("counts") or {}
     chapter = record.get("chapter") or {}
     files = _file_names(record)
+    shown = {str(i) for i in (chapter.get("printed") or {}).get("hypotheses") or []}
+    printed = [h for h in selected if str(h.get("id") or "") in shown]
     return {
         "status": record.get("status"),
         "key": record.get("key"),
@@ -235,6 +237,13 @@ def summary(record: Dict) -> Dict:
             "supported": sum(1 for h in selected if verdict(h) == "supported"),
             "refuted": sum(1 for h in selected if verdict(h) == "refuted"),
             "unconfirmed": sum(1 for h in selected if verdict(h) not in ("supported", "refuted")),
+        },
+        # the hypotheses the chapter prints (the size cap can leave some out)
+        "hypotheses_printed": {
+            "total": len(printed),
+            "supported": sum(1 for h in printed if verdict(h) == "supported"),
+            "refuted": sum(1 for h in printed if verdict(h) == "refuted"),
+            "unconfirmed": sum(1 for h in printed if verdict(h) not in ("supported", "refuted")),
         },
         "llm_calls": int(counts.get("llm_lens") or 0) + int(counts.get("llm_judge") or 0),
         "searches": int(counts.get("searches") or 0),
@@ -250,7 +259,8 @@ def summary(record: Dict) -> Dict:
 # ----------------------------------------------------------------------
 
 _STATUS_JA = {"complete": "完了", "partial": "一部（時間切れ・失敗あり）", "calc_only": "計算の層だけ",
-              "empty": "材料なし（章なし）", "failed": "仮説の段階でエラー"}
+              "empty": "材料なし（章なし）", "failed": "仮説の段階でエラー",
+              "not_attached": "章を載せず（書式の確認の失敗・エラー）"}
 _EXCLUDED_JA = {"derived": "導出値（プログラムの計算）", "fermi": "推定・補間", "no_evidence": "出典が台帳に無い",
                 "no_metric": "指標名なし", "no_subject": "主体なし", "bad_value": "値が数でない",
                 "bad_unit": "単位が読めない", "period_unknown": "時期が分からない",
@@ -264,7 +274,8 @@ _REJECT_JA = {"no_basis": "台帳の ID がない", "new_number": "台帳にな�
 _REASON_JA = {"quote_verified": "引用を確認", "no_material": "材料なし", "no_web_search": "Web 検索なし",
               "insufficient": "判断できない", "quote_not_found": "引用が資料に無い", "quote_unrelated": "引用が無関係",
               "same_source_as_basis": "もとの出典と同じ", "judge_failed": "判定の失敗", "search_error": "検索の失敗",
-              "deadline": "時間切れ", "not_registered": "出典に登録できない"}
+              "deadline": "時間切れ", "not_registered": "出典に登録できない",
+              "instructions_in_material": "資料に判定への指示のような文"}
 _SKIP_JA = {"deadline": "時間切れ", "start_gate": "開始時の時間の目安", "time_budget": "時間の目安を超過",
             "checks_zero": "確認数 0", "lenses_zero": "視点数 0", "small_digest": "台帳が小さい", "no_llm": "LLM なし"}
 

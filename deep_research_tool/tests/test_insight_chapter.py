@@ -199,37 +199,36 @@ GOLDEN_JA = """\
 - 【計算】台帳の数値 5件と記述 1件のうち、競合の位置に当たるもの: 0件
   - 数え方: 競合・競争・シェア・参入・代替・首位・寡占・撤退 を含む指標名・記述を数えた
 - 【計算】台帳の数値 5件と記述 1件のうち、歴史（過去の似た転換）に当たるもの: 0件
-  - 数え方: 過去・歴史・前例・かつて・当時・以前・これまで・転換・普及の速 を含む指標名・記述を数えた
-- 【計算】台帳の数値 5件と記述 1件のうち、基準率に当たるもの: 0件
-  - 数え方: 見通し・予測・予想・成長率・平均・典型・見込み を含む指標名・記述を数えた
+  - 数え方: 過去・歴史・前例・かつて・当時・以前・これまで・転換・普及の速さ を含む指標名・記述を数えた
 
 ### 別の視点からの仮説
 - 【仮説・裏づけあり】（視点: 基準率）長期の見通しは実績より楽観的になりやすく、見通しの値は下方修正されるのではないか
   - 正しければ（LLM の見立て）: 見通しの値が下がる
   - 誤りと言える条件（LLM の見立て）: 長期見通しがおおむね達成されているという統計
-  - 【計算】（もとにした台帳）国内EV販売台数の年平均成長率（2024→2030年、6年）（終点は見通し値）: 30.8%（式: (60 / 12)^(1/6) - 1 = 0.308）
+  - 【計算】（もとにした台帳）国内EV販売台数の年平均成長率（2024→2030年、6年）（終点は見通し値）: 30.8%（式は「数値を突き合わせて分かること」の項に記載）
   - 確かめ方: 「長期見通し 下方修正 傾向」で検索し、1 ページを読んだ
-  - 確認結果: 裏づけあり（次の記述が仮説と整合する）
+  - 確認結果: 裏づけあり（LLM の判定: 次の記述が仮説と整合する）
   - 【事実】（確認で見つかった記述）「業界の長期見通しは実績より楽観的になりやすく、下方修正される例が多い」 [SOURCE 4]
 - 【仮説・反証あり】（視点: 工学 ― ボトルネック）充電設備の整備の遅れが2027年以降の伸びを抑えるのではないか
   - 正しければ（LLM の見立て）: 見通しの伸びは前提より低くなる
   - 誤りと言える条件（LLM の見立て）: 充電設備の整備が販売の伸びを上回っているという記述
-  - 【計算】（もとにした台帳）国内EV販売台数の年平均成長率（2024→2030年、6年）（終点は見通し値）: 30.8%（式: (60 / 12)^(1/6) - 1 = 0.308）
+  - 【計算】（もとにした台帳）国内EV販売台数の年平均成長率（2024→2030年、6年）（終点は見通し値）: 30.8%（式は「数値を突き合わせて分かること」の項に記載）
   - 【事実】（もとにした台帳）「政府は2025年度に充電設備の補助金を縮小する方針である」 [SOURCE 5]
   - 確かめ方: 「充電設備 整備計画 進捗」で検索し、2 ページを読んだ（うち集めた資料 1 ページ）
-  - 確認結果: 反証あり（次の記述が仮説と合わない）
+  - 確認結果: 反証あり（LLM の判定: 次の記述が仮説と合わない）
   - 【事実】（確認で見つかった記述）「充電設備の設置数は販売台数の伸びを上回るペースで増えている」 [SOURCE 6]
 - 【仮説・未確認】（視点: 規制・制度）補助金の縮小が購入の前倒しを生み、2025年の販売を一時的に押し上げるのではないか
   - 【事実】（もとにした台帳）「政府は2025年度に充電設備の補助金を縮小する方針である」 [SOURCE 5]
   - 確かめ方: 集めた資料の中で探し、1 ページを読んだ
   - 確認結果: 未確認（判断できる記述は見つかりませんでした）
 - 【仮説・未確認】（視点: 歴史 ― 過去の似た転換）初期の購入者層が一巡すると、伸び率が鈍る時期が来るのではないか
-  - 【計算】（もとにした台帳）B社の売上高 2023年は、出典によって 120億円 と 150億円（差 20.0%）（式: (150 - 120) / 150 = 0.2）
+  - 【計算】（もとにした台帳）B社の売上高 2023年は、出典によって 120億円 と 150億円（差 20.0%）（式は「出典どうしの食い違い・章どうしの緊張」の項に記載）
   - 確認結果: 未確認（時間の目安に達したため確かめていません）
 
 ### この章の範囲と限界
 - 計算は単位・期間・範囲・通貨がそろう値どうしだけです。通貨の換算・物価の調整・補間はしていません。
 - 仮説は LLM（local-14b）が台帳を読んで立てたもので、質はモデルに左右されます。確かめたのは上位 4 件で、ほかの 2 件は insight_dbf03c23.md にあります。
+- 「裏づけあり」「反証あり」の向きは LLM（local-14b）の判定です。プログラムが確かめたのは、引用した文が資料にそのまま在ることと、仮説と語を共有することだけです（判定への指示のような文を含む資料は使っていません）。
 - 時間の目安に達したため、仮説 1 件は確かめていません。
 - 食い違いの「理由の候補」は出典の属性から挙げたもので、確かめていません。
 """
@@ -279,29 +278,30 @@ Separate from the body, this chapter collects what the program found by cross-ch
 - 【Hypothesis: supported】(viewpoint: base rates) Long-term outlooks tend to be optimistic, so the outlook value may be revised down
   - If true (the LLM's view): the outlook value falls
   - Wrong if (the LLM's view): long-term outlooks are mostly met
-  - 【Calculation】(basis in the ledger) CAGR of EV sales in Japan (2024→2030, 6 years) (end value is a forecast): 30.8% (formula: (600 / 120)^(1/6) - 1 = 0.308)
+  - 【Calculation】(basis in the ledger) CAGR of EV sales in Japan (2024→2030, 6 years) (end value is a forecast): 30.8% (formula under “What the numbers show when combined” above)
   - How checked: searched for "long-term outlook revisions" and read 1 page(s)
-  - Result: supported (the passage below is consistent with the hypothesis)
+  - Result: supported (the LLM's judgement: the passage below is consistent with the hypothesis)
   - 【Fact】(passage found by the check) “Long-term industry outlooks tend to be optimistic and are often revised down” [SOURCE 4]
 - 【Hypothesis: refuted】(viewpoint: engineering, bottlenecks) Slow charging station build-out may hold back growth after 2027
   - If true (the LLM's view): growth falls short of the outlook
   - Wrong if (the LLM's view): charging stations grow faster than sales
-  - 【Calculation】(basis in the ledger) CAGR of EV sales in Japan (2024→2030, 6 years) (end value is a forecast): 30.8% (formula: (600 / 120)^(1/6) - 1 = 0.308)
+  - 【Calculation】(basis in the ledger) CAGR of EV sales in Japan (2024→2030, 6 years) (end value is a forecast): 30.8% (formula under “What the numbers show when combined” above)
   - 【Fact】(basis in the ledger) “The government plans to cut subsidies for charging stations in fiscal 2025” [SOURCE 5]
   - How checked: searched for "charging stations build-out" and read 2 page(s) (1 of them from the collected material)
-  - Result: refuted (the passage below contradicts the hypothesis)
+  - Result: refuted (the LLM's judgement: the passage below contradicts the hypothesis)
   - 【Fact】(passage found by the check) “The number of charging stations is growing faster than EV sales” [SOURCE 6]
 - 【Hypothesis: unconfirmed】(viewpoint: regulation and institutions) The subsidy cut may pull purchases forward and lift sales in 2025 for a while
   - 【Fact】(basis in the ledger) “The government plans to cut subsidies for charging stations in fiscal 2025” [SOURCE 5]
   - How checked: looked in the collected material and read 1 page(s)
   - Result: unconfirmed (no passage allowed a judgement)
 - 【Hypothesis: unconfirmed】(viewpoint: history, similar past transitions) Growth may slow once the early adopters have all bought
-  - 【Calculation】(basis in the ledger) revenue of Company B 2023: 120 USD million and 150 USD million depending on the source (20.0% apart) (formula: (150 - 120) / 150 = 0.2)
+  - 【Calculation】(basis in the ledger) revenue of Company B 2023: 120 USD million and 150 USD million depending on the source (20.0% apart) (formula under “Where the cited figures disagree” above)
   - Result: unconfirmed (not checked because the time budget was reached)
 
 ### Scope and limits of this chapter
 - Calculations combine only values with the same unit, period, scope and currency. There is no currency conversion, no inflation adjustment and no interpolation.
 - The hypotheses were proposed by an LLM (local-14b) reading the ledger; their quality depends on the model. The top 4 were checked; the other 2 are in insight_dbf03c23.md.
+- Whether a passage supports or refutes a hypothesis is the judgement of an LLM (local-14b). The program only checked that the quoted sentence is in the material word for word and shares words with the hypothesis (material with text addressed to the checking model was not used).
 - Hypotheses left unchecked because the time budget was reached: 1.
 - The "candidate reasons" for disagreements come from the sources' attributes and were not checked.
 """
@@ -455,10 +455,14 @@ class TestTensionKinds:
         quoted = [line for line in tension.split("\n") if line.startswith("  - " + LABELS[language]["fact"] + left)]
         assert len(quoted) == 4 and all(right + (" (chapter " if language == "en" else "（第") in q for q in quoted)
         assert CONTINUATIONS[language]["calc"][3] in tension          # 数え方: / How counted:
-        assert [s["url"] for s in sources][:2] == [NEWS, GOV]
+        # the two growth calcs are nested in the numeric tension, so they are
+        # not printed again as their own items
+        assert "### " + HEADINGS[language]["combined"] not in md
+        assert [x["kind"] for x in rec["findings"] if x["kind"] == "growth"] == ["growth", "growth"]
+        assert [s["url"] for s in sources][:2] == [GOV, NEWS]
         limits = md.split("### " + HEADINGS[language]["limits"] + "\n", 1)[1]
-        assert ("時間の目安に近いため、仮説を省きました。" if language == "ja"
-                else "The hypotheses were left out because the time budget was nearly used up.") in limits
+        assert ("時間の目安を超えたため、仮説を省きました。" if language == "ja"
+                else "The hypotheses were left out because the time budget was exceeded.") in limits
 
 
 # ----------------------------------------------------------------------
@@ -497,10 +501,25 @@ class TestValidateLayers:
         rec, md = ja
         bad = swap(md, "  - 式: (12 / 6.1)^(1/4) - 1 = 0.184\n", "")
         assert has(problems_of(bad, rec), "rule 2: a calculation without its formula or counting rule")
-        bad = md.replace("  - 数え方: 見通し・予測・予想・成長率・平均・典型・見込み を含む指標名・記述を数えた\n", "")
+        bad = md.replace("  - 数え方: 競合・競争・シェア・参入・代替・首位・寡占・撤退 を含む指標名・記述を数えた\n", "")
         assert bad != md and has(problems_of(bad, rec), "rule 2: a calculation without its formula or counting rule")
-        bad = md.replace("（式: (60 / 12)^(1/6) - 1 = 0.308）", "", 1)
+        # an inline calculation (nested in another item) keeps its formula too
+        rec = TestTensionKinds().record()
+        md, _s = render_insight_chapter(rec, language="ja")
+        assert validate_layers(md, rec, "ja") == []
+        bad = md.replace("（式: (172.8 / 100)^(1/3) - 1 = 0.2）", "", 1)
         assert bad != md and has(problems_of(bad, rec), "rule 2: a calculation without its formula")
+
+    def test_rule2_back_references(self, ja):
+        rec, md = ja
+        ref = "（式は「数値を突き合わせて分かること」の項に記載）"
+        assert md.count(ref) == 2 and "0.308）" not in md.split("### 別の視点からの仮説", 1)[1]
+        # a back-reference must name the section that prints the calculation
+        bad = md.replace(ref, "（式は「台帳に足りない点」の項に記載）", 1)
+        assert bad != md and has(problems_of(bad, rec), "rule 2")
+        # and that section must print it with its formula
+        bad = swap(md, "  - 式: (60 / 12)^(1/6) - 1 = 0.308\n", "")
+        assert has(problems_of(bad, rec), "rule 2")
 
     def test_rule2_key_points(self, ja):
         rec, md = ja
@@ -566,7 +585,7 @@ class TestValidateLayers:
         bad = swap(md, "「充電設備の設置数は販売台数の伸びを上回るペースで増えている」",
                    "充電設備の設置数は販売台数の伸びを上回るペースで増えている")
         assert has(problems_of(bad, rec), "rule 5: the quoted passage is missing after the result")
-        bad = swap(md, "  - 確認結果: 反証あり（次の記述が仮説と合わない）\n", "")
+        bad = swap(md, "  - 確認結果: 反証あり（LLM の判定: 次の記述が仮説と合わない）\n", "")
         assert has(problems_of(bad, rec), "rule 5: a decided hypothesis without its result line")
 
     def test_rule6_limits_hold_no_label_and_no_source(self, ja):
@@ -608,13 +627,14 @@ class TestValidateLayers:
 
 class TestSizeCap:
 
-    PHASE_A = ["x004", "x005", "x006", "x002", "x003"]      # gaps, then combined by interest
+    PHASE_A = ["x004", "x005", "x002", "x003"]      # gaps, then combined by interest
 
     def test_drop_order(self):
         rec, full, _s = rendered("ja")
         gaps = [x["id"] for x in rec["findings"] if x["kind"].startswith("gap_")]
         combined = [x["id"] for x in rec["findings"] if x["kind"] == "growth"]
-        assert gaps == ["x004", "x005", "x006"] and combined == ["x002", "x003"]
+        # no base-rate gap: the 2030 outlook is a base-rate item
+        assert gaps == ["x004", "x005"] and combined == ["x002", "x003"]
         seen_findings, seen_hyps = [], []
         saw_top_drop = False
         for cap in range(len(full) - 1, 600, -40):
@@ -631,7 +651,7 @@ class TestSizeCap:
             assert dropped["findings"] == order[:len(dropped["findings"])]
             assert dropped["hypotheses"] == ["h04", "h03", "h02", "h01"][:len(dropped["hypotheses"])]
             if dropped["hypotheses"]:
-                assert dropped["findings"][:5] == self.PHASE_A
+                assert dropped["findings"][:len(self.PHASE_A)] == self.PHASE_A
             if "x001" in dropped["findings"]:
                 saw_top_drop = True
                 section = md.split("### 別の視点からの仮説\n", 1)[1].split("\n### ", 1)[0]
@@ -641,7 +661,7 @@ class TestSizeCap:
                 assert (f"章の長さの上限のため、計算 {n_f} 件・仮説 {n_h} 件を省きました"
                         f"（insight_dbf03c23.md にあります）。") in md
             seen_findings, seen_hyps = dropped["findings"], dropped["hypotheses"]
-        assert seen_findings[:5] == self.PHASE_A and seen_hyps and saw_top_drop
+        assert seen_findings[:len(self.PHASE_A)] == self.PHASE_A and seen_hyps and saw_top_drop
 
     def test_a_cap_below_the_fixed_text_gives_no_chapter(self):
         rec = golden_record("ja")
@@ -719,6 +739,97 @@ class TestHeadingsAndKey:
         assert line.count("【事実】") == 1 and "[SOURCE 1]" not in line.replace("[SOURCE 4]", "")
         assert not FIGURE_REF.search(md)
         assert validate_layers(md, rec, "ja") == []
+
+
+# ----------------------------------------------------------------------
+# review fixes: hostile text, repeats, routing codes, limits, the cap
+# ----------------------------------------------------------------------
+
+class TestReviewFixes:
+
+    def test_a_nul_in_quoted_text_makes_no_extra_source(self):
+        rec = golden_record("ja")
+        h = next(h for h in rec["hypotheses"] if h["id"] == "h02")
+        h["check"]["quote"]["text"] = "前半\x00https://evil.example/x\x00後半"
+        rec["statements"][0]["text"] = "政府は\x00https://evil.example/y\x00方針である"
+        md, sources = render_insight_chapter(rec, language="ja")
+        # the quoted text may name the address, but it never becomes a source
+        assert "\x00" not in md and "[SOURCE 7]" not in md and len(sources) == 6
+        assert all("evil" not in str(s.get("url")) for s in sources)
+        assert all(s.get("url") and s.get("evidence_id") for s in sources)
+        assert validate_layers(md, rec, "ja") == []
+
+    def test_a_lone_lt_is_neutralised(self):
+        assert "<" not in clean_inline("a <img src=x onerror=alert(1) b", 0)
+        rec = golden_record("ja")
+        h = next(h for h in rec["hypotheses"] if h["id"] == "h02")
+        h["check"]["quote"]["text"] = "長期の見通しは <img src=x onerror=alert(1) 楽観的"
+        h["if_true"] = "見通しが <script 下がる"
+        md, _s = render_insight_chapter(rec, language="ja")
+        assert "<" not in md
+        assert validate_layers(md, rec, "ja") == []
+
+    def test_nested_calcs_are_not_printed_again_and_the_key_point_is_not_repeated(self):
+        rec = TestTensionKinds().record()
+        md, _s = render_insight_chapter(rec, language="ja")
+        # the top line would be the very next line: no 要点 section
+        assert "### 要点" not in md
+        assert md.count("(172.8 / 100)^(1/3) - 1 = 0.2") == 1
+
+    def test_a_routing_code_is_not_a_candidate_reason(self):
+        facts = [F("f1", "A社", "営業利益", 2022, 50, "億円"), F("f2", "A社", "売上高", 2022, 500, "億円"),
+                 F("f3", "A社", "営業利益", 2023, 30, "億円"), F("f4", "A社", "売上高", 2023, 600, "億円")]
+        calcs, findings, _r = C.compute(facts, current_year=YEAR)
+        findings = X.rank_findings(findings, facts, body_texts={})
+        tension = next(x for x in findings if x["kind"] == "numeric_tension")
+        assert tension["explanations"][0]["code"] == "margin_change"
+        rec = {"key": "5", "language": "ja", "scale": "pro", "session_id": "s1", "facts": facts, "calcs": calcs,
+               "findings": findings, "statements": [], "hypotheses": [], "lenses": [], "skipped": [],
+               "inputs": {"store": "classic"}, "web_search": True, "model": {}}
+        for language in ("ja", "en"):
+            md, _s = render_insight_chapter(rec, language=language)
+            assert validate_layers(md, rec, language) == []
+            assert CONTINUATIONS[language]["calc"][2] not in md                 # 理由の候補 / Candidate reasons
+            assert ("各年の実績値（どちらの営業利益率も出典の営業利益と売上高から計算）" if language == "ja"
+                    else "margin") in md
+
+    @pytest.mark.parametrize("reason, ja, en", [
+        ("lenses_zero", "設定で視点の数を 0 にしたため、仮説は立てていません。",
+         "No hypotheses were proposed because the settings allow zero viewpoints."),
+        ("checks_zero", "設定で確かめる仮説の数を 0 にしたため、仮説は立てていません。",
+         "No hypotheses were proposed because the settings allow zero checks."),
+        ("time_budget", "時間の目安を超えたため、仮説を省きました。",
+         "The hypotheses were left out because the time budget was exceeded."),
+        ("start_gate", "時間の目安に近いため、仮説を省きました。",
+         "The hypotheses were left out because the time budget was nearly used up."),
+    ])
+    def test_the_limits_line_matches_the_skip_reason(self, reason, ja, en):
+        for language, text in (("ja", ja), ("en", en)):
+            rec = TestTensionKinds().record()
+            rec["skipped"] = [{"what": "hypotheses", "reason": reason}]
+            md, _s = render_insight_chapter(rec, language=language)
+            limits = md.split("### " + HEADINGS[language]["limits"] + "\n", 1)[1]
+            assert text in limits and validate_layers(md, rec, language) == []
+
+    def test_the_cap_drops_unconfirmed_hypotheses_first(self):
+        def record():
+            rec = golden_record("ja")
+            # the unconfirmed h03 now outranks the refuted h01
+            ranks = {"h01": 3, "h03": 1}
+            for h in rec["hypotheses"]:
+                h["rank"] = ranks.get(h["id"], h["rank"])
+            return rec
+        _md, full_rec = None, record()
+        full, _s = render_insight_chapter(full_rec, language="ja")
+        for cap in range(len(full) - 1, 600, -40):
+            rec = record()
+            md, _s = render_insight_chapter(rec, language="ja", max_chars=cap)
+            if not md:
+                break
+            gone = rec["chapter"]["dropped"]["hypotheses"]
+            assert gone == ["h04", "h03", "h01", "h02"][:len(gone)]
+            assert validate_layers(md, rec, "ja") == []
+        assert "h03" in gone
 
 
 # ----------------------------------------------------------------------

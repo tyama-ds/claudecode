@@ -91,11 +91,14 @@ SHARE_CHANGE_MIN = 0.02
 MARGIN_CHANGE_MIN = 0.02
 SPREAD_RATIO = 1.5
 DEFAULT_SURPRISE = 0.5
+PEER_SPREAD = 0.2               # a growth rate this far from its peers' median is fully surprising
 _MAX_PAIRS_PER_GROUP = 4000
 
 _BASIS_RANK = {dl.BASIS_PUBLISHED: 0, dl.BASIS_CONVERTED: 1, dl.BASIS_SECONDARY: 1}
 _GROWTH_SUFFIX = re.compile(r"[\s・の]*(?:年平均)?(?:成長率|伸び率)$|[\s・の]*cagr$")
 _STATED_GROWTH = re.compile(r"(?:年平均)?(?:成長率|伸び率)$|cagr$")
+# a stated rate that is an annual rate (not the growth over the whole span)
+_ANNUAL_RATE = re.compile(r"年平均|年率|cagr|annual")
 _PER_UNIT_UNIT = re.compile(r"[/／]|当たり|あたり|(?<![a-z])per(?![a-z])")
 
 # ----------------------------------------------------------------------
@@ -105,10 +108,10 @@ _PER_UNIT_UNIT = re.compile(r"[/／]|当たり|あたり|(?<![a-z])per(?![a-z])"
 CAVEATS: Dict[str, Tuple[str, str]] = {
     "definition": ("会社の売上高は市場の定義と一致しない場合があります",
                    "A company's sales may not match the market's definition"),
-    "cross_source": ("別の出典を組み合わせ", "Combines different sources"),
-    "rate_source": ("計算に使った値の出典が、記載された成長率の出典と異なる",
+    "cross_source": ("別々の出典の値を組み合わせています", "Combines values from different sources"),
+    "rate_source": ("計算に使った値は、記載された成長率とは別の出典です",
                     "The values used come from another source than the stated growth rate"),
-    "pace_source": ("過去と見通しで出典が異なる", "The past and the outlook come from different sources"),
+    "pace_source": ("過去と見通しで出典が異なります", "The past and the outlook come from different sources"),
     "scope": ("範囲・定義が違う可能性があります", "The scope or definition may differ"),
 }
 # caveats that lower a finding's confidence (rank_findings)
@@ -210,6 +213,8 @@ def chapter_phrase(sections: Sequence[str], lang: str = "ja") -> str:
         s = str(sid)
         if not s or s.startswith("_"):
             continue
+        if re.fullmatch(r"\d+(?:\.\d+)+", s):
+            return f"{s}節" if lang == "ja" else f"section {s}"
         return (f"第{s}章" if s.isdigit() else f"「{s}」") if lang == "ja" else f"chapter {s}"
     return ""
 
@@ -280,6 +285,23 @@ def is_stated_growth(f: Dict[str, Any]) -> bool:
     return "年平均" in tags or bool(_STATED_GROWTH.search(_norm(f.get("base_metric"))))
 
 
+def is_stated_cagr(f: Dict[str, Any]) -> bool:
+    """A stated growth rate that is an annual rate: one year long, or named
+    so (年平均, 年率, CAGR). '売上高 成長率' over 2019-2024 may be the growth
+    over the whole span: it is never compared with a CAGR."""
+    if not is_stated_growth(f):
+        return False
+    span = f.get("span")
+    try:
+        if isinstance(span, (list, tuple)) and len(span) == 2 and int(span[1]) - int(span[0]) == 1:
+            return True
+    except (TypeError, ValueError):
+        return False
+    _seg, tags = scope_tags(f.get("scope") or "")
+    names = " ".join(_norm(f.get(k)) for k in ("base_metric", "metric_key", "metric"))
+    return "年平均" in tags or bool(_ANNUAL_RATE.search(names))
+
+
 def growth_base_key(metric_key: str) -> str:
     """The level metric a stated growth rate is about: '市場規模 年平均成長率'
     -> '市場規模', '売上高｜年平均' -> '売上高' ('' when it names none)."""
@@ -339,13 +361,69 @@ def _basis_rank(f: Dict[str, Any]) -> int:
     return _BASIS_RANK.get(f.get("basis"), 9)
 
 
+def _published(f: Dict[str, Any]) -> int:
+    """YYYYMMDD of a fact's publication date (0 when unknown)."""
+    m = re.match(r"\s*((?:19|20)\d{2})(?:[-/.](\d{1,2}))?(?:[-/.](\d{1,2}))?", str(f.get("published_date") or ""))
+    if not m:
+        return 0
+    return int(m.group(1)) * 10000 + int(m.group(2) or 0) * 100 + int(m.group(3) or 0)
+
+
 def _best(facts: Iterable[Dict[str, Any]], prefer_url: str = "") -> Optional[Dict[str, Any]]:
+    """The value to use of several: the preferred page's, a published
+    source's, the most recently published, the most important."""
     items = list(facts)
     if not items:
         return None
     return min(items, key=lambda f: (0 if prefer_url and f.get("canonical_url") == prefer_url else 1,
-                                     _basis_rank(f), -float(f.get("importance") or 0.0),
+                                     _basis_rank(f), -_published(f), -float(f.get("importance") or 0.0),
                                      str(f.get("canonical_url") or ""), str(f.get("id") or "")))
+
+
+def _differ(a: float, b: float) -> bool:
+    return abs(a - b) > 0.005 * max(abs(a), abs(b), 1e-300)
+
+
+def disputed_note(chosen: Dict[str, Any], members: Iterable[Dict[str, Any]]) -> Optional[Tuple[str, str]]:
+    """(ja, en) of a caveat saying that the sources disagree on the value a
+    calculation uses, and which one it uses; None when they agree."""
+    values: List[Dict[str, Any]] = []
+    for f in sorted(members, key=lambda f: (float(f["base_value"]), str(f.get("id") or ""))):
+        if all(_differ(float(f["base_value"]), float(v["base_value"])) for v in values):
+            values.append(f)
+    if len(values) < 2:
+        return None
+    year = chosen.get("year")
+    ja = "・".join(fact_text(v) for v in values)
+    en = ", ".join(fact_text(v, "en") for v in values)
+    return (f"{subject(chosen)}（{year}年）は出典によって {ja} と異なります。ここでは {fact_text(chosen)} で計算しました",
+            f"Sources disagree on {subject(chosen, 'en')} ({year}): {en}; {fact_text(chosen, 'en')} is used here")
+
+
+def add_caveat(calc: Dict[str, Any], code: str, texts: Tuple[str, str]) -> None:
+    """A caveat written for this calculation (not from CAVEATS)."""
+    if code in (calc.get("caveat_codes") or []):
+        return
+    calc.setdefault("caveat_codes", []).append(code)
+    calc.setdefault("caveats", []).append(texts[0])
+    calc.setdefault("caveats_en", []).append(texts[1])
+
+
+def fmt_operands(op: Callable[..., float], result: float, *values: float) -> List[str]:
+    """The inputs of a formula as printed: 3 significant digits, more when
+    the printed inputs would not give the printed result; a negative input
+    after the first in parentheses ('0.145 - (-0.0286)')."""
+    shown = fmt_sig(result)
+    n = 3
+    for n in range(3, 9):
+        try:
+            rounded = [float(fmt_sig(v, n).replace(",", "")) for v in values]
+            if fmt_sig(op(*rounded)) == shown:
+                break
+        except (ValueError, ZeroDivisionError, OverflowError):
+            continue
+    texts = [fmt_sig(v, n) for v in values]
+    return [t if i == 0 or not t.startswith("-") else f"({t})" for i, t in enumerate(texts)]
 
 
 # ----------------------------------------------------------------------
@@ -799,8 +877,31 @@ def _growth(ctx: _Ctx) -> None:
                                      calcs=[calc], facts=[s, e], lens_hint="history"))
 
 
+def _growth_peers(ctx: _Ctx) -> None:
+    """A growth rate set against the same metric's rates of other entities
+    over the same years: the further it is from their median, the more
+    surprising (so the clearest contrast ranks first, not a hash)."""
+    groups: Dict[Tuple[Any, ...], List[Tuple[Dict[str, Any], float, str]]] = {}
+    for fnd in ctx.findings:
+        if fnd.get("kind") != "growth" or not fnd.get("_calc_objs"):
+            continue
+        calc = fnd["_calc_objs"][0]
+        s, e = (ctx.by_id[i] for i in calc["inputs"])
+        key = (s["base_metric"], s["scope"], s["base_unit"], bool(s["fiscal"]), int(s["year"]), int(e["year"]),
+               bool(e["forecast"]))
+        groups.setdefault(key, []).append((fnd, float(calc["value"]), str(s["entity_key"])))
+    for members in groups.values():
+        if len({m[2] for m in members}) < 2:
+            continue
+        values = sorted(m[1] for m in members)
+        n = len(values)
+        mid = values[n // 2] if n % 2 else (values[n // 2 - 1] + values[n // 2]) / 2.0
+        for fnd, value, _entity in members:
+            fnd["surprise"] = round(min(1.0, DEFAULT_SURPRISE + abs(value - mid) / PEER_SPREAD), 6)
+
+
 def _stated_vs_implied(ctx: _Ctx) -> None:
-    for st in sorted((f for f in ctx.facts if is_stated_growth(f) and f.get("span")),
+    for st in sorted((f for f in ctx.facts if is_stated_cagr(f) and f.get("span")),
                      key=lambda f: f["id"]):
         y0, y1 = int(st["span"][0]), int(st["span"][1])
         n = y1 - y0
@@ -813,11 +914,17 @@ def _stated_vs_implied(ctx: _Ctx) -> None:
         levels = [f for f in ctx.facts
                   if f["entity_key"] == st["entity_key"] and _level_ok(f) and f["base_unit"] != "%"
                   and f["scope"] == scope and f["year"] in (y0, y1)
+                  and bool(f["fiscal"]) == bool(st["fiscal"])
                   and (f["base_metric"] == gbase if gbase else True)]
         if not gbase:
-            # the rate names no metric: only an unambiguous level metric
+            # the rate names no metric: only an unambiguous level metric that
+            # the rate's own source sentence names
             bases = sorted({f["base_metric"] for f in levels})
             if len(bases) != 1:
+                continue
+            said = _norm(st.get("raw_text"))
+            names = {_norm(f.get(k)) for f in levels for k in ("base_metric", "metric") if f.get(k)}
+            if not any(n and n in said for n in names):
                 continue
         by_source: Dict[str, Dict[int, Dict[str, Any]]] = {}
         for f in sorted(levels, key=lambda f: (bool(f["forecast"]), f["id"])):
@@ -889,7 +996,7 @@ def _stated_vs_implied(ctx: _Ctx) -> None:
 
 
 def _pace(ctx: _Ctx) -> None:
-    stated = [f for f in ctx.facts if is_stated_growth(f) and f.get("span")]
+    stated = [f for f in ctx.facts if is_stated_cagr(f) and f.get("span")]
     for gkey in sorted(ctx.growth, key=str):
         slot = ctx.growth[gkey]
         hist = slot.get("hist")
@@ -907,10 +1014,15 @@ def _pace(ctx: _Ctx) -> None:
             fc_ids = list(fc_calc["inputs"])
             fc_facts = [ctx.by_id[i] for i in fc_ids]
             fc_label = (fc_calc["label"], fc_calc["label_en"])
+            fy0, fy1 = fc_facts[0]["year"], fc_facts[-1]["year"]
         else:
+            # an outlook: it starts at the last actual year (or the one
+            # before) and ends after it, in the future or flagged so
             cands = [f for f in stated if f["entity_key"] == entity_key
                      and growth_target(f) == (base_metric, scope)
-                     and bool(f["fiscal"]) == fiscal and int(f["span"][0]) >= int(he["year"]) - 1]
+                     and bool(f["fiscal"]) == fiscal and int(f["span"][0]) >= int(he["year"]) - 1
+                     and int(f["span"][1]) > int(he["year"])
+                     and (f.get("forecast") or int(f["span"][1]) > ctx.current_year)]
             best = _best(cands, prefer_url=he["canonical_url"])
             if best is None:
                 continue
@@ -919,6 +1031,7 @@ def _pace(ctx: _Ctx) -> None:
             fc_facts = [best]
             fc_label = (f"記載の年平均成長率（{best['span'][0]}→{best['span'][1]}年）",
                         f"stated CAGR ({best['span'][0]}→{best['span'][1]})")
+            fy0, fy1 = best["span"][0], best["span"][1]
         h = hist["value"]
         if h > 0 and fc_value >= PACE_RATIO * h and fc_value - h >= PACE_GAP_MIN:
             surprise = min(1.0, math.log2(fc_value / h) / 2.0)
@@ -929,7 +1042,7 @@ def _pace(ctx: _Ctx) -> None:
             continue
         sources = {f["canonical_url"] for f in fc_facts} | {hs["canonical_url"]}
         caveats = ["pace_source"] if len(sources) > 1 else []
-        fc_txt, h_txt = fmt_sig(fc_value), fmt_sig(h)
+        fc_txt, h_txt = fmt_operands(lambda a, b: a / b, fc_value / h, fc_value, h)
         gap = ctx.add(new_calc(
             "growth_gap", [hs, he] + fc_facts, op="ratio", unit="倍",
             args={"hist": [hs["id"], he["id"]], "fc": fc_ids},
@@ -941,15 +1054,16 @@ def _pace(ctx: _Ctx) -> None:
             continue
         y0, y1 = hs["year"], he["year"]
         if flip:
-            title = (f"{subject(hs)}の年平均成長率は、{y0}→{y1}年の実績では {fmt_pct(h)}、見通しでは "
+            title = (f"{subject(hs)}の年平均成長率は、実績（{y0}→{y1}年）では {fmt_pct(h)}、見通し（{fy0}→{fy1}年）では "
                      f"{fmt_pct(fc_value)}（符号が逆）",
                      f"CAGR of {subject(hs, 'en')}: {fmt_pct(h)} in {y0}→{y1} (actual), {fmt_pct(fc_value)} "
-                     f"in the outlook (opposite sign)")
+                     f"in the outlook ({fy0}→{fy1}; opposite sign)")
         else:
-            title = (f"{subject(hs)}の見通しの年平均成長率 {fmt_pct(fc_value)} は、{y0}→{y1}年の実績の "
-                     f"{fmt_pct(h)} の {fmt_sig(gap['value'])}倍",
-                     f"The outlook CAGR of {subject(hs, 'en')}, {fmt_pct(fc_value)}, is "
-                     f"{fmt_sig(gap['value'])}x the actual {fmt_pct(h)} of {y0}→{y1}")
+            # the title's ratio is rounded (約); the formula shows it exactly
+            title = (f"{subject(hs)}の見通し（{fy0}→{fy1}年）の年平均成長率 {fmt_pct(fc_value)} は、"
+                     f"実績（{y0}→{y1}年）の {fmt_pct(h)} の約{fmt_sig(gap['value'], 2)}倍",
+                     f"The outlook CAGR of {subject(hs, 'en')} ({fy0}→{fy1}), {fmt_pct(fc_value)}, is about "
+                     f"{fmt_sig(gap['value'], 2)}x the actual {fmt_pct(h)} ({y0}→{y1})")
         calcs = [gap, hist] + ([fc_calc] if fc_calc is not None else [])
         ctx.find(new_finding("pace", title=title, calcs=calcs, facts=[hs, he] + fc_facts,
                              severity="high" if flip or gap["value"] >= 3 else "medium",
@@ -979,6 +1093,7 @@ def _shares(ctx: _Ctx) -> None:
                 ctx.refuse("aggregate")
                 continue
             whole = _best(group)
+            whole_disputed = disputed_note(whole, group)
             year = wkey[2]
             # the parts of this whole: one value per entity
             by_entity: Dict[str, List[Dict[str, Any]]] = {}
@@ -991,55 +1106,72 @@ def _shares(ctx: _Ctx) -> None:
                 if ctx.check(p, whole, "share"):
                     continue
                 by_entity.setdefault((p["entity_key"], p["base_metric"]), []).append(p)
-            chosen = [_best(by_entity[k], prefer_url=whole["canonical_url"]) for k in sorted(by_entity)]
-            chosen = [p for p in chosen if p is not None and whole["base_value"] > 0]
+            # one part value per entity; when the sources disagree on the
+            # whole, a part is set against the whole of its own page
+            chosen, whole_of, part_notes = [], {}, {}
+            for k in sorted(by_entity):
+                cands = by_entity[k]
+                own = [w for w in group if any(c["canonical_url"] == w["canonical_url"] for c in cands)]
+                w_for = _best(own) if whole_disputed and own else whole
+                p = _best(cands, prefer_url=w_for["canonical_url"])
+                if p is None or w_for["base_value"] <= 0:
+                    continue
+                chosen.append(p)
+                whole_of[p["id"]] = w_for
+                part_notes[p["id"]] = disputed_note(p, cands)
             if not chosen:
                 continue
             for p in chosen:
+                whole_p = whole_of[p["id"]]
+                notes = [n for n in (part_notes[p["id"]], disputed_note(whole_p, group)) if n]
                 caveats = []
-                if p["base_metric"] in _SALES_METRICS and whole["base_metric"] == "市場規模":
+                if p["base_metric"] in _SALES_METRICS and whole_p["base_metric"] == "市場規模":
                     caveats.append("definition")
-                if p["canonical_url"] != whole["canonical_url"]:
+                if p["canonical_url"] != whole_p["canonical_url"]:
                     caveats.append("cross_source")
                 stated = any(f["entity_key"] == p["entity_key"] and f.get("year") == year
                              and f["base_unit"] == "%" and _STATED_SHARE.search(_norm(f["base_metric"]))
                              for f in ctx.facts)
-                ratio = p["base_value"] / whole["base_value"]
-                conds, a_txt, b_txt = _unit_conditions(whole, p)
+                ratio = p["base_value"] / whole_p["base_value"]
+                conds, a_txt, b_txt = _unit_conditions(whole_p, p)
                 conds = [(f"同じ年（{year}年）の実績値", f"actual values of the same year ({year})")] + conds
                 if ratio > SHARE_OVER:
                     calc = ctx.add(new_calc(
-                        "share", [p, whole], unit="倍", conditions=conds, caveats=caveats + ["scope"],
-                        label=(f"{subject(p)} / {subject(whole)}（{year}年）",
-                               f"{subject(p, 'en')} / {subject(whole, 'en')} ({year})"),
+                        "share", [p, whole_p], unit="倍", conditions=conds, caveats=caveats + ["scope"],
+                        label=(f"{subject(p)} / {subject(whole_p)}（{year}年）",
+                               f"{subject(p, 'en')} / {subject(whole_p, 'en')} ({year})"),
                         formula=lambda v, a=b_txt, b=a_txt: f"{a} / {b} = {fmt_sig(v)}",
                         key_extra=("over",)))
                     if calc is None:
                         continue
+                    for i, note in enumerate(notes):
+                        add_caveat(calc, f"disputed{i}", note)
                     ctx.find(new_finding(
-                        "share", calcs=[calc], facts=[p, whole],
-                        title=(f"{year}年の{subject(p)}（{fact_text(p)}）は{subject(whole)}（{fact_text(whole)}）を"
+                        "share", calcs=[calc], facts=[p, whole_p],
+                        title=(f"{year}年の{subject(p)}（{fact_text(p)}）は{subject(whole_p)}（{fact_text(whole_p)}）を"
                                f"上回る（{calc['display']}）",
                                f"In {year}, {subject(p, 'en')} ({fact_text(p, 'en')}) exceeds "
-                               f"{subject(whole, 'en')} ({fact_text(whole, 'en')}) ({calc['display_en']})"),
+                               f"{subject(whole_p, 'en')} ({fact_text(whole_p, 'en')}) ({calc['display_en']})"),
                         explanations=[{"code": "scope", "text": "範囲・定義が違う可能性",
                                        "text_en": "the scope or definition may differ"}],
                         surprise=0.6, lens_hint="competition"))
                     continue
-                computed.setdefault((p["entity_key"], p["base_metric"], whole["entity_key"],
-                                     whole["base_metric"], whole["scope"]), {})[year] = (p, whole, None)
+                computed.setdefault((p["entity_key"], p["base_metric"], whole_p["entity_key"],
+                                     whole_p["base_metric"], whole_p["scope"]), {})[year] = (p, whole_p, None)
                 if stated:
                     continue
                 calc = ctx.add(new_calc(
-                    "share", [p, whole], unit="%", conditions=conds, caveats=caveats,
-                    label=(f"{subject(p)}が{subject(whole)}に占める割合（{year}年）",
-                           f"Share of {subject(p, 'en')} in {subject(whole, 'en')} ({year})"),
+                    "share", [p, whole_p], unit="%", conditions=conds, caveats=caveats,
+                    label=(f"{subject(p)}が{subject(whole_p)}に占める割合（{year}年）",
+                           f"Share of {subject(p, 'en')} in {subject(whole_p, 'en')} ({year})"),
                     formula=lambda v, a=b_txt, b=a_txt: f"{a} / {b} = {fmt_sig(v)}"))
                 if calc is None:
                     continue
-                computed[(p["entity_key"], p["base_metric"], whole["entity_key"], whole["base_metric"],
-                          whole["scope"])][year] = (p, whole, calc)
-                ctx.find(new_finding("share", calcs=[calc], facts=[p, whole],
+                for i, note in enumerate(notes):
+                    add_caveat(calc, f"disputed{i}", note)
+                computed[(p["entity_key"], p["base_metric"], whole_p["entity_key"], whole_p["base_metric"],
+                          whole_p["scope"])][year] = (p, whole_p, calc)
+                ctx.find(new_finding("share", calcs=[calc], facts=[p, whole_p],
                                      title=(f"{calc['label']}: {calc['display']}",
                                             f"{calc['label_en']}: {calc['display_en']}"),
                                      lens_hint="competition"))
@@ -1053,6 +1185,11 @@ def _shares(ctx: _Ctx) -> None:
                     continue
                 total = sum(p["base_value"] for p in members)
                 if total <= SHARE_OVER * whole["base_value"]:
+                    continue
+                # only when it holds whichever of the disputed values is used
+                low = sum(min(c["base_value"] for c in by_entity[(p["entity_key"], p["base_metric"])])
+                          for p in members)
+                if low <= SHARE_OVER * max(w["base_value"] for w in group):
                     continue
                 caveats = []
                 if metric in _SALES_METRICS and whole["base_metric"] == "市場規模":
@@ -1070,6 +1207,10 @@ def _shares(ctx: _Ctx) -> None:
                     formula=lambda v, parts_txt=parts_txt, w_txt=w_txt: f"({parts_txt}) / {w_txt} = {fmt_sig(v)}"))
                 if calc is None:
                     continue
+                notes = [n for n in [disputed_note(whole, group)]
+                         + [disputed_note(p, by_entity[(p["entity_key"], p["base_metric"])]) for p in members] if n]
+                for i, note in enumerate(notes):
+                    add_caveat(calc, f"disputed{i}", note)
                 names = "・".join(p["entity"] for p in members[:4]) + ("ほか" if len(members) > 4 else "")
                 names_en = ", ".join(p["entity"] for p in members[:4]) + (" and others" if len(members) > 4 else "")
                 ctx.find(new_finding(
@@ -1182,8 +1323,11 @@ def _ratios(ctx: _Ctx) -> None:
                 "ratio", [n0, d0, n1, d1], op="change", unit="pt",
                 label=(f"{n0['entity']}の{name_ja}の変化（{y0}→{y1}年、計算値）",
                        f"Change of the {name_en} of {n0['entity']} ({y0}→{y1}, computed)"),
-                conditions=[("各年の実績値", "actual values of each year")],
-                formula=lambda v, c0=c0, c1=c1: f"{fmt_sig(c1['value'])} - {fmt_sig(c0['value'])} = {fmt_sig(v)}"))
+                conditions=[(f"各年の実績値（どちらの{name_ja}も出典の{n0['metric']}と{d0['metric']}から計算）",
+                             f"actual values of each year (both computed from the sources' {n0['metric']} and "
+                             f"{d0['metric']})")],
+                formula=lambda v, c0=c0, c1=c1: "{} - {} = {}".format(
+                    *fmt_operands(lambda a, b: a - b, v, c1["value"], c0["value"]), fmt_sig(v))))
             if change is None or abs(change["value"]) < MARGIN_CHANGE_MIN:
                 continue
             ctx.find(new_finding(
@@ -1271,8 +1415,8 @@ def _per_unit(ctx: _Ctx) -> None:
             label=(f"{gkey[4]}年の{hi[1]['metric']}の{hi[2]['metric']}あたりの値の最大 / 最小",
                    f"Largest / smallest {hi[1]['metric']} per {hi[2]['metric']} in {gkey[4]}"),
             conditions=[(f"同じ年（{gkey[4]}年）の実績値", f"actual values of the same year ({gkey[4]})")],
-            formula=lambda v, hi=hi, lo=lo: (f"{fmt_sig(hi[0]['value'])} / {fmt_sig(lo[0]['value'])} = "
-                                             f"{fmt_sig(v)}")))
+            formula=lambda v, hi=hi, lo=lo: "{} / {} = {}".format(
+                *fmt_operands(lambda a, b: a / b, v, hi[0]["value"], lo[0]["value"]), fmt_sig(v))))
         if spread is None or spread["value"] < SPREAD_RATIO:
             continue
         ctx.find(new_finding(
@@ -1316,6 +1460,7 @@ def compute(facts: List[Dict[str, Any]], *, current_year: int
     counts per code) of the fact table."""
     ctx = _Ctx(list(facts or []), current_year)
     _growth(ctx)
+    _growth_peers(ctx)
     _stated_vs_implied(ctx)
     _pace(ctx)
     _shares(ctx)

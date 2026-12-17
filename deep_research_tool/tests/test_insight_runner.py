@@ -585,6 +585,26 @@ class TestDeadlineAndCancel:
         assert len(inp.locker.get_all_evidence()) == before and saved == []
 
 
+    def test_a_cancel_after_the_pages_are_saved_keeps_the_pass(self, tmp_path, fake_dns):
+        # the stop arrives while the registered pages are being saved: the
+        # finished pass is returned (saved and marked by the caller), so
+        # its pages are never left uncited by a rerun
+        state = {"cancel": False}
+
+        def cancel_check():
+            if state["cancel"]:
+                raise RunCancelled("insight")
+
+        def checkpoint():
+            state["cancel"] = True
+        inp = make_inputs(tmp_path, cancel_check=cancel_check, checkpoint=checkpoint)
+        rec = run_insight_pass(inp)
+        assert state["cancel"] is True and rec["status"] == "complete"
+        cited = {s["evidence_id"] for s in rec["chapter"]["sources"]}
+        checks = [e for e in inp.locker.get_all_evidence() if (e.metadata or {}).get("layer") == "hypothesis_check"]
+        assert checks and {e.id for e in checks} <= cited
+
+
 # ----------------------------------------------------------------------
 # record helpers: recheck, summary, log
 # ----------------------------------------------------------------------
@@ -648,7 +668,10 @@ class TestRecord:
         _inp, rec = run(tmp_path)
         s = insight_record.summary(rec)
         assert set(s) == {"status", "key", "chapter_chars", "findings_printed", "calcs", "hypotheses",
-                          "llm_calls", "searches", "fetches", "skipped", "record", "log"}
+                          "hypotheses_printed", "llm_calls", "searches", "fetches", "skipped", "record", "log"}
+        hp = s["hypotheses_printed"]
+        assert hp["total"] == len(rec["chapter"]["printed"]["hypotheses"])
+        assert hp["supported"] + hp["refuted"] + hp["unconfirmed"] == hp["total"]
         assert set(s["hypotheses"]) == {"proposed", "rejected", "selected", "supported", "refuted", "unconfirmed"}
         assert s["status"] == "complete" and s["key"] == "6"
         assert s["llm_calls"] == 11 and s["hypotheses"]["proposed"] == 12 and s["hypotheses"]["selected"] == 5

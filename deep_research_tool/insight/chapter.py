@@ -24,7 +24,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .calc import chapter_phrase, display_value, fact_text, recompute
 from .crosscheck import GAP_KINDS, select_printed
-from .labels import (CALC_CONDITIONS, CALC_COUNTED, CALC_FORMULA, CALC_REASONS, CONTINUATIONS,
+from .labels import (BACKREF, CALC_CONDITIONS, CALC_COUNTED, CALC_FORMULA, CALC_REASONS, CONTINUATIONS,
                      FALLBACK_KEY, HEADINGS, HYP_DISCONFIRM, HYP_HOW, HYP_IF_TRUE, HYP_RESULT,
                      HYPOTHESIS_KEYS, INLINE_CLOSE, INLINE_FORMULA, INTRO, LABELS, MARKERS, QUOTES,
                      RESULT_WORDS, SECTION_ORDER, clean_inline, label_pattern, lang_of, lens_display)
@@ -38,6 +38,8 @@ TENSION_KINDS = frozenset(("discrepancy", "numeric_tension", "direction_conflict
 QUOTE_KINDS = frozenset(("direction_conflict", "statement_tension"))
 # kinds whose fact lines name the chapter the value comes from
 _CHAPTER_KINDS = frozenset(("discrepancy", "numeric_tension"))
+# explanation codes that only route a finding to its section (not printed)
+_ROUTING_CODES = frozenset(("margin_change",))
 
 # hypotheses keep at least this share of the cap while findings are dropped
 HYPOTHESIS_SHARE = 0.4
@@ -94,20 +96,28 @@ def chapter_title(language: str = "ja") -> str:
 # text helpers
 # ----------------------------------------------------------------------
 
+# control characters (the NUL of the source placeholders among them)
+_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
 def _text(value: Any, max_len: int = 0) -> str:
     """Program or external text for a line: '->' as an arrow, markdown
-    characters removed, layer-like brackets neutralised."""
-    s = str(value if value is not None else "").replace("->", "→")
+    characters and control characters removed, layer-like brackets
+    neutralised."""
+    s = _CONTROL.sub(" ", str(value if value is not None else "")).replace("->", "→")
     s = clean_inline(s, max_len)
     return s.replace("【", "［").replace("】", "］")
 
 
 def _quote_text(value: Any, max_len: int = 0) -> str:
     """A quoted passage: never rewritten, only CUT. Markdown characters,
-    layer-like brackets and 図N / 表N are cut out and the pieces joined
-    with '…' (the quote rule of the checks: verbatim pieces in order)."""
-    s = re.sub(r"\s+", " ", str(value if value is not None else "")).strip()
+    HTML tags and a lone '<', control characters, layer-like brackets and
+    図N / 表N are cut out and the pieces joined with '…' (the quote rule
+    of the checks: verbatim pieces in order)."""
+    s = _CONTROL.sub("…", str(value if value is not None else ""))
+    s = re.sub(r"\s+", " ", s).strip()
     s = re.sub(r"<[^>]{0,200}>", "…", s)
+    s = s.replace("<", "…")
     s = _LABEL_LIKE.sub("…", s)
     s = FIGURE_REF.sub("…", s)
     s = re.sub(r"[*_#>|\[\]`]", "…", s)
@@ -169,6 +179,7 @@ class _Lines:
         self.calcs: List[str] = []
 
     def cite(self, url: str, evidence_id: str, title: str) -> str:
+        url = _CONTROL.sub("", str(url or ""))
         self.sources.setdefault(url, {"evidence_id": evidence_id, "url": url, "title": title})
         return _src(url)
 
@@ -306,7 +317,9 @@ def _finding_item(ctx: _Ctx, fnd: Dict[str, Any]) -> Optional[_Lines]:
         conditions = _conditions(main, lang)
         if conditions:
             out.children.append(f"{ctx.cont['calc'][CALC_CONDITIONS]} {conditions}")
-    reasons = [_text(_pick(e, "text", lang), 120) for e in fnd.get("explanations") or [] if isinstance(e, dict)]
+    # margin_change only routes the finding to its section; it explains nothing.
+    reasons = [_text(_pick(e, "text", lang), 120) for e in fnd.get("explanations") or []
+               if isinstance(e, dict) and e.get("code") not in _ROUTING_CODES]
     reasons = [r for r in reasons if r]
     if reasons:
         sep = "／" if lang == "ja" else "; "
@@ -368,6 +381,7 @@ _REASON_TEXT = {
            "search_error": "検索に失敗しました",
            "deadline": "時間の目安に達したため確かめていません",
            "not_registered": "見つかった記述を出典として登録できませんでした",
+           "instructions_in_material": "資料に判定への指示のような文があったため、その資料は使いませんでした",
            "": "判断できる記述は見つかりませんでした"},
     "en": {"supported": "the passage below is consistent with the hypothesis",
            "refuted": "the passage below contradicts the hypothesis",
@@ -381,6 +395,7 @@ _REASON_TEXT = {
            "search_error": "the search failed",
            "deadline": "not checked because the time budget was reached",
            "not_registered": "the passage found could not be registered as a source",
+           "instructions_in_material": "the material held text addressed to the checking model, so it was not used",
            "": "no passage allowed a judgement"},
 }
 
@@ -449,10 +464,17 @@ def _result_line(ctx: _Ctx, verdict: str, reason: str) -> str:
         why = texts.get(reason, texts[""])
     word = RESULT_WORDS[ctx.lang][verdict]
     prefix = ctx.cont["hypothesis"][HYP_RESULT]
+    if verdict in ("supported", "refuted"):
+        # the direction is the judge model's call; the program checked the quote
+        why = f"LLM の判定: {why}" if ctx.lang == "ja" else f"the LLM's judgement: {why}"
     return f"{prefix} {word}（{why}）" if ctx.lang == "ja" else f"{prefix} {word} ({why})"
 
 
-def _basis_lines(ctx: _Ctx, out: _Lines, h: Dict[str, Any]) -> List[str]:
+def _basis_lines(ctx: _Ctx, out: _Lines, h: Dict[str, Any],
+                 printed: Optional[Dict[str, str]] = None) -> List[str]:
+    """The basis lines of a hypothesis. A finding printed above (``printed``:
+    finding id -> its section) is pointed to, not repeated with its
+    formula."""
     marker = MARKERS[ctx.lang]["basis"]
     lines: List[str] = []
     for ref in h.get("because") or []:
@@ -463,8 +485,12 @@ def _basis_lines(ctx: _Ctx, out: _Lines, h: Dict[str, Any]) -> List[str]:
         if ref in ctx.findings:
             fnd = ctx.findings[ref]
             calcs = [ctx.calcs.get(str(c)) for c in fnd.get("calcs") or []]
-            if calcs and calcs[0] is not None:
-                line = _inline_calc(ctx, calcs[0], marker + _text(_pick(fnd, "title", ctx.lang), 300))
+            title = _text(_pick(fnd, "title", ctx.lang), 300)
+            if printed and ref in printed and title:
+                left, right = BACKREF[ctx.lang]
+                line = f"{ctx.labels['calc']}{marker}{title}{left}{HEADINGS[ctx.lang][printed[ref]]}{right}"
+            elif calcs and calcs[0] is not None:
+                line = _inline_calc(ctx, calcs[0], marker + title)
                 if line is not None:
                     out.calcs.append(str(calcs[0]["id"]))
         elif ref in ctx.calcs:
@@ -481,7 +507,7 @@ def _basis_lines(ctx: _Ctx, out: _Lines, h: Dict[str, Any]) -> List[str]:
     return lines
 
 
-def _hypothesis_item(ctx: _Ctx, h: Dict[str, Any]) -> Optional[_Lines]:
+def _hypothesis_item(ctx: _Ctx, h: Dict[str, Any], printed: Optional[Dict[str, str]] = None) -> Optional[_Lines]:
     check = h.get("check") if isinstance(h.get("check"), dict) else None
     statement = hypothesis_statement(h)
     if not statement or check is None:
@@ -496,7 +522,7 @@ def _hypothesis_item(ctx: _Ctx, h: Dict[str, Any]) -> Optional[_Lines]:
     disconfirm = _text(h.get("disconfirm"), 200)
     if disconfirm:
         out.children.append(f"{hc[HYP_DISCONFIRM]} {disconfirm}")
-    out.children.extend(_basis_lines(ctx, out, h))
+    out.children.extend(_basis_lines(ctx, out, h, printed))
     how = _how_checked(ctx, check)
     if how:
         out.children.append(how)
@@ -562,6 +588,15 @@ def _limits_lines(record: Dict[str, Any], lang: str, *, model_name: str, printed
             text += (f"採用の条件を満たす仮説はありませんでした（{len(hyps)} 件は {log} にあります）。" if ja else
                      f" None met the conditions for use (the {len(hyps)} proposed are in {log}).")
         lines.append(text)
+        if any(hypothesis_verdict(h) in ("supported", "refuted") for h in printed_hyps):
+            judge = _text((record.get("model") or {}).get("judge") or model_name or "", 80)
+            jwho = (f"LLM（{judge}）" if judge else "LLM ") if ja else (f"an LLM ({judge})" if judge else "an LLM")
+            lines.append(f"「裏づけあり」「反証あり」の向きは {jwho}の判定です。プログラムが確かめたのは、引用した文が資料に"
+                         "そのまま在ることと、仮説と語を共有することだけです（判定への指示のような文を含む資料は使っていません）。"
+                         if ja else
+                         f"Whether a passage supports or refutes a hypothesis is the judgement of {jwho}. The program "
+                         "only checked that the quoted sentence is in the material word for word and shares words "
+                         "with the hypothesis (material with text addressed to the checking model was not used).")
         late = sum(1 for h in selected if ((h.get("check") or {}).get("reason") == "deadline"))
         if late:
             lines.append(f"時間の目安に達したため、仮説 {late} 件は確かめていません。" if ja else
@@ -575,12 +610,21 @@ def _limits_lines(record: Dict[str, Any], lang: str, *, model_name: str, printed
     if called and not any(int(r.get("kept") or 0) for r in called):
         lines.append("仮説を LLM から得られなかったため、計算の層だけを載せました。" if ja else
                      "No usable hypothesis was obtained from the LLM, so only the calculation layer is shown.")
-    if reasons & {"time_budget", "start_gate", "deadline"}:
+    if "time_budget" in reasons:
+        lines.append("時間の目安を超えたため、仮説を省きました。" if ja else
+                     "The hypotheses were left out because the time budget was exceeded.")
+    elif "start_gate" in reasons:
         lines.append("時間の目安に近いため、仮説を省きました。" if ja else
                      "The hypotheses were left out because the time budget was nearly used up.")
-    if reasons & {"checks_zero", "lenses_zero"}:
+    elif "deadline" in reasons:
+        lines.append("時間の目安に達したため、仮説を省きました。" if ja else
+                     "The hypotheses were left out because the time budget was reached.")
+    if "checks_zero" in reasons:
         lines.append("設定で確かめる仮説の数を 0 にしたため、仮説は立てていません。" if ja else
-                     "No hypotheses were proposed because the settings allow zero of them.")
+                     "No hypotheses were proposed because the settings allow zero checks.")
+    elif "lenses_zero" in reasons:
+        lines.append("設定で視点の数を 0 にしたため、仮説は立てていません。" if ja else
+                     "No hypotheses were proposed because the settings allow zero viewpoints.")
     if "small_digest" in reasons:
         lines.append("台帳の項目が少ないため、仮説は立てていません。" if ja else
                      "No hypotheses were proposed because the ledger holds too few items.")
@@ -646,6 +690,11 @@ def _assemble(ctx: _Ctx, items: Dict[str, List[Tuple[Dict[str, Any], _Lines]]], 
     decided = sorted(((h, o) for h, o in hyps if hypothesis_verdict(h) in ("supported", "refuted")),
                      key=lambda t: (int(t[0].get("rank") or 10 ** 6), str(t[0].get("id") or "")))
     key_points += [o.top for _h, o in decided[:2]]
+    # a key point that is the very next line of the chapter is not repeated
+    following = next((blocks[s] for s in SECTION_ORDER[SECTION_ORDER.index("key_points") + 1:]
+                      if blocks.get(s)), [])
+    if following:
+        key_points = [line for line in key_points if f"- {line}" != following[0]]
     key_points = key_points[:MAX_KEY_POINTS]
     blocks["key_points"] = [f"- {line}" for line in key_points] if len(key_points) >= 2 else []
     blocks["limits"] = [f"- {line}" for line in limits]
@@ -726,6 +775,12 @@ def render_insight_chapter(record: Dict, *, language: str = "ja", max_chars: Opt
         sections: Dict[str, List[Tuple[Dict[str, Any], _Lines]]] = {"combined": [], "tension": [], "gaps": []}
         for f, out in keep_f:
             sections[_finding_section(f)].append((f, out))
+        # a hypothesis points to a finding printed above instead of repeating it
+        printed = {str(f.get("id")): _finding_section(f) for f, _o in keep_f}
+        for i, (h, _o) in enumerate(keep_h):
+            again = _hypothesis_item(ctx, h, printed)
+            if again is not None:
+                keep_h[i] = (h, again)
         limits = _limits_lines(record, lang, model_name=model_name, printed_hyps=[h for h, _o in keep_h],
                                printed_findings=[f for f, _o in keep_f], dropped=dropped)
         return _assemble(ctx, sections, keep_h, limits)
@@ -752,7 +807,9 @@ def render_insight_chapter(record: Dict, *, language: str = "ja", max_chars: Opt
             dropped["findings"].append(str(t[0].get("id") or ""))
 
         def drop_hypothesis() -> None:
-            worst = max(keep_h, key=lambda t: (int(t[0].get("rank") or 10 ** 6), str(t[0].get("id") or "")))
+            # an unconfirmed hypothesis goes before a supported or refuted one
+            worst = max(keep_h, key=lambda t: (hypothesis_verdict(t[0]) == "unconfirmed",
+                                               int(t[0].get("rank") or 10 ** 6), str(t[0].get("id") or "")))
             keep_h.remove(worst)
             dropped["hypotheses"].append(str(worst[0].get("id") or ""))
 
@@ -841,8 +898,16 @@ def validate_layers(markdown: str, record: Dict, language: str = "ja") -> List[s
     hyp_cont = CONTINUATIONS[lang]["hypothesis"]
     chapter = record.get("chapter") if isinstance(record.get("chapter"), dict) else {}
     n_sources = len(chapter.get("sources") or []) if chapter.get("sources") is not None else None
+    # rule 3: every chapter source is an evidence item (a url and its id)
+    for src in chapter.get("sources") or []:
+        if not isinstance(src, dict) or not str(src.get("url") or "").strip() \
+                or not str(src.get("evidence_id") or "").strip():
+            n = src.get("n") if isinstance(src, dict) else "?"
+            problems.append(f"rule 3: the chapter source {n} is not an evidence item")
     inline_markers = INLINE_FORMULA[lang]
 
+    back_open, back_close = BACKREF[lang]
+    backrefs: List[Tuple[int, str]] = []
     section: Optional[str] = None
     groups: List[Dict[str, Any]] = []
     top: Optional[Dict[str, Any]] = None
@@ -919,7 +984,10 @@ def validate_layers(markdown: str, record: Dict, language: str = "ja") -> List[s
             if lead in hyp_labels:
                 problems.append(f"rule 2: a nested hypothesis label ({where})")
             elif lead == calc_label and not any(mk in text for mk in inline_markers):
-                problems.append(f"rule 2: a calculation without its formula ({where})")
+                if back_open in text and text.endswith(back_close):
+                    backrefs.append((no, text))     # checked against the top lines below
+                else:
+                    problems.append(f"rule 2: a calculation without its formula ({where})")
             continue
         if any(text.startswith(c) for c in calc_cont):
             if top["lead"] != calc_label:
@@ -930,8 +998,18 @@ def validate_layers(markdown: str, record: Dict, language: str = "ja") -> List[s
         else:
             problems.append(f"rule 2: a nested line without a label or a continuation ({where})")
 
-    # rule 2: formulas of top calculation lines; key points copy top lines
+    # rule 2: formulas of top calculation lines; key points copy top lines;
+    # a nested calculation without its formula points to a top line that has it
     elsewhere = {g["text"] for g in groups if g["section"] != "key_points"}
+    basis_marker = MARKERS[lang]["basis"]
+    for no, text in backrefs:
+        cut = text.rfind(back_open)
+        body, where_to = text[len(calc_label):cut], text[cut + len(back_open):-len(back_close)]
+        body = body[len(basis_marker):] if body.startswith(basis_marker) else body
+        target = next((g for g in groups if g["section"] != "key_points" and g["lead"] == calc_label
+                       and g["text"] == calc_label + body), None)
+        if target is None or HEADINGS[lang].get(target["section"]) != where_to:
+            problems.append(f"rule 2: a calculation without its formula (line {no})")
     key_points = [g for g in groups if g["section"] == "key_points"]
     if len(key_points) > MAX_KEY_POINTS:
         problems.append("rule 2: more than three key points")

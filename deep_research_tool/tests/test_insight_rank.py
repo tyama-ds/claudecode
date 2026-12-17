@@ -251,6 +251,15 @@ class TestSelection:
         assert (e1["rank"], r1["rank"], g1["rank"]) == (1, 2, 3)
         assert e2["rank"] is None
 
+    def test_the_weakest_lens_is_left_out_when_k_is_short(self):
+        # six lenses, five checks: the lens listed last holds the best one
+        hs = [scored(["f003"], lens=lens, effect="minor", novelty=0.1 * i)
+              for i, lens in enumerate(("engineering", "regulation", "history", "competition", "base_rate"), 1)]
+        best = scored(["x002"], lens="economics", effect="reverses", novelty=0.9)    # no swap-in
+        out = ranked(hs + [best], k=5)
+        assert best["status"] == "selected" and best["rank"] == 1
+        assert [h["lens"] for h in out if h["status"] == "not_selected"] == ["engineering"]
+
     def test_fill_by_total_with_the_per_lens_cap(self):
         hs = [scored(["x001"], lens="economics", novelty=0.9 - i * 0.01) for i in range(4)]
         hs.append(scored(["f003"], lens="engineering", effect="minor", novelty=0.0))

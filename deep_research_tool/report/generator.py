@@ -29,6 +29,10 @@ class ReportFormat(str, Enum):
     HTML = "html"
 
 
+# session_contents marker of the program-written layer chapters (考察 /
+# 付録E); the same string as insight.models.LAYER_MARKER
+_LAYER_MARKER = "layer_chapter"
+
 # a URL may hold balanced parentheses ('…/Foo_(bar)') and a quote
 _MD_LINK = re.compile(r"\[([^\]\n]+)\]\((https?://(?:[^()\s]|\([^()\s]*\))+)\)")
 
@@ -279,17 +283,32 @@ class ReportGenerator:
             language=self.language,
         )
 
+        # Program-written layer chapters (the 考察 chapter, the image
+        # estimates: entries marked "layer_chapter") are not body text:
+        # they are held out of the measure and the cut and put back
+        # unchanged, in their place. Without such an entry the contents
+        # are measured and adjusted exactly as before.
+        contents = session.section_contents
+        held = {sid for sid, data in (contents or {}).items()
+                if isinstance(data, dict) and data.get(_LAYER_MARKER)}
+        body = ({sid: data for sid, data in contents.items() if sid not in held}
+                if held else contents)
+
         # Check if adjustment is needed
-        needs_adj, ratio = controller.needs_adjustment(session.section_contents)
+        needs_adj, ratio = controller.needs_adjustment(body)
 
         if not needs_adj:
             return session
 
         # Create a copy of the session with adjusted content
         adjusted_contents = controller.adjust_content(
-            session.section_contents,
+            body,
             adjustment_ratio=ratio,
         )
+        if held:
+            adjusted_contents = {sid: (contents[sid] if sid in held
+                                       else adjusted_contents.get(sid, contents[sid]))
+                                 for sid in contents}
 
         # Create a modified session (shallow copy with new section_contents)
         # We don't modify the original session
@@ -398,6 +417,9 @@ class ReportGenerator:
                 content_parts.append(f"- [{item.section}. {item.title}](#{self._slugify(item.title)})\n")
                 for sub in item.subsections:
                     content_parts.append(f"  - [{sub.section}. {sub.title}](#{self._slugify(sub.title)})\n")
+            # the numbered 考察 chapter (printed after the plan's chapters)
+            for sid, title in self._layer_toc_entries(plan, renumbered_contents):
+                content_parts.append(f"- [{sid}. {title}](#{self._slugify(title)})\n")
             content_parts.append("\n---\n")
 
         # Main Content Sections
@@ -1320,6 +1342,11 @@ class ReportGenerator:
                 f'<li><a href="#{self._slugify(item.title)}">{item.section}. {item.title}</a></li>'
                 for item in plan.table_of_contents.items
             )
+            # the numbered 考察 chapter (its section id is its key)
+            import html as _toc_html
+            toc_items += "".join(
+                f'<li><a href="#{self._slugify(sid) or "extra"}">{sid}. {_toc_html.escape(title)}</a></li>'
+                for sid, title in self._layer_toc_entries(plan, renumbered_contents))
             toc_html = f'<nav class="toc"><h2>Table of Contents</h2><ol>{toc_items}</ol></nav>'
 
         # 図N in the text links to its figure (figures with an anchor only)
@@ -1451,6 +1478,22 @@ class ReportGenerator:
             f.write(html_content)
 
         return filepath
+
+    @staticmethod
+    def _layer_toc_entries(plan, contents) -> List[Tuple[str, str]]:
+        """(key, title) of the 考察 chapter when it has a chapter number
+        (a numeric key): a table-of-contents line after the plan's
+        chapters. Nothing without such an entry."""
+        out = []
+        for sid, text in ReportGenerator._extra_sections(plan, contents):
+            data = (contents or {}).get(sid)
+            if not (isinstance(data, dict) and data.get(_LAYER_MARKER) == "insight" and sid.isdigit()):
+                continue
+            first = text.lstrip().split("\n", 1)[0]
+            m = re.match(r"^#{1,3}\s*(?:\d+\.\s*)?(.+?)\s*$", first)
+            if m:
+                out.append((sid, m.group(1)))
+        return out
 
     @staticmethod
     def _extra_sections(plan, contents) -> List[Tuple[str, str]]:

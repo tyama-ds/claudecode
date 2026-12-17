@@ -102,6 +102,12 @@ INLINE_FORMULA: Dict[str, Tuple[str, str]] = {
     "en": (" (formula: ", " (how counted: "),
 }
 INLINE_CLOSE: Dict[str, str] = {"ja": "）", "en": ")"}
+# ... or, under a hypothesis, points to the same finding printed above
+# (its formula is there): '（式は「<heading>」の項に記載）'
+BACKREF: Dict[str, Tuple[str, str]] = {
+    "ja": ("（式は「", "」の項に記載）"),
+    "en": (" (formula under \u201c", "\u201d above)"),
+}
 
 # markers right after a nested label
 MARKERS: Dict[str, Dict[str, str]] = {
@@ -135,20 +141,23 @@ def lang_of(language: str) -> str:
 _MD_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 _HTML_TAG = re.compile(r"<[^>]{0,200}>")
 _MD_CHARS = re.compile(r"[*_#>|\[\]`]")
+_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
 def clean_inline(text: str, max_len: int) -> str:
     """Plain one-line text for the chapter: markdown links become their
     text, HTML tags and the markdown characters ``* _ # > | [ ] ` `` are
-    removed, whitespace (line breaks included) collapses to one space. A
-    text longer than ``max_len`` (> 0) is cut with an ellipsis.
+    removed, a lone ``<`` (an unclosed tag the HTML renderers would pass
+    on) becomes ``＜``, control characters and whitespace (line breaks
+    included) collapse to one space. A text longer than ``max_len`` (> 0)
+    is cut with an ellipsis.
 
     No Unicode normalisation is applied here (a quoted passage keeps its
     full-width characters); callers that compare texts normalise first."""
-    s = str(text if text is not None else "")
+    s = _CONTROL.sub(" ", str(text if text is not None else ""))
     s = _MD_LINK.sub(r"\1", s)
     s = _HTML_TAG.sub(" ", s)
-    s = _MD_CHARS.sub("", s)
+    s = _MD_CHARS.sub("", s).replace("<", "＜")
     s = re.sub(r"\s+", " ", s).strip()
     if max_len and len(s) > max_len:
         s = s[:max(0, int(max_len) - 1)] + "…"

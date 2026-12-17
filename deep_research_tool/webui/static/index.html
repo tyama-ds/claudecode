@@ -4059,7 +4059,23 @@ function renderImozuru(s, outputDir) {
 // Built as DOM with textContent only; the record / log open through the
 // output-file route (the server only serves files under the output folder).
 const INSIGHT_STATUS = {complete: '完了', partial: '一部のみ', calc_only: '計算の層だけ',
-  empty: '載せる内容がありませんでした', failed: '失敗'};
+  empty: '載せる内容がありませんでした', failed: '失敗', not_attached: '章を載せませんでした'};
+// the record's skip codes, in words
+const INSIGHT_SKIP_WHAT = {hypotheses: '仮説'};
+const INSIGHT_LENS_JA = {economics: '経済', history: '歴史', engineering: '工学', regulation: '規制・制度',
+  competition: '競合', base_rate: '基準率'};
+const INSIGHT_SKIP_REASON = {start_gate: '時間の目安に近いため', time_budget: '時間の目安を超えたため',
+  deadline: '時間の目安に達したため', checks_zero: '確認の数が0', lenses_zero: '視点の数が0',
+  small_digest: '台帳の項目が少ないため', no_llm: 'LLMを使えないため'};
+function insightSkipText(x) {
+  if (!x || typeof x !== 'object') return String(x);
+  const own = (map, k) => Object.prototype.hasOwnProperty.call(map, k) ? map[k] : k;
+  const what = String(x.what || ''), reason = x.reason ? String(x.reason) : '';
+  let w = own(INSIGHT_SKIP_WHAT, what);
+  if (what.startsWith('lens:')) w = '視点（' + own(INSIGHT_LENS_JA, what.slice(5)) + '）';
+  else if (what.startsWith('check:')) w = '仮説の確認（' + what.slice(6) + '）';
+  return reason ? w + '（' + own(INSIGHT_SKIP_REASON, reason) + '）' : w;
+}
 function renderInsight(s, outputDir) {
   if (!s || typeof s !== 'object') return null;
   const box = document.createElement('div');
@@ -4077,9 +4093,12 @@ function renderInsight(s, outputDir) {
   }
   const num = v => (v === null || v === undefined || v === '' || !isFinite(Number(v))) ? null : Number(v);
   const count = v => Array.isArray(v) ? v.length : (num(v) || 0);
-  const h = (s.hypotheses && typeof s.hypotheses === 'object') ? s.hypotheses : {};
+  // what the chapter prints (the record can hold more)
+  const printedH = (s.hypotheses_printed && typeof s.hypotheses_printed === 'object') ? s.hypotheses_printed : null;
+  const h = printedH || ((s.hypotheses && typeof s.hypotheses === 'object') ? s.hypotheses : {});
   const a = count(h.supported), r = count(h.refuted), u = count(h.unconfirmed);
-  const k = num(h.selected) !== null ? num(h.selected) : a + r + u;
+  const k = printedH ? (num(printedH.total) !== null ? num(printedH.total) : a + r + u)
+    : (num(h.selected) !== null ? num(h.selected) : a + r + u);
   const grid = document.createElement('div');
   grid.className = 'exec-summary'; grid.style.marginTop = '4px';
   const item = (label, value, rest) => {
@@ -4090,8 +4109,16 @@ function renderInsight(s, outputDir) {
   };
   const line = document.createElement('span');
   line.style.gridColumn = '1/-1';
-  line.textContent = `考察: 計算 ${count(s.calcs)}件・仮説 ${k}件（裏づけあり ${a}・反証あり ${r}・未確認 ${u}）`;
+  line.textContent = num(s.findings_printed) !== null
+    ? `考察: 章に載せた計算 ${num(s.findings_printed)}件（記録には ${count(s.calcs)}件）・仮説 ${k}件（裏づけあり ${a}・反証あり ${r}・未確認 ${u}）`
+    : `考察: 計算 ${count(s.calcs)}件・仮説 ${k}件（裏づけあり ${a}・反証あり ${r}・未確認 ${u}）`;
   grid.append(line);
+  if (s.reused === true) {
+    const again = document.createElement('span');
+    again.style.gridColumn = '1/-1';
+    again.textContent = '前回の実行の考察を使いました（この実行での LLM 呼び出し・検索はありません）';
+    grid.append(again);
+  }
   if (s.status) item('状態: ', INSIGHT_STATUS[s.status] || String(s.status));
   if (num(s.llm_calls) !== null) item('LLM 呼び出し: ', num(s.llm_calls), ' 回');
   if (num(s.searches) !== null) item('検索: ', num(s.searches), ' 回');
@@ -4103,8 +4130,7 @@ function renderInsight(s, outputDir) {
     const warn = document.createElement('div');
     warn.className = 'warn-row';
     const b = document.createElement('b'); b.textContent = '省いた処理:';
-    warn.append(b, ' ' + skippedParts.map(x => (x && typeof x === 'object')
-      ? [x.what, x.reason].filter(Boolean).join('（') + (x.reason ? '）' : '') : String(x)).join(' / '));
+    warn.append(b, ' ' + skippedParts.map(insightSkipText).join(' / '));
     box.append(warn);
   }
   const dir = outputDir ? String(outputDir).replace(/[\\/]+$/, '') : '';
@@ -6603,7 +6629,7 @@ const INFO = {
   skill_insight: {title: 'skill insight（考察）', lines: () => [
     '本文とは別に「考察」の章を加えます。中身は3つの層に分け、行ごとに印を付けます。混ぜることはありません。【事実】出典のある数値・記述／【計算】このツールのプログラムが式で求めた値（年平均成長率・比率・1人あたり・出典どうしの食い違い・章どうしの緊張など）／【仮説】別の分野の視点からの見立て。',
     `仮説は、経済（誘因と単価）・歴史（過去の似た転換）・工学（ボトルネック）・規制・競合・基準率の視点ごとに、LLM が台帳（本文ではなく、集めた数値と記述の一覧）を読んで立てます。上位の最大 ${INSIGHT_LIMITS.checks} 件だけを1回ずつ検索して確かめ、「裏づけあり」「反証あり」「未確認」を付けます。`,
-    '「裏づけあり」は、整合する記述が1件見つかったという意味で、証明ではありません。仮説は事実として扱わないでください。',
+    '「裏づけあり」は、整合する記述が1件見つかったという意味で、証明ではありません。「裏づけあり」「反証あり」の向きは LLM の判定で、プログラムが確かめるのは、引用した文が資料にそのまま在ることと、仮説と語を共有することだけです。仮説は事実として扱わないでください。',
     '限界: 仮説の質は使う LLM に左右されます。小さなローカルモデルでは平凡な仮説になりがちです。確認の仕組みは誤りを入れないためのもので、鋭さは保証しません。',
     '計算は、単位・期間・範囲・通貨がそろう値どうしだけで行います。通貨の換算・物価の調整・補間はしません。数値の計算は、図表の自動生成で数値を抽出した実行だけです。',
     `増えるもの: LLM 最大 ${INSIGHT_LIMITS.lenses + INSIGHT_LIMITS.checks} 回（saving は ${INSIGHT_LIMITS.savingLenses + INSIGHT_LIMITS.savingChecks} 回）、検索 最大 ${INSIGHT_LIMITS.checks} 回。saving で時間の目安に近いときは、仮説を省いて計算の層だけを載せます。`,

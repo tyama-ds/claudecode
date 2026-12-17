@@ -28,7 +28,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from ..chartkit import data_layer as dl
 from ..chartkit import forms
-from .calc import (DEFINITION_CAVEATS, assign_calc_ids, chapter_phrase, comparable, fact_text,
+from .calc import (DEFINITION_CAVEATS, assign_calc_ids, chapter_phrase, comparable, fact_text, fmt_operands,
                    fmt_pct, fmt_plain, fmt_pt, fmt_sig, is_rate, is_stated_growth, link_finding_calcs,
                    make_growth_calc, new_calc, new_finding, subject, year_text, _unit_conditions)
 from .facts import AGGREGATE_ENTITY, section_rank_key
@@ -62,8 +62,10 @@ LENS_NAMES: Dict[str, Tuple[str, str]] = {
     "engineering": ("工学（ボトルネック）", "engineering (bottlenecks)"),
     "regulation": ("規制・制度", "regulation and institutions"),
     "competition": ("競合の位置", "competitive position"),
-    "base_rate": ("基準率", "base rates"),
+    "base_rate": ("基準率（似た例の平均・見通しの当たり外れ）", "base rates (averages of similar cases, how outlooks fared)"),
 }
+# a lens keyword as the chapter prints it (the stem stays for matching)
+_KEYWORD_SHOWN = {"普及の速": "普及の速さ"}
 
 # thresholds
 DISCREPANCY_REL = 0.05          # chartkit.facts._material
@@ -199,6 +201,12 @@ def explanations_for(lo: Dict[str, Any], hi: Dict[str, Any]) -> List[Dict[str, s
     """Every matching explanation code, in the ladder's order (the
     program's candidates, never checked)."""
     out: List[Dict[str, str]] = []
+    if lo.get("entity_key") == AGGREGATE_ENTITY and hi.get("entity_key") == AGGREGATE_ENTITY \
+            and lo.get("canonical_url") != hi.get("canonical_url"):
+        # neither page names the market: they may be about different markets
+        out.append({"code": "market_scope",
+                    "text": "どちらの出典も市場の名を書いておらず、別の範囲の市場の値の可能性",
+                    "text_en": "neither source names the market, so they may be about different markets"})
     a, b = float(lo["base_value"]), float(hi["base_value"])
     if a > 0 and b > 0:
         r = max(a, b) / min(a, b)
@@ -293,7 +301,8 @@ def _discrepancies(ctx: _XCtx) -> None:
         surprise = 0.3 if "scale_suspect" in codes else min(1.0, size / (5.0 if pct else 0.3))
         many = len(members) > 2
         title = (f"{subject(hi)} {_period_text(hi, 'ja')}は、出典によって {fact_text(lo)} "
-                 f"{'から' if many else 'と'} {fact_text(hi)}（{f'{len(members)}件、' if many else ''}差 {calc['display']}）",
+                 f"{'から' if many else 'と'} {fact_text(hi)}（{f'{len(members)}件、' if many else ''}差 "
+                 f"{calc['display'].lstrip('+')}）",
                  f"{subject(hi, 'en')} {_period_text(hi, 'en')}: {fact_text(lo, 'en')} "
                  f"{'to' if many else 'and'} {fact_text(hi, 'en')} depending on the source "
                  f"({f'{len(members)} sources, ' if many else ''}{calc['display_en'].lstrip('+')} apart)")
@@ -365,7 +374,8 @@ def _numeric_tension(ctx: _XCtx) -> None:
             conditions=[("それぞれ一つの出典の実績値", "actual values, one source per series"),
                         (f"重なる期間（{max(a0['year'], b0['year'])}→{min(a1['year'], b1['year'])}年）",
                          f"overlapping years ({max(a0['year'], b0['year'])}→{min(a1['year'], b1['year'])})")],
-            formula=lambda v, ga=ga, gb=gb: f"{fmt_sig(ga)} - {fmt_sig(gb)} = {fmt_sig(v)}"))
+            formula=lambda v, ga=ga, gb=gb: "{} - {} = {}".format(
+                *fmt_operands(lambda a, b: a - b, v, ga, gb), fmt_sig(v))))
         if gap is None:
             continue
         sec_a, sec_b = set(a0.get("sections") or []), set(b0.get("sections") or [])
@@ -434,6 +444,18 @@ def salient_keywords(text: Any) -> Set[str]:
             if run not in _STOP_WORDS:
                 out.add(run)
     return out
+
+
+def _shown_terms(terms: Iterable[str], text: str) -> List[str]:
+    """Shared terms as the text writes them (NFKC, original case), in the
+    order they occur in it."""
+    shown = unicodedata.normalize("NFKC", str(text or ""))
+    low = shown.lower()
+    out = []
+    for term in terms:
+        at = low.find(term)
+        out.append((at if at >= 0 else len(low), shown[at:at + len(term)] if at >= 0 else term))
+    return [t for _at, t in sorted(out)]
 
 
 def complement_split(a: str, b: str) -> bool:
@@ -508,12 +530,18 @@ def _statement_checks(ctx: _XCtx, units: Sequence[Dict[str, Any]],
         up, down = (p, q) if p["cls"] == "up" else (q, p)
         w_up = "・".join(dict.fromkeys(up["words"]))
         w_down = "・".join(dict.fromkeys(down["words"]))
+        shared = _shown_terms(salient_keywords(p["u"]["text"]) & salient_keywords(q["u"]["text"]),
+                              p["u"]["text"])[:4]
+        topic = "、".join(shared)
         calc = ctx.add(_count_calc(
-            ("同じ話題で向きが逆の記述が2件（判定: 方向語の対）",
-             "Two statements on the same topic point in opposite directions (rule: a pair of direction words)"),
-            (f"方向語の対（{w_up}／{w_down}）と、方向語と数字を除いた文字の重なり（{sim:.2f}）で判定",
+            ((f"同じ話題（共通の語: {topic}）で向きが逆の記述が2件（判定: 方向語の対）" if topic else
+              "同じ話題で向きが逆の記述が2件（判定: 方向語の対）"),
+             (f"Two statements on the same topic (shared words: {', '.join(shared)}) point in opposite directions "
+              "(rule: a pair of direction words)" if topic else
+              "Two statements on the same topic point in opposite directions (rule: a pair of direction words)")),
+            (f"方向語の対（{w_up}／{w_down}）と、方向語と数字を除いた文字の重なり {sim * 100:.0f}% で判定",
              f"a pair of direction words ({w_up} / {w_down}) and the overlap of the text without direction "
-             f"words and numbers ({sim:.2f})"),
+             f"words and numbers ({sim * 100:.0f}%)"),
             2, [p["u"].get("section"), q["u"].get("section")], (p["u"]["text"], q["u"]["text"])))
         if calc is None:
             continue
@@ -576,19 +604,25 @@ def _gaps(ctx: _XCtx, statements: Sequence[Dict[str, Any]]) -> None:
     if nf + ns >= MIN_ITEMS_FOR_GAPS:
         texts = [_norm(s.get("text")) for s in statements or []] + \
             [_norm(f"{f.get('metric')} {f.get('metric_key')}") for f in facts]
+        # forecast values and stated growth rates are base-rate material too
+        outlooks = sum(1 for f in facts if f.get("forecast") or is_stated_growth(f))
         for lens in LENS_IDS:
             words = LENS_KEYWORDS.get(lens, ())
             hits = sum(1 for t in texts if any(w in t for w in words))
+            if lens == "base_rate":
+                hits += outlooks
             if hits:
                 continue
             name_ja, name_en = LENS_NAMES[lens]
-            ja_words = "・".join(w for w in words if not w.isascii())
+            ja_words = "・".join(_KEYWORD_SHOWN.get(w, w) for w in words if not w.isascii())
             en_words = ", ".join(w for w in words if w.isascii())
+            extra_ja = "と、見通しの値・記載の成長率" if lens == "base_rate" else ""
+            extra_en = ", and the forecast values and stated growth rates" if lens == "base_rate" else ""
             calc = ctx.add(_count_calc(
                 (f"台帳の数値 {nf}件と記述 {ns}件のうち、{name_ja}に当たるもの: 0件",
                  f"Of {nf} values and {ns} statements in the ledger, items on {name_en}: 0"),
-                (f"{ja_words} を含む指標名・記述を数えた",
-                 f"counted the metric names and statements that contain: {en_words}"),
+                (f"{ja_words} を含む指標名・記述{extra_ja}を数えた",
+                 f"counted the metric names and statements that contain: {en_words}{extra_en}"),
                 0, [], (lens, nf, ns)))
             if calc is None:
                 continue
@@ -773,19 +807,39 @@ def select_printed(findings: List[Dict[str, Any]], scale: str = "pro") -> List[D
     """The findings the chapter prints, by interest: at most
     PRINT_CAPS[scale]["findings"], with the per-kind caps (growth,
     discrepancy, gaps together); a discrepancy only when its severity is
-    high or medium."""
+    high or medium. A finding whose calculations are all printed inside
+    another printed finding is a repeat: left out, and it takes no place
+    under the caps."""
     caps = PRINT_CAPS.get(str(scale or ""), PRINT_CAPS["pro"])
-    out: List[Dict[str, Any]] = []
-    counts: Dict[str, int] = {}
-    for fnd in sorted(findings or [], key=lambda f: (-float(f.get("interest") or 0.0), str(f.get("key")))):
-        if len(out) >= caps["findings"]:
-            break
-        kind = str(fnd.get("kind") or "")
-        if kind == "discrepancy" and fnd.get("severity") not in PRINTED_DISCREPANCY_SEVERITY:
-            continue
-        group = "gaps" if kind in GAP_KINDS else kind
-        if group in caps and counts.get(group, 0) >= caps[group]:
-            continue
-        counts[group] = counts.get(group, 0) + 1
-        out.append(fnd)
-    return out
+    ordered = sorted(findings or [], key=lambda f: (-float(f.get("interest") or 0.0), str(f.get("key"))))
+    rank = {id(f): n for n, f in enumerate(ordered)}
+    repeats: Set[int] = set()
+    while True:
+        out: List[Dict[str, Any]] = []
+        counts: Dict[str, int] = {}
+        for fnd in ordered:
+            if len(out) >= caps["findings"]:
+                break
+            if id(fnd) in repeats:
+                continue
+            kind = str(fnd.get("kind") or "")
+            if kind == "discrepancy" and fnd.get("severity") not in PRINTED_DISCREPANCY_SEVERITY:
+                continue
+            group = "gaps" if kind in GAP_KINDS else kind
+            if group in caps and counts.get(group, 0) >= caps[group]:
+                continue
+            counts[group] = counts.get(group, 0) + 1
+            out.append(fnd)
+        found = set()
+        for f in out:
+            mine = {str(c) for c in f.get("calcs") or []}
+            if not mine:
+                continue
+            for g in out:
+                theirs = {str(c) for c in g.get("calcs") or []}
+                if g is not f and mine <= theirs and (mine != theirs or rank[id(g)] < rank[id(f)]):
+                    found.add(id(f))
+                    break
+        if not found - repeats:
+            return out
+        repeats |= found

@@ -17,9 +17,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-# the order the stages run in DeepResearchTool.run()
+# the order the stages run in DeepResearchTool.run() ("insight" — the
+# 考察 chapter of skill insight — is marked only in a run that has it on)
 STAGE_ORDER = ("research", "deep_think", "evidence_review", "fermi", "figures",
-               "writing", "verification", "rendering")
+               "insight", "writing", "verification", "rendering")
 
 
 # the checkpoints the research loop writes into the session
@@ -67,6 +68,9 @@ def research_progress(session) -> Dict[str, Any]:
     except Exception:
         ids = []
     for sid in list(contents):
+        data = contents.get(sid)
+        if isinstance(data, dict) and data.get("layer_chapter"):
+            continue        # 考察 / 付録E: a program-written layer chapter, not a chapter
         if not str(sid).startswith("_") and str(sid) not in ids:
             ids.append(str(sid))
 

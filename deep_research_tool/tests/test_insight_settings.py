@@ -160,6 +160,10 @@ class TestReportScale:
                                            "insight_max_seconds": 240}
         assert rs.INSIGHT_SAVING_START_FRACTION == 0.6 and rs.INSIGHT_SAVING_END_FRACTION == 0.75
         assert rs.INSIGHT_CHAPTER_MAX_CHARS == {"saving": 3000, "neutral": 4000, "pro": 6000}
+        # English needs about 1.8 times the characters for the same content
+        assert [rs.insight_chapter_max_chars(s, "ja") for s in ("saving", "neutral", "pro")] == [3000, 4000, 6000]
+        assert [rs.insight_chapter_max_chars(s, "en") for s in ("saving", "neutral", "pro")] == [5400, 7200, 10800]
+        assert rs.insight_chapter_max_chars("unknown", "ja") == 6000
         assert rs.SAVING_VLM_MAX_IMAGES == 6
         # the insight / VLM calls are not new budget stages
         assert rs.LLM_STAGES == ("plan", "extraction", "scoring", "writing", "gap_fill",
@@ -713,16 +717,28 @@ def test_the_result_panel(ui_server):  # noqa: F811
         page, errors, _ = _open(browser, ui_server)
         page.evaluate("""() => showResults({report_path: '/out/r.md', status: {process: 'completed'}, output_dir: '/out',
             saved_artifacts: {insight: '/out/insight_s1.json', insight_log: '/out/insight_s1.md'},
-            insight: {status: 'calc_only', key: '_insight', chapter_chars: 2400, findings_printed: 6, calcs: 4,
+            insight: {status: 'calc_only', key: '_insight', chapter_chars: 2400, findings_printed: 3, calcs: 12,
                       hypotheses: {proposed: 9, rejected: 2, selected: 5, supported: 2, refuted: 1, unconfirmed: 2},
+                      hypotheses_printed: {total: 4, supported: 2, refuted: 1, unconfirmed: 1},
                       llm_calls: 11, searches: 5, fetches: 7,
-                      skipped: [{what: 'hypotheses', reason: 'time_budget'}],
+                      skipped: [{what: 'hypotheses', reason: 'start_gate'}, {what: 'lens:history', reason: 'deadline'},
+                                {what: 'check:h04', reason: 'deadline'}],
                       record: 'insight_s1.json', log: '/out/insight_s1.md'}}, 'job-i', true)""")
         text = page.inner_text("#resultOverview")
-        for part in ("skill insight（考察）", "考察: 計算 4件・仮説 5件（裏づけあり 2・反証あり 1・未確認 2）",
+        for part in ("skill insight（考察）",
+                     "考察: 章に載せた計算 3件（記録には 12件）・仮説 4件（裏づけあり 2・反証あり 1・未確認 1）",
                      "状態: 計算の層だけ", "LLM 呼び出し: 11 回", "検索: 5 回", "ページ取得: 7 回", "考察の章: 2,400 字",
-                     "省いた処理: hypotheses（time_budget）", "考察の記録（式・仮説・確認結果）", "考察の作業ログ"):
+                     "省いた処理: 仮説（時間の目安に近いため） / 視点（歴史）（時間の目安に達したため） / "
+                     "仮説の確認（h04）（時間の目安に達したため）",
+                     "考察の記録（式・仮説・確認結果）", "考察の作業ログ"):
             assert part in text, part
+        assert "前回の実行の考察を使いました" not in text
+        # a result without the printed counts (an older record) keeps the old line
+        made = page.evaluate("""() => { const el = renderInsight({status: 'not_attached', calcs: 4,
+                hypotheses: {selected: 5, supported: 2, refuted: 1, unconfirmed: 2}, reused: true}, '/out');
+            document.body.appendChild(el); return el.innerText; }""")
+        assert "考察: 計算 4件・仮説 5件（裏づけあり 2・反証あり 1・未確認 2）" in made
+        assert "状態: 章を載せませんでした" in made and "前回の実行の考察を使いました" in made
         hrefs = page.eval_on_selector_all("#insightResult .file-row a", "els => els.map(a => a.getAttribute('href'))")
         for name in ("insight_s1.json", "insight_s1.md"):
             url = "/api/report-file?path=" + "%2Fout%2F" + name

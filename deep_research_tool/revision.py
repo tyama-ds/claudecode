@@ -647,16 +647,50 @@ def parent_figure_plan(parent_session_path, parent: ResearchSession,
             "kept": [str(s) for s in kept_sections], "dir": figures_dir}
 
 
+def _check_page_ids(data: Dict[str, Any]) -> set:
+    """Ids of the hypothesis-check pages in an evidence export."""
+    from .report.finalization_runner import HYPOTHESIS_CHECK_LAYER
+    return {e.get("id") for e in data.get("evidence") or []
+            if isinstance(e, dict) and isinstance(e.get("metadata"), dict)
+            and e["metadata"].get("layer") == HYPOTHESIS_CHECK_LAYER}
+
+
+def _without_check_pages(data: Dict[str, Any]) -> Dict[str, Any]:
+    """An evidence export without the pages an earlier 考察 registered to
+    check its hypotheses: cited by that chapter only, they never become
+    body evidence of a later run (D7). Unchanged when there are none."""
+    gone = _check_page_ids(data)
+    if not gone:
+        return data
+    out = dict(data)
+    out["evidence"] = [e for e in data.get("evidence") or [] if not (isinstance(e, dict) and e.get("id") in gone)]
+    if isinstance(data.get("section_evidence"), dict):
+        out["section_evidence"] = {k: [i for i in (v or []) if i not in gone]
+                                   for k, v in data["section_evidence"].items()}
+    if isinstance(data.get("sections"), dict):
+        out["sections"] = {k: [e for e in (v or []) if not (isinstance(e, dict) and e.get("id") in gone)]
+                           for k, v in data["sections"].items()}
+    return out
+
+
+def _load_body_evidence(path: Path) -> EvidenceLocker:
+    """EvidenceLocker.load_from_json without the hypothesis-check pages."""
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    return EvidenceLocker.from_dict(_without_check_pages(data), output_dir=path.parent)
+
+
 def seed_locker(parent_evidence_path: Optional[Path], session_id: str,
                 output_dir: Path) -> EvidenceLocker:
     """The parent's evidence under the new session id (kept chapters cite
-    it; revised chapters may cite it again without refetching)."""
+    it; revised chapters may cite it again without refetching). The pages
+    the parent's 考察 used to check its hypotheses are left out."""
     ev_dir = Path(output_dir) / "evidence"
     ev_dir.mkdir(parents=True, exist_ok=True)
     locker = None
     if parent_evidence_path and Path(parent_evidence_path).is_file():
         try:
-            locker = EvidenceLocker.load_from_json(Path(parent_evidence_path))
+            locker = _load_body_evidence(Path(parent_evidence_path))
         except Exception as e:  # noqa: BLE001 - a broken export is reported, not fatal
             ResearchWarnings.get_instance().add(
                 "MEDIUM", "Revision", f"元の調査の根拠 JSON を読めませんでした（{e}）")
@@ -697,7 +731,8 @@ def reference_documents(session_paths: Sequence[str], *, min_chars: int = REFERE
                         max_docs: int = MAX_REFERENCE_DOCS
                         ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Evidence pages of earlier research as local documents (source
-    "reference"), de-duplicated by URL, plus a per-session note."""
+    "reference"), de-duplicated by URL, plus a per-session note. The pages
+    an earlier 考察 used to check its hypotheses are not reference material."""
     docs: List[Dict[str, Any]] = []
     info: List[Dict[str, Any]] = []
     seen = set()
@@ -714,7 +749,7 @@ def reference_documents(session_paths: Sequence[str], *, min_chars: int = REFERE
                 entry["error"] = "根拠 JSON が見つかりません"
                 info.append(entry)
                 continue
-            locker = EvidenceLocker.load_from_json(ev_path)
+            locker = _load_body_evidence(Path(ev_path))
             for ev in locker.get_all_evidence():
                 entry["evidence"] += 1
                 url = (ev.url or "").strip()
@@ -764,20 +799,25 @@ def revision_summary(parent: ResearchSession, new: ResearchSession, rp: Revision
                      locker: Optional[EvidenceLocker], *, parent_job_id: Optional[str] = None,
                      feedback: str = "", references: Optional[List[Dict[str, Any]]] = None,
                      parent_evidence_ids: Optional[set] = None) -> Dict[str, Any]:
+    from .insight.models import LAYER_MARKER
+    from .report.finalization_runner import is_body_evidence
     by_action = {a.section: a for a in rp.actions}
     rows = []
     for item in flat_sections(new):
         sid = str(item.section)
         a = by_action.get(sid)
         action = a.action if a is not None else "keep"
-        before = (parent.section_contents.get(sid) or {}).get("content", "") or ""
+        prev = parent.section_contents.get(sid) or {}
+        # the parent's 考察 / 付録E entry is no earlier text of a chapter
+        # that took its number
+        before = "" if prev.get(LAYER_MARKER) else (prev.get("content", "") or "")
         after = (new.section_contents.get(sid) or {}).get("content", "") or ""
         row = {"section": sid, "title": item.title, "action": action,
                "chars_before": len(before), "chars_after": len(after),
                "instructions": a.instructions if a is not None else ""}
         if locker is not None:
             try:
-                evs = locker.get_section_evidence(sid)
+                evs = [e for e in locker.get_section_evidence(sid) if is_body_evidence(e)]
                 row["evidence_after"] = len(evs)
                 if parent_evidence_ids is not None:
                     row["new_evidence"] = sum(1 for e in evs if e.id not in parent_evidence_ids)

@@ -368,7 +368,8 @@ def _run_item(client, item: BenchItem, calls: List[Dict[str, Any]]) -> Dict[str,
         chart = None if error else parse_read_chart(text)
         rec["pred"]["chart"] = chart
         if tclass == "blank":
-            rec["scores"]["hallucination"] = _hallucinated(chart)
+            # a failed request measured nothing (None), never "no values"
+            rec["scores"]["hallucination"] = None if error else _hallucinated(chart)
         elif truth.get("series"):
             rec["scores"]["chart"] = score_chart(truth, chart)
     return rec
@@ -483,12 +484,18 @@ def compute_metrics(per_image: List[Dict[str, Any]], calls: List[Dict[str, Any]]
 
     veto_items = [r for r in classified if r["truth"].get("class") in VETO_CLASSES]
     keep_items = [r for r in classified if r["truth"].get("class") in ("chart", "table", "diagram")]
+    # a run vetoes only the measured classes (grade()["veto_classes"]): a
+    # logo called photo_person is not removed unless photo_person was measured
+    measured_veto = {r["truth"]["class"] for r in veto_items}
+
+    def removed(r: Dict[str, Any]) -> bool:
+        return bool(r["scores"].get("veto")) and ((r["pred"].get("class") or {}).get("class") in measured_veto)
     veto_by_class: Dict[str, Dict[str, int]] = {}
     for r in veto_items:
         c = r["truth"]["class"]
         v = veto_by_class.setdefault(c, {"n": 0, "vetoed": 0})
         v["n"] += 1
-        v["vetoed"] += int(bool(r["scores"].get("veto")))
+        v["vetoed"] += int(removed(r))
 
     charts: Dict[str, Any] = {}
     for kind in CHART_SETS:
@@ -504,8 +511,10 @@ def compute_metrics(per_image: List[Dict[str, Any]], calls: List[Dict[str, Any]]
                     eh_flags[k].append(bool(sc[k]))
     blanks = by_kind.get("blank", [])
 
-    n_vetoed = sum(1 for r in veto_items if r["scores"].get("veto"))
+    n_vetoed = sum(1 for r in veto_items if removed(r))
+    # conservative: any veto class counts as a false removal
     n_false = sum(1 for r in keep_items if r["scores"].get("veto"))
+    blank_flags = [r["scores"].get("hallucination") for r in blanks]
     measured = {k: len(v) for k, v in by_kind.items()}
     full = SET_COUNTS["full"]
     full_set = all(measured.get(k, 0) >= n for k, n in full.items()) and complete
@@ -531,7 +540,9 @@ def compute_metrics(per_image: List[Dict[str, Any]], calls: List[Dict[str, Any]]
         "charts": charts,
         "chart_easy_hard": {k: _rate(sum(1 for v in vals if v), len(vals)) for k, vals in eh_flags.items()},
         "chart_easy_hard_n": {k: len(v) for k, v in eh_flags.items()},
-        "blank_hallucination": (any(r["scores"].get("hallucination") for r in blanks) if blanks else None),
+        # True when any blank got values; None when a blank was not measured
+        "blank_hallucination": (True if any(f is True for f in blank_flags) else
+                                None if not blanks or any(f is None for f in blank_flags) else False),
         "measured": measured,
         "full_set": full_set,
         "complete": bool(complete),
@@ -753,17 +764,33 @@ def _answers(result: Dict[str, Any]) -> List[Tuple[str, str, str]]:
         rows.append(("グラフの値を読み取って表を再現できるか", answer, basis))
         feat_ok = g["chart_read"] in ("A", "B")
         ml, tr = eh.get("max_label_ok"), eh.get("trend_ok")
-        rows.append(("グラフの特徴（最大の項目・増減の傾向）を説明できるか",
-                     "できる" if feat_ok else "できない",
+        b = THRESHOLDS["chart_b"]
+        if feat_ok:
+            feat = "できる"
+        elif _ge(ml, b["max_label_ok"]) and _ge(tr, b["trend_ok"]):
+            # the only other B condition is the canary
+            feat = "できるが、数字の確認が全問正解でないため使いません"
+        else:
+            feat = "できない"
+        rows.append(("グラフの特徴（最大の項目・増減の傾向）を説明できるか", feat,
                      f"最大の項目 {_pct(ml)}（{ehn.get('max_label_ok', 0)}枚）、"
                      f"増減の傾向 {_pct(tr)}（{ehn.get('trend_ok', 0)}枚）"))
     else:
         rows.append(("グラフの値を読み取って表を再現できるか", "未測定", "グラフの試験を省きました"))
     vr, fv = m.get("veto_recall"), m.get("false_veto_rate")
     vetoed, falsely = m.get("veto_count", 0), m.get("false_veto_count", 0)
-    rows.append(("ロゴ・バナーと本物の図を見分けられるか",
-                 "見分けられる" if g["image_check"] == "ok" else
-                 ("未測定" if vr is None else "十分には見分けられない"),
+    ic = THRESHOLDS["image_check"]
+    # answered from the two separation rates; another failed condition of
+    # image_check (latency, canary, JSON) is named in the same cell
+    if vr is None or fv is None:
+        tell = "未測定"
+    elif _ge(vr, ic["veto_recall"]) and _le(fv, ic["false_veto_rate"]):
+        others = [text for ok, text in _conditions(m)["image_check"] if not ok]
+        tell = "見分けられる" + (f"（ただし次の条件を満たさないため選別には使いません: {'／'.join(others)}）"
+                                 if others else "")
+    else:
+        tell = "十分には見分けられない"
+    rows.append(("ロゴ・バナーと本物の図を見分けられるか", tell,
                  f"ロゴ・バナー {m.get('veto_n', 0)}枚中 {vetoed}枚を外す（{_pct(vr)}）／"
                  f"グラフ・表・図 {m.get('false_veto_n', 0)}枚中 {falsely}枚を誤って外す（{_pct(fv)}）"))
     return rows
