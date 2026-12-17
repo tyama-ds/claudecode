@@ -53,6 +53,14 @@ def figure_semantics(collection) -> List[Dict[str, Any]]:
                         return [_c(x) for x in v]
                     return str(v)
                 entry["chart_data"] = _c(chart_data)
+            # figure-first plan: the global number (the text says 図N), the
+            # placement (body / appendix) and the one-line 'what it shows'
+            # printed in the appendix. Absent without a plan, so the
+            # manifest (and its hash) of every other run is what it was.
+            for key in ("number", "placement", "shows"):
+                value = getattr(f, key, None)
+                if value not in (None, ""):
+                    entry[key] = str(value)
             items.append(entry)
     for t in getattr(collection, "tables", []) or []:
         items.append({
@@ -275,6 +283,11 @@ def verify_frozen_in_artifact(manifest: Dict[str, Any],
     for item in manifest.get("figures") or []:
         _check(item.get("title", ""), min_chars=2)
         _check(item.get("caption", ""), min_chars=2)
+        # 'what it shows' is printed only for appendix figures: frozen text
+        # that may appear (it vouches for its line), never required
+        shows = normalize_semantic_text(item.get("shows", "") or "")
+        if len(shows) >= 6:
+            needles.append(shows)
         for header in item.get("headers", []) or []:
             _check(header, min_chars=1)          # short cells count
         for row in item.get("rows", []) or []:
@@ -361,6 +374,18 @@ def default_allowed_extras(evidence_locker=None) -> List[str]:
         "Table of Contents", "図表一覧", "Figures and Tables",
         "用語集", "Glossary",
     ])
+    # figure-first layout: the appendix heading, the executive summary's
+    # key-number / key-figure headings and the Word page-top note
+    try:
+        from . import figure_layout as _layout
+        for table in (_layout.APPENDIX_HEADING, _layout.KEY_NUMBERS_HEADING,
+                      _layout.KEY_FIGURE_HEADING, _layout.WORD_PAGE_TOP_NOTE,
+                      _layout.SOURCE_LABEL):
+            extras.extend(table.values())
+        for columns in _layout.KEY_NUMBERS_COLUMNS.values():
+            extras.extend(columns)
+    except Exception:
+        pass
     return [e for e in extras if e]
 
 
@@ -408,9 +433,16 @@ def figure_semantics_markdown(collection, language: str = "ja",
         return ""
     title = "図表一覧" if language == "ja" else "Figures and Tables"
     lines = [f"## {section_id}. {title}", ""]
+    # figure-first plan: the numbered figures in number order, under their
+    # number (図N), before the rest (a run without a plan has no numbers:
+    # its list is what it always was)
+    items = sorted(items, key=lambda i: (0, int(i["number"])) if str(i.get("number") or "").isdigit()
+                   else (1, 0))
     for item in items:
         label = {"figure": "図", "chart": "図", "table": "表"}.get(
             item["kind"], "図") if language == "ja" else item["kind"].title()
+        if str(item.get("number") or "").isdigit():
+            label = f"図{item['number']}" if language == "ja" else f"Figure {item['number']}"
         head = item["title"] or item["id"]
         lines.append(f"### {label}: {head}")
         caption = item["caption"] or ""

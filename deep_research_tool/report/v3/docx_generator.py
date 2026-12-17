@@ -28,6 +28,7 @@ from ..v2.generator import (
 from ..v2.context import ReportContext, WritingStyle, TargetAudience
 from ..figure_table_generator import (FigureTableCollection, Figure, TableData,
                                       figure_caption_lines, figure_heading, keep_with_next)
+from .. import figure_layout
 from ...utils.helpers import ResearchWarnings
 
 logger = logging.getLogger(__name__)
@@ -60,6 +61,7 @@ class DocxReportGeneratorV3(ReportGeneratorV2):
         progress_callback: Callable[[str, int, int], None] = None,
         target_pages: Optional[int] = None,
         target_characters: Optional[int] = None,
+        figure_placement: str = "inline",
     ):
         super().__init__(
             llm_client=llm_client,
@@ -72,7 +74,11 @@ class DocxReportGeneratorV3(ReportGeneratorV2):
             progress_callback=progress_callback,
             target_pages=target_pages,
             target_characters=target_characters,
+            figure_placement=figure_placement,
         )
+        # figures/figure_registry.json as a dict (the numbers carried on
+        # the figures are used without it)
+        self.figure_registry = None
 
     # ------------------------------------------------------------------
     # Public API
@@ -88,6 +94,8 @@ class DocxReportGeneratorV3(ReportGeneratorV2):
         include_glossary: bool = True,
         fermi_markdown: str = "",
         warnings_text: str = "",
+        figure_registry: Optional[Dict[str, Any]] = None,
+        figure_placement: Optional[str] = None,
     ) -> Path:
         """
         Build a DOCX file directly from GenerationResult using python-docx.
@@ -101,6 +109,12 @@ class DocxReportGeneratorV3(ReportGeneratorV2):
             include_glossary: Include glossary section
             fermi_markdown: Fermi estimation text to append
             warnings_text: Warnings text to append
+            figure_registry: figure registry ({id: {number, placement, …}});
+                the numbers carried on the figures are used without it
+            figure_placement: "inline" | "page_top" (default: the generator's
+                setting). Word cannot pin a figure to the top of a page: with
+                "page_top" each numbered figure goes right before the paragraph
+                that refers to it, and ``layout_notes`` says so.
 
         Returns:
             Path to the saved DOCX file.
@@ -122,6 +136,16 @@ class DocxReportGeneratorV3(ReportGeneratorV2):
         doc = Document()
         self._setup_document_styles(doc)
         self._figure_no = 0           # 図N: numbered in report order
+        if figure_registry is not None:
+            self.figure_registry = figure_registry
+        registry = self.figure_registry
+        placement = figure_layout.normalize_placement(
+            figure_placement if figure_placement is not None
+            else getattr(self, "figure_placement", "inline"))
+        # figures with a registry number are placed by the figure layout
+        # (at the paragraph that names them); the rest as always
+        numbered = bool(figure_collection) and figure_layout.has_numbers(figure_collection, registry)
+        self._chapter_ranges: List[Tuple[str, list]] = []
 
         # Build evidence mapping for citation renumbering
         evidence_list = []
@@ -152,9 +176,21 @@ class DocxReportGeneratorV3(ReportGeneratorV2):
                 doc, section_num, chapter, url_to_ref, section_figures
             )
 
+        if numbered:
+            orphans = self._place_numbered_figures(doc, figure_collection, registry, placement)
+        else:
+            orphans = []
+
         # === Glossary ===
         if include_glossary and result.context.glossary:
             self._add_glossary(doc, result.context)
+
+        # === Appendix: figures the body does not use ===
+        if numbered:
+            figure_layout.docx_add_appendix(
+                doc, figure_layout.appendix_entries(figure_collection, registry, self.language,
+                                                    extra=orphans),
+                registry, self.language, width_in=5.0, sanitize=_sanitize_for_xml)
 
         # === References ===
         if evidence_list:
@@ -267,7 +303,17 @@ class DocxReportGeneratorV3(ReportGeneratorV2):
             content = self._renumber_citations(content, chapter.citations, url_to_ref)
 
         # Parse content and add to doc
+        body = doc.element.body
+
+        def _blocks():
+            return [el for el in body if not str(el.tag).endswith("}sectPr")]
+
+        start = len(_blocks())
         self._add_content_to_doc(doc, content)
+        # the chapter's own body elements (before its tables and figures):
+        # the figure layout places the numbered figures among them
+        if hasattr(self, "_chapter_ranges"):
+            self._chapter_ranges.append((str(section_num), _blocks()[start:]))
 
         # Insert figures/tables/charts for this section
         if section_figures:
@@ -417,12 +463,43 @@ class DocxReportGeneratorV3(ReportGeneratorV2):
     def _collect_section_figures(
         self, collection: FigureTableCollection, section_num: str
     ) -> Dict[str, list]:
-        """Collect figures, tables, and charts for a given section."""
+        """Collect figures, tables, and charts for a given section
+        (figures with a registry number are placed by the figure layout)."""
+        registry = getattr(self, "figure_registry", None)
         return {
-            "figures": collection.get_figures_for_section(section_num),
+            "figures": [f for f in collection.get_figures_for_section(section_num)
+                        if not figure_layout.number_of(f, registry)],
             "tables": collection.get_tables_for_section(section_num),
-            "charts": collection.get_charts_for_section(section_num),
+            "charts": [c for c in collection.get_charts_for_section(section_num)
+                       if not figure_layout.number_of(c, registry)],
         }
+
+    def _place_numbered_figures(self, doc, collection, registry, placement: str) -> list:
+        """Place the numbered body figures among the chapters just written:
+        after the paragraph that names 図N (inline), or — page_top, which
+        Word cannot do reliably — right before it, two figures side by side
+        in a two-column table. Returns the figures whose chapter is not in
+        the report (they are listed in the appendix)."""
+        chapters = []
+        body = doc.element.body
+        for sid, elements in self._chapter_ranges:
+            # a chapter without text: its figures go where its text would
+            # be — before the block that followed it when it was written
+            end = elements[-1].getnext() if elements else None
+            if not elements:
+                heading = None
+                for el in body:
+                    if str(el.tag).endswith("}p") and figure_layout._docx_is_heading(doc, el) \
+                            and figure_layout._docx_text(el).strip().startswith(f"{sid}. "):  # noqa: SLF001
+                        heading = el
+                end = heading.getnext() if heading is not None else None
+            chapters.append((sid, elements, end))
+        result = figure_layout.docx_place_figures(
+            doc, chapters, collection, registry, self.language, placement,
+            width_in=5.0, sanitize=_sanitize_for_xml)
+        if result.get("note") and result["note"] not in self.layout_notes:
+            self.layout_notes.append(result["note"])
+        return result.get("orphans", [])
 
     def _insert_section_figures(self, doc, section_figures: Dict[str, list]) -> None:
         """Insert all figures/tables/charts for a section at the current position."""
@@ -452,7 +529,10 @@ class DocxReportGeneratorV3(ReportGeneratorV2):
 
         img_path = figure.image_path
         image_added = False
-        number = getattr(self, "_figure_no", 0) + 1
+        # one numbering in every format: the registry's number when the
+        # figure has one, else the report-order counter as always
+        fixed = figure_layout.number_of(figure, getattr(self, "figure_registry", None))
+        number = fixed or getattr(self, "_figure_no", 0) + 1
 
         # the numbered title goes ABOVE the image: written first, removed
         # again when no image could be added
@@ -486,7 +566,8 @@ class DocxReportGeneratorV3(ReportGeneratorV2):
                 logger.warning(f"[V3] Failed to add image {label}: {e}")
 
         if image_added:
-            self._figure_no = number
+            if not fixed:
+                self._figure_no = number
             lines = figure_caption_lines(figure)
         else:
             title_para._element.getparent().remove(title_para._element)  # noqa: SLF001
@@ -635,11 +716,14 @@ class DocxReportGeneratorV3(ReportGeneratorV2):
         matched_sections: set,
     ) -> None:
         """Add figures/charts not matched to any section at the end of the document."""
+        registry = getattr(self, "figure_registry", None)
         orphan_figures = [
             f for f in collection.figures if f.section_id not in matched_sections
+            and not figure_layout.number_of(f, registry)
         ]
         orphan_charts = [
             c for c in collection.charts if c.section_id not in matched_sections
+            and not figure_layout.number_of(c, registry)
         ]
 
         has_orphans = any(

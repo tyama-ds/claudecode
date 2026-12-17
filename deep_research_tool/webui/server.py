@@ -84,6 +84,10 @@ _CONFIG_PARAM_MAP = {
     "chart_max_total": "chart_max_total",
     "chart_engine": "chart_engine",
     "chart_style": "chart_style",
+    # 図を先に決める (figure first): auto / on / off, and where the
+    # numbered figures go: inline / page_top
+    "figure_first": "figure_first",
+    "figure_placement": "figure_placement",
     "enable_verification": "enable_verification",
     "plan_review": "plan_review",
     "plan_review_timeout": "plan_review_timeout",
@@ -217,6 +221,24 @@ def _chart_style_param(value, key=None):
     v = str(value or DEFAULT_CHART_STYLE).strip().lower()
     if v not in ("classic", "enhanced"):
         raise ValueError("chart_style must be 'classic' or 'enhanced'")
+    return v
+
+
+def _figure_first_param(value, name):
+    """'auto' | 'on' | 'off' — nothing else (never a path, never free text)."""
+    from ..config import FIGURE_FIRST_VALUES
+    v = str(value).strip().lower() if isinstance(value, str) else None
+    if v not in FIGURE_FIRST_VALUES:
+        raise ValueError(f"{name} must be 'auto', 'on' or 'off' (got {value!r})")
+    return v
+
+
+def _figure_placement_param(value, name):
+    """'inline' | 'page_top' — nothing else."""
+    from ..config import FIGURE_PLACEMENTS
+    v = str(value).strip().lower() if isinstance(value, str) else None
+    if v not in FIGURE_PLACEMENTS:
+        raise ValueError(f"{name} must be 'inline' or 'page_top' (got {value!r})")
     return v
 
 
@@ -363,6 +385,8 @@ _PARAM_CONVERTERS = {
     "chart_max_per_section": _int_range(1, 12),
     "chart_max_total": _int_range(0, 60),          # 0 = unlimited
     "chart_style": _chart_style_param,
+    "figure_first": _figure_first_param,
+    "figure_placement": _figure_placement_param,
     "ai_crawl_max_pages": _int_range(1, 200),
     "ai_crawl_site_depth": _int_range(0, 10),      # 0 = seeds only
     "gap_fill_rounds": _int_range(0, 10),
@@ -1397,6 +1421,9 @@ class JobManager:
             "length": result.get("length"),
             # verify-only: where the body and the evidence came from
             "verify_source": result.get("verify_source"),
+            # 図を先に決める: what the plan did (only when the run planned)
+            **({"figure_first": result.get("figure_first")}
+               if result.get("figure_first") else {}),
         }
         # 芋づる式 (imozuru): the tracer's summary, only for a run that had
         # the option on (off = the result and the history have no such key)
@@ -1450,6 +1477,14 @@ class JobManager:
                     spec["session_path"],
                     output_format=spec.get("output_format", "markdown"),
                     mode=spec.get("mode", "full"))
+                # figure first, partly written: the chapters without text
+                # are named (a warning on the page, the note in the result)
+                note = str(out.get("note") or "")
+                if out.get("unwritten_sections"):
+                    job_warnings.add(
+                        "MEDIUM", "Regenerate",
+                        "本文がまだ書かれていない章があるため、再出力は一部の章だけです"
+                        f"（未執筆: 第{'・'.join(out['unwritten_sections'])}章）。" + note)
                 job.result = {
                     "report_path": out["report_path"],
                     "regenerated_from": out["source"],
@@ -1465,10 +1500,12 @@ class JobManager:
                     "run_status": "completed",
                     "saved_artifacts": {"report": out["report_path"]},
                     "output_dir": params.get("output_dir"),
+                    **({"unwritten_sections": list(out["unwritten_sections"]), "note": note}
+                       if out.get("unwritten_sections") else {}),
                 }
                 job.progress = 100.0
                 job.finish("completed")
-                job.update("再出力が完了しました", 100)
+                job.update("再出力が完了しました" + (f"（一部の章のみ。{note}）" if note else ""), 100)
                 return
 
             if params.get("fermi"):
@@ -1616,6 +1653,11 @@ class JobManager:
                 # a cancelled run reports ONLY the artifacts that were
                 # actually written by the researcher's checkpoint
                 saved = dict(getattr(tool, "partial_artifacts", {}) or {})
+                # figure first: chapters may be researched but not written
+                # yet — said plainly, never shown as an (empty) report
+                research = getattr(tool, "partial_research", None) or None
+                if not (research or {}).get("unwritten"):
+                    research = None
                 job.result = {
                     "saved_artifacts": saved,
                     "session_id": getattr(tool, "partial_session_id", None),
@@ -1627,11 +1669,14 @@ class JobManager:
                                "quality": "unverified"},
                     "run_status": "cancelled",
                     "output_dir": params.get("output_dir"),
+                    **({"research_progress": research} if research else {}),
                 }
                 job.finish("cancelled")
+                note = (research or {}).get("message") or ""
                 if saved:
                     job.update(f"中止しました。保存済み: "
-                               f"{', '.join(sorted(saved))}", -1)
+                               f"{', '.join(sorted(saved))}"
+                               + (f"。{note}" if note else ""), -1)
                 else:
                     job.update("中止しました（保存済みの成果物はありません）", -1)
             else:
@@ -1666,10 +1711,16 @@ class JobManager:
                     "error": str(e)[:500],
                     "output_dir": params.get("output_dir"),
                 }
+                research = getattr(tool, "partial_research", None) if tool is not None else None
+                if not (research or {}).get("unwritten"):
+                    research = None
+                if research:
+                    job.result["research_progress"] = research
                 job.finish("error")
                 if saved:
+                    note = (research or {}).get("message") or ""
                     job.update(f"エラー: {e}（保存済み: {', '.join(sorted(saved))}。"
-                               f"履歴から再開できます）", -1)
+                               f"履歴から再開できます）" + note, -1)
                 else:
                     job.update(f"エラー: {e}", -1)
         finally:
@@ -1860,6 +1911,13 @@ class WebUIHandler(BaseHTTPRequestHandler):
         scale = scale_or_default(params.get("report_scale") or "?", "")
         if scale in REPORT_SCALES:
             conn["report_scale"] = scale
+        # 図を先に決める / 図の位置: passed on when the value is a known one
+        from ..config import FIGURE_FIRST_VALUES, FIGURE_PLACEMENTS
+        for key, allowed in (("figure_first", FIGURE_FIRST_VALUES),
+                             ("figure_placement", FIGURE_PLACEMENTS)):
+            value = params.get(key)
+            if isinstance(value, str) and value.strip().lower() in allowed:
+                conn[key] = value.strip().lower()
         text = str(params.get("text") or "")[:400]
         if action == "start":
             try:
@@ -2538,6 +2596,19 @@ class WebUIHandler(BaseHTTPRequestHandler):
                         base_params[k] = params[k]
                 job = manager.start(base_params)
             else:
+                # figure first: a run stopped during its research has
+                # sources but no chapter text — there is no report to
+                # output again; say so instead of rendering empty chapters
+                try:
+                    from ..utils.run_state import research_progress
+                    saved = json.loads(Path(session_path).read_text(encoding="utf-8"))
+                    progress = research_progress(saved)
+                except Exception:
+                    progress = {}
+                if progress.get("unwritten") and not progress.get("written"):
+                    self._send_json({"error": progress["message"],
+                                     "research_progress": progress}, 409)
+                    return
                 fmt = params.get("output_format", "markdown")
                 mode = params.get("mode", "full")
                 if fmt not in ("markdown", "docx", "pdf", "html"):

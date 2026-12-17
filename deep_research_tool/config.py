@@ -927,6 +927,23 @@ class ReportConfig:
     # --no-chart-new-forms (the Web UI always uses the default)
     chart_new_forms: bool = True
 
+    # --- Figure first (see figure_first.py) ---
+    # The figures of a report are planned BEFORE its chapters are written:
+    # the program lists and scores the charts the data allows, one LLM
+    # call per chapter picks from that list, and the writer explains each
+    # figure (図N) in the text.
+    # "auto" (default): on for report_scale saving / neutral, off for pro
+    # "on" / "off": as said, whatever the scale
+    # Always off when figures are not generated (auto_figures off), with
+    # chart_engine "legacy" and with an external research engine
+    # (see resolve_figure_first).
+    figure_first: str = "auto"
+    # Where numbered figures go: "inline" (after the paragraph that names
+    # them) or "page_top" (top of the page in the PDF; in Word right
+    # before that paragraph). Only a figure-first report has numbered
+    # figures; HTML and Markdown are always inline.
+    figure_placement: str = "inline"
+
 
 @dataclass
 class Config:
@@ -1009,6 +1026,14 @@ class Config:
 
         # --- Report scale ---
         errors.extend(_report_scale_errors(self.research))
+
+        # --- Figure first / figure placement ---
+        for name, check in (("figure_first", normalize_figure_first),
+                            ("figure_placement", normalize_figure_placement)):
+            try:
+                check(getattr(self.report, name, None))
+            except ValueError as e:
+                errors.append(str(e))
 
         # --- Length control validation (finalization pipeline) ---
         rp = self.report
@@ -1116,6 +1141,89 @@ class Config:
                 f"Valid codes: {sorted(REGION_LOCALE_MAP)}")
 
         return errors
+
+
+# figure first: the setting's values and where a numbered figure may go
+FIGURE_FIRST_VALUES = ("auto", "on", "off")
+DEFAULT_FIGURE_FIRST = "auto"
+FIGURE_PLACEMENTS = ("inline", "page_top")
+DEFAULT_FIGURE_PLACEMENT = "inline"
+
+
+def normalize_figure_first(value) -> str:
+    """'auto' | 'on' | 'off' in lower case (None / "" = 'auto'; True /
+    False = 'on' / 'off'). Raises ValueError for anything else."""
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    name = str(value if value is not None else "").strip().lower() or DEFAULT_FIGURE_FIRST
+    if name not in FIGURE_FIRST_VALUES:
+        raise ValueError(
+            f"figure_first must be 'auto', 'on' or 'off' (got {value!r})")
+    return name
+
+
+def figure_first_or_default(value, default: str = DEFAULT_FIGURE_FIRST) -> str:
+    """``normalize_figure_first`` for values read back from records:
+    anything that is not a value of the setting is ``default``."""
+    try:
+        return normalize_figure_first(value)
+    except ValueError:
+        return default
+
+
+def normalize_figure_placement(value) -> str:
+    """'inline' | 'page_top' in lower case (None / "" = 'inline').
+    Raises ValueError for anything else."""
+    name = str(value if value is not None else "").strip().lower() or DEFAULT_FIGURE_PLACEMENT
+    if isinstance(value, bool) or name not in FIGURE_PLACEMENTS:
+        raise ValueError(
+            f"figure_placement must be 'inline' or 'page_top' (got {value!r})")
+    return name
+
+
+def figure_placement_or_default(value, default: str = DEFAULT_FIGURE_PLACEMENT) -> str:
+    """``normalize_figure_placement`` for values read back from records."""
+    try:
+        return normalize_figure_placement(value)
+    except ValueError:
+        return default
+
+
+def figure_first_off_reason(config) -> Optional[str]:
+    """Why a run with this config does NOT plan its figures first (None
+    when it does). The reasons, in the order they are checked:
+
+    - "setting": figure_first is "off"
+    - "engine": an external research engine does the research (the plan
+      is made inside the built-in research loop)
+    - "no_figures": auto_figures is off (the report has no figure stage)
+    - "chart_engine": chart_engine is "legacy" (the candidates come from
+      the spec engine's data layer)
+    - "scale": figure_first is "auto" and the report scale is pro
+    """
+    from .report_scale import ScaleSettings
+    rp = getattr(config, "report", None)
+    rc = getattr(config, "research", None)
+    setting = figure_first_or_default(getattr(rp, "figure_first", None))
+    if setting == "off":
+        return "setting"
+    if str(getattr(rc, "research_engine", "builtin") or "builtin") != "builtin":
+        return "engine"
+    if not bool(getattr(rp, "auto_figures", False)):
+        return "no_figures"
+    if str(getattr(rp, "chart_engine", "spec") or "spec") != "spec":
+        return "chart_engine"
+    if setting == "auto" and not ScaleSettings.from_config(config).active:
+        return "scale"
+    return None
+
+
+def resolve_figure_first(config) -> bool:
+    """True when a run with this config plans its figures before writing:
+    "on", or "auto" with report scale saving / neutral — and never with
+    an external research engine, without the figure stage or with the
+    legacy chart engine (see figure_first_off_reason)."""
+    return figure_first_off_reason(config) is None
 
 
 CHART_STYLES = ("classic", "enhanced")
@@ -1449,6 +1557,9 @@ def create_config(
     chart_primary_domains: Optional[List[str]] = None,
     chart_style: str = DEFAULT_CHART_STYLE,
     chart_new_forms: bool = True,
+    # Figure first: auto | on | off; where numbered figures go
+    figure_first: Optional[str] = DEFAULT_FIGURE_FIRST,
+    figure_placement: Optional[str] = DEFAULT_FIGURE_PLACEMENT,
     # Format strictness
     strict_format: bool = False,
     # Fermi estimation parameters
@@ -1716,6 +1827,14 @@ def create_config(
             (donut, slope, ridge, line_period) where the data fits them
             (default True; False = the five forms only; no effect on
             "classic")
+        figure_first: Plan the figures before the chapters are written:
+            "auto" (default: on for report_scale saving / neutral, off for
+            pro) | "on" | "off". Off whatever the value when figures are
+            not generated, with chart_engine "legacy" and with an external
+            research engine. Any other value raises ValueError
+        figure_placement: Where numbered figures go: "inline" (default) |
+            "page_top" (PDF: top of the page; Word: before the paragraph
+            that names the figure). Any other value raises ValueError
         **kwargs: Additional keyword arguments
 
     Returns:
@@ -2016,6 +2135,8 @@ def create_config(
         chart_primary_domains=list(chart_primary_domains or []),
         chart_style=_chart_style(chart_style),
         chart_new_forms=bool(chart_new_forms),
+        figure_first=normalize_figure_first(figure_first),
+        figure_placement=normalize_figure_placement(figure_placement),
     )
 
     proxy_config = ProxyConfig(

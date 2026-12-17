@@ -299,6 +299,11 @@ class SectionBudget:
         # kept from an earlier run (resume / revision): not researched in
         # this run, so it has no evidence counts and is never "thin"
         self.reused = False
+        # set by ScaleBudget.reweight_shares: the even share this section
+        # started from and the ledger weight that moved it (None = the
+        # shares were never reweighted)
+        self.even_share_chars: Optional[int] = None
+        self.share_weight: Optional[float] = None
 
     @property
     def thin(self) -> bool:
@@ -307,7 +312,7 @@ class SectionBudget:
         return self.distinct_evidence < self.quota * THIN_QUOTA_SHARE
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        data = {
             "section": self.section_id,
             "title": self.title,
             "share_chars": self.share_chars,
@@ -323,6 +328,12 @@ class SectionBudget:
             "reused": self.reused,
             "crawl_steps": self.crawl_steps,
         }
+        if self.even_share_chars is not None:
+            # reweighted run: the share before, and the weight behind
+            # the share now in force
+            data["share_chars_before"] = self.even_share_chars
+            data["share_weight"] = self.share_weight
+        return data
 
 
 class ScaleBudget:
@@ -346,6 +357,8 @@ class ScaleBudget:
         self._order: List[str] = []
         self.skipped_stages: List[str] = []
         self.time_exceeded_at: Optional[str] = None
+        # True once reweight_shares moved the shares (claims ledger)
+        self.reweighted = False
 
     # -- time ---------------------------------------------------------------
 
@@ -396,8 +409,9 @@ class ScaleBudget:
     # -- sections -----------------------------------------------------------
 
     def plan_sections(self, sections, keep: float = 1.0) -> None:
-        """Split the body budget over the sections (evenly for now; a
-        later stage weights the shares). ``sections``: [(id, title)];
+        """Split the body budget over the sections evenly (a figure-first
+        run moves the shares afterwards: ``reweight_shares``).
+        ``sections``: [(id, title)];
         ``keep``: the share of a section the research-stage writer may
         use (the rest is kept for text appended later)."""
         sections = list(sections)
@@ -411,6 +425,105 @@ class ScaleBudget:
                 self._sections[sid] = SectionBudget(
                     sid, title, share, self.settings.evidence_quota(share))
                 self._order.append(sid)
+
+    def reweight_shares(self, weights, floor: float = 0.5, ceil: float = 2.0) -> None:
+        """Move the sections' shares of the body budget towards
+        ``weights`` ({section id: weight}, e.g. ClaimsLedger.weights()).
+
+        The shares still sum to what they summed to before; every share
+        stays within ``floor``..``ceil`` times its even share; a section
+        that ``weights`` does not name keeps its even share. Quotas are
+        NOT changed (research needs them before any claim exists), so
+        this runs after the research and before ``set_target``. Without
+        a usable weight (none given, all zero) nothing changes."""
+        floor = max(0.0, min(1.0, float(floor)))
+        ceil = max(1.0, float(ceil))
+        clean: Dict[str, float] = {}
+        for sid, w in (weights or {}).items():
+            try:
+                w = float(w)
+            except (TypeError, ValueError):
+                continue
+            if w != w or w in (float("inf"), float("-inf")):
+                continue
+            clean[str(sid)] = max(0.0, w)
+        with self._lock:
+            recs = [self._sections[sid] for sid in self._order]
+            named = [r for r in recs if r.section_id in clean]
+            if not named or sum(clean[r.section_id] for r in named) <= 0:
+                return
+            for r in recs:
+                if r.even_share_chars is None:
+                    r.even_share_chars = r.share_chars
+            even = {r.section_id: float(r.even_share_chars) for r in recs}
+            # what the named sections share out among themselves
+            pool = float(sum(even[r.section_id] for r in named))
+            lo = {r.section_id: even[r.section_id] * floor for r in named}
+            hi = {r.section_id: even[r.section_id] * ceil for r in named}
+            share: Dict[str, float] = {}
+            free = [r.section_id for r in named]
+            left = pool
+            while free:
+                total_w = sum(clean[sid] for sid in free)
+                if total_w > 0:
+                    trial = {sid: left * clean[sid] / total_w for sid in free}
+                else:
+                    # only zero weights are left: what remains is split
+                    # in proportion to their even shares
+                    total_e = sum(even[sid] for sid in free) or 1.0
+                    trial = {sid: left * even[sid] / total_e for sid in free}
+                # fix the worst violation of a bound, then share out again
+                worst, fixed = None, 0.0
+                for sid in free:
+                    over = max(lo[sid] - trial[sid], trial[sid] - hi[sid])
+                    if over > 1e-9 and (worst is None or over > fixed):
+                        worst, fixed = sid, over
+                if worst is None:
+                    share.update(trial)
+                    break
+                share[worst] = lo[worst] if trial[worst] < lo[worst] else hi[worst]
+                left -= share[worst]
+                free.remove(worst)
+            # sections fixed at a bound early can leave a rest that the
+            # others cannot take: it goes to whoever still has room
+            for _ in range(len(share) + 1):
+                rest = pool - sum(share.values())
+                if abs(rest) <= 1e-6:
+                    break
+                room = {sid: (hi[sid] - share[sid]) if rest > 0 else (share[sid] - lo[sid])
+                        for sid in share}
+                total_room = sum(v for v in room.values() if v > 0)
+                if total_room <= 0:
+                    break
+                step = min(abs(rest), total_room)
+                for sid, v in room.items():
+                    if v > 0:
+                        share[sid] += (1 if rest > 0 else -1) * step * v / total_room
+            # whole characters: round down, then hand the remainder to the
+            # largest fractions that stay under their bound (the sum stays
+            # exactly the pool)
+            whole = {sid: int(share[sid]) for sid in share}
+            remainder = int(round(pool)) - sum(whole.values())
+            by_fraction = sorted(share, key=lambda sid: (whole[sid] + 1 > hi[sid],
+                                                         -(share[sid] - whole[sid]), sid))
+            for i in range(max(0, remainder)):
+                whole[by_fraction[i % len(by_fraction)]] += 1
+            # no section is left without a character (floor 0): the one
+            # it needs comes from the largest share
+            for sid in sorted(whole):
+                if whole[sid] < 1:
+                    largest = max(whole, key=lambda k: (whole[k], k))
+                    if whole[largest] > 1:
+                        whole[largest] -= 1 - whole[sid]
+                    whole[sid] = 1
+            for r in recs:
+                if r.section_id in whole:
+                    r.share_chars = max(1, whole[r.section_id])
+                    r.share_weight = round(clean[r.section_id], 4)
+                else:
+                    r.share_chars = int(r.even_share_chars)
+                    r.share_weight = None
+            self.reweighted = True
 
     def section(self, section_id: str) -> Optional[SectionBudget]:
         with self._lock:
@@ -564,4 +677,5 @@ class ScaleBudget:
             "sections": [r.to_dict() for r in recs],
             "stop_reasons": self.stop_reasons(),
             "llm_calls": {"total": sum(by_stage.values()), "by_stage": by_stage},
+            **({"shares_reweighted": True} if self.reweighted else {}),
         }

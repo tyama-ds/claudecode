@@ -27,8 +27,8 @@ from deep_research_tool.utils.helpers import ResearchWarnings
 
 QUERY = "炭素繊維の市場調査"
 REQUIREMENTS = "目次は2章構成でよい"
-NO_WEB_WARNING = "Webを使わない資料モードでは芋づる式は実行しません"
-ENGINE_WARNING = "外部の調査エンジンでは芋づる式は実行しません"
+NO_WEB_WARNING = "Webを使わない資料モードでは skill imozuru は実行しません"
+ENGINE_WARNING = "外部の調査エンジンでは skill imozuru は実行しません"
 
 IMOZURU_DOCS = [
     {"title": "炭素繊維 市場規模の原典", "url": "https://imo.example.org/market",
@@ -789,7 +789,7 @@ class TestVerifyOnly:
         result = self._verify(tmp_path, imozuru=True)
         warns = warnings_of(result)
         assert len(warns) == 1 and warns[0]["severity"] == "LOW"
-        assert warns[0]["message"] == "検証のみの実行では芋づる式は実行しません"
+        assert warns[0]["message"] == "検証のみの実行では skill imozuru は実行しません"
         assert imozuru_paths(tmp_path) == []
 
     def test_verify_only_with_the_option_off_says_nothing(self, tmp_path):

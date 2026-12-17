@@ -101,6 +101,21 @@ REPORT_SCALES: Dict[str, Dict[str, str]] = {
     "neutral": {"label": "neutral", "desc": "約3万字・根拠が出尽くすまで調べる"},
     "pro": {"label": "pro", "desc": "長文・長時間（従来どおり）"},
 }
+# 図を先に決める (figure_first) and 図の位置 (figure_placement): the values a
+# request may carry, their defaults and what "auto" means per scale
+FIGURE_FIRST_OPTIONS: Dict[str, Dict[str, str]] = {
+    "auto": {"label": "auto", "desc": "saving / neutral では先に図を決める・pro では従来どおり"},
+    "on": {"label": "on", "desc": "図を先に決めてから本文を書く"},
+    "off": {"label": "off", "desc": "従来どおり（本文のあとで図を作る）"},
+}
+FIGURE_PLACEMENT_OPTIONS: Dict[str, Dict[str, str]] = {
+    "inline": {"label": "inline", "desc": "図を説明する段落の直後に置く"},
+    "page_top": {"label": "page_top", "desc": "PDF はページ上部・Word は説明する段落の直前"},
+}
+DEFAULT_FIGURE_FIRST = "auto"
+DEFAULT_FIGURE_PLACEMENT = "inline"
+FIGURE_FIRST_AUTO: Dict[str, bool] = {"saving": True, "neutral": True, "pro": False}
+
 # the names the scales had before (accepted in requests and records)
 REPORT_SCALE_ALIASES: Dict[str, str] = dict(SCALE_ALIASES)
 # the プロモード default (the config default): today's behaviour
@@ -124,6 +139,9 @@ SIMPLE_INPUT_KEYS = frozenset({
     "imozuru",
     # レポートの規模: the user's choice overrides the recommended scale
     "report_scale",
+    # 図を先に決める / 図の位置: the user's own choices (not given = the
+    # config defaults: "auto" — on for saving / neutral — and "inline")
+    "figure_first", "figure_placement",
     "output_format", "language",
 })
 
@@ -220,6 +238,14 @@ def apply_recommended(params: Dict[str, Any],
     # user choose (a valid value wins; anything else = the recommended one)
     chosen_scale = str(out.pop("report_scale", "") or "").strip().lower()
     chosen_scale = REPORT_SCALE_ALIASES.get(chosen_scale, chosen_scale)
+    # 図を先に決める / 図の位置: like the scale, a known value is used and
+    # anything else is dropped (= the config default) instead of failing
+    for key, allowed in (("figure_first", FIGURE_FIRST_OPTIONS),
+                         ("figure_placement", FIGURE_PLACEMENT_OPTIONS)):
+        if key in out:
+            value = out.pop(key)
+            if isinstance(value, str) and value.strip().lower() in allowed:
+                out[key] = value.strip().lower()
     out.update(recommended_params(provider, out.get("source_mode")))
     out.pop("report_scale_chosen", None)
     if chosen_scale in REPORT_SCALES:
@@ -285,4 +311,9 @@ def presets_payload() -> Dict[str, Any]:
         "report_scales": REPORT_SCALES,
         "pro_report_scale": PRO_REPORT_SCALE,
         "report_scale_aliases": REPORT_SCALE_ALIASES,
+        "figure_first_options": FIGURE_FIRST_OPTIONS,
+        "figure_placement_options": FIGURE_PLACEMENT_OPTIONS,
+        "default_figure_first": DEFAULT_FIGURE_FIRST,
+        "default_figure_placement": DEFAULT_FIGURE_PLACEMENT,
+        "figure_first_auto": FIGURE_FIRST_AUTO,
     }

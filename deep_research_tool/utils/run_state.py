@@ -22,6 +22,86 @@ STAGE_ORDER = ("research", "deep_think", "evidence_review", "fermi", "figures",
                "writing", "verification", "rendering")
 
 
+# the checkpoints the research loop writes into the session
+# (ResearchSession.stage / .checkpoints), in the order they can occur.
+# "section_researched" and "figures_planned" exist only in a figure-first
+# run: its chapters are all researched first, the figures are planned,
+# and only then the chapters are written.
+RESEARCH_CHECKPOINTS = ("planning", "section_researched", "figures_planned",
+                        "section_completed", "synthesizing", "completed",
+                        "cancelled", "error")
+# checkpoints after which chapters may be researched but not written
+UNWRITTEN_CHECKPOINTS = ("section_researched", "figures_planned")
+
+
+def research_progress(session) -> Dict[str, Any]:
+    """Where a (possibly interrupted) research session stands, chapter by
+    chapter: {"total", "written": [ids], "researched": [ids researched
+    but NOT written], "pending": [ids not researched], "figures_planned":
+    bool, "stage", "unwritten": bool, "message": Japanese sentence or ""}.
+
+    A figure-first run that stopped during its research phase has
+    chapters with sources and an EMPTY body: they are reported as
+    researched, never as (empty) chapters of a report. ``session`` is a
+    ResearchSession or its saved dictionary."""
+    def get(name, default=None):
+        if isinstance(session, dict):
+            return session.get(name, default)
+        return getattr(session, name, default)
+
+    contents = get("section_contents") or {}
+    completed = [str(s) for s in (get("completed_sections") or [])]
+    researched_marks = [str(s) for s in (get("researched_sections") or [])]
+    ids: List[str] = []
+    plan = get("research_plan")
+    try:
+        if isinstance(plan, dict):
+            def walk(items):
+                for it in items or []:
+                    ids.append(str(it.get("section")))
+                    walk(it.get("subsections"))
+            toc = plan.get("table_of_contents") or {}
+            walk(toc.get("items") if isinstance(toc, dict) else toc)
+        elif plan is not None:
+            ids.extend(str(it.section) for it in plan.table_of_contents.get_flat_sections())
+    except Exception:
+        ids = []
+    for sid in list(contents):
+        if not str(sid).startswith("_") and str(sid) not in ids:
+            ids.append(str(sid))
+
+    def has_text(sid: str) -> bool:
+        data = contents.get(sid)
+        return isinstance(data, dict) and bool(str(data.get("content") or "").strip())
+
+    written = [s for s in ids if has_text(s) and (s in completed or not completed
+                                                  or s not in researched_marks)]
+    researched = [s for s in ids if s in researched_marks and s not in written
+                  and isinstance(contents.get(s), dict)]
+    pending = [s for s in ids if s not in written and s not in researched]
+    stages = [str(c.get("stage")) for c in (get("checkpoints") or []) if isinstance(c, dict)]
+    out = {"total": len(ids), "written": written, "researched": researched,
+           "pending": pending, "figures_planned": "figures_planned" in stages,
+           "stage": str(get("stage") or ""), "unwritten": bool(researched), "message": ""}
+    if researched:
+        # chapters never researched are researched first on resume
+        resume = ("「中断箇所から再開」すると、調べ直さずに本文の執筆から続けます。"
+                  if not pending else
+                  f"「中断箇所から再開」すると、調査済みの章は調べ直さず、残りの{len(pending)}章を"
+                  "調べてから本文の執筆に進みます。")
+        if written:
+            out["message"] = (
+                f"全{len(ids)}章のうち{len(written)}章は本文まで書き終えています。"
+                f"{len(researched)}章は調査（根拠の収集）まで終わっていますが、本文はまだ書かれていません。"
+                + resume)
+        else:
+            out["message"] = (
+                f"{len(researched)}章の調査（根拠の収集）は終わっていますが、"
+                "本文はまだ1章も書かれていません（レポートはまだありません）。"
+                + resume)
+    return out
+
+
 class RunState:
     """Which stages of a run completed, and where their artifacts are."""
 

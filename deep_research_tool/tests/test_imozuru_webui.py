@@ -32,7 +32,8 @@ from deep_research_tool.webui.server import (FieldError, JobManager, ResearchJob
                                              build_config_kwargs, resolve_ui_mode)
 
 INDEX = Path(srv.STATIC_DIR) / "index.html"
-LABEL = "芋づる式（imozuru）で原文をたどる"
+LABEL = "imozuru"                                  # the entry of the skill group
+NAMED = "skill imozuru"                            # how the summary / history / result name it
 
 
 @pytest.fixture
@@ -227,19 +228,23 @@ def srv_warnings():
 # ---------------------------------------------------------------------------
 
 def test_one_checkbox_shared_by_both_modes():
+    """The checkbox is one entry of the `skill` group: the group is in the
+    page, its rows come from the SKILLS list (one entry = one skill)."""
     html = INDEX.read_text(encoding="utf-8")
-    boxes = re.findall(r'<input[^>]*\bid="imozuru"[^>]*>', html)
-    assert len(boxes) == 1 and 'type="checkbox"' in boxes[0]
-    assert "data-pro" not in boxes[0] and "checked" not in boxes[0]            # off by default
-    assert f"{boxes[0]} {LABEL}</label>" in html
-    block = re.search(r'<div id="imozuruBox"[^>]*>.*?</div>', html, re.S).group(0)
-    assert "data-pro" not in block and "data-simple" not in block
-    hint = re.search(r'<p class="hint" id="imozuruHint">(.*?)</p>', block, re.S).group(1)
-    for words in ("リンク・引用・著者", "原文", "保存", "時間", "3 周", "12 ページ", "約 5 回", "章ごとに最大 2 回"):
-        assert words in hint, words
+    assert not re.findall(r'<input[^>]*\bid="imozuru"[^>]*>', html)            # rendered, not written twice
+    group = re.search(r'<div id="skillGroup"[^>]*>.*?</div>\s*</div>', html, re.S).group(0)
+    assert "data-pro" not in group and "data-simple" not in group
+    assert '<label id="skillLabel">skill</label>' in group and 'id="skillList"' in group
+    skills = html[html.index("const SKILLS = ["):html.index("];", html.index("const SKILLS = ["))]
+    assert len(re.findall(r"\{id: '", skills)) == 1
+    assert "{id: 'imozuru', box: 'imozuruBox', label: 'imozuru', info: 'skill_imozuru'" in skills
+    assert "desc: 'リンク・引用・著者をたどって原文を保存し、根拠に加える'" in skills
+    # the long text is behind the ⓘ; the limits are named once
+    assert 'id="imozuruHint"' not in html and "芋づる式（imozuru）で原文をたどる" not in html
+    assert "const IMOZURU_LIMITS = {rounds: 3, pages: 12, llmCalls: 5, llmCallsPerSection: 2};" in html
     # before the simple-only output choices, i.e. in the block both modes show
-    assert html.index('id="imozuruBox"') < html.index('<div class="grid2" data-simple>')
-    assert html.index('id="localDocsBox"') < html.index('id="imozuruBox"')
+    assert html.index('id="skillGroup"') < html.index('<div class="grid2" data-simple>')
+    assert html.index('id="localDocsBox"') < html.index('id="skillGroup"')
 
 
 # ---------------------------------------------------------------------------
@@ -287,10 +292,14 @@ def test_the_checkbox_is_shown_where_the_web_is_searched(ui_server):
                                   ("urls", False), ("urls_web", True)):
                 _source(page, source)
                 assert page.is_visible("#imozuru") is shown, (mode, source)
-                assert page.is_visible("#imozuruHint") is shown, (mode, source)
+                assert page.is_visible("#imozuruBox") is shown, (mode, source)
+                assert page.is_visible("#skillGroup") is shown, (mode, source)
             _source(page, "web")
             assert not page.is_checked("#imozuru")
-            assert LABEL in page.inner_text("#imozuruBox")
+            assert page.inner_text("#imozuruBox label").strip() == LABEL
+            assert page.inner_text("#skillLabel") == "skill"
+            assert page.evaluate("document.getElementById('imozuruBox').contains(document.getElementById('imozuru'))"
+                                 " && document.getElementById('skillGroup').contains(document.getElementById('imozuruBox'))")
         # pro: 検証のみ runs no research loop; an external engine researches by itself
         page.evaluate("() => { setRadio('run_mode', 'verify_only'); applyModeVisibility(); }")
         assert not page.is_visible("#imozuru")
@@ -323,13 +332,13 @@ def test_both_modes_send_the_choice(ui_server):
         body = _start(page, sent)
         assert body["use_recommended"] is True and "imozuru" not in body      # off = not sent
         page.check("#imozuru")
-        assert "芋づる式" in page.inner_text("#summaryStrip")
+        assert NAMED in page.inner_text("#summaryStrip")
         body = _start(page, sent)
         assert body["imozuru"] is True and body["use_recommended"] is True
         assert set(body) <= set(page.evaluate("PRESETS.simple_keys")) | {"use_recommended"}
         _source(page, "urls")
         page.fill("#source_urls", "https://www.example.go.jp/a")
-        assert "芋づる式" not in page.inner_text("#summaryStrip")
+        assert "imozuru" not in page.inner_text("#summaryStrip")
         assert "imozuru" not in _start(page, sent)
         _source(page, "urls_web")
         assert _start(page, sent)["imozuru"] is True
@@ -338,15 +347,15 @@ def test_both_modes_send_the_choice(ui_server):
         page.click("#uiModeToggle [data-set-mode=pro]")
         assert page.is_checked("#imozuru")
         _source(page, "web")
-        assert "芋づる式: ON" in page.inner_text("#summaryStrip")
+        assert NAMED in page.inner_text("#summaryStrip")
         body = _start(page, sent)
         assert body["imozuru"] is True and "use_recommended" not in body
         page.uncheck("#imozuru")
-        assert "芋づる式" not in page.inner_text("#summaryStrip")
+        assert "imozuru" not in page.inner_text("#summaryStrip")
         assert "imozuru" not in _start(page, sent)
         page.check("#imozuru")
         _source(page, "urls")
-        assert "芋づる式" not in page.inner_text("#summaryStrip")
+        assert "imozuru" not in page.inner_text("#summaryStrip")
         assert "imozuru" not in _start(page, sent)
         assert page.evaluate("""() => { setRadio('source_mode', 'web'); setRadio('run_mode', 'research_only');
             applyModeVisibility(); return collectParams().imozuru; }""") is True
@@ -420,7 +429,7 @@ def test_the_history_marks_the_runs_and_copies_the_choice(tmp_path, no_keys):
     pw, browser = _browser()
     try:
         page, errors, _ = _load(browser, _url(httpd, "/#history"), None)
-        badge = {q: _row(page, q).query_selector(".meta .mode-badge:text-is('芋づる式')") is not None
+        badge = {q: _row(page, q).query_selector(".meta .mode-badge:text-is('skill imozuru')") is not None
                  for q in ("芋づるの調査", "プロの芋づる", "ふつうの調査", "以前の調査", "実行されなかった調査")}
         assert badge == {"芋づるの調査": True, "プロの芋づる": True, "ふつうの調査": False,
                          "以前の調査": False, "実行されなかった調査": False}
@@ -464,7 +473,7 @@ def test_the_result_panel_shows_the_summary_and_the_files(tmp_path, no_keys):
         _row(page, "芋づるの調査").query_selector("button[data-act=show]").click()
         page.wait_for_timeout(400)
         text = page.inner_text("#resultOverview")
-        assert "芋づる式（imozuru）" in text
+        assert NAMED in text
         for part in ("止めた理由: 調査の論点の全部に原文の場所が付いた", "周回: 2 周", "保存した原文: 7 ページ",
                      "原文の場所が付いた論点: 4 / 4", "検索: 14 回", "ページ取得: 9 回", "LLM 呼び出し: 4 回",
                      "imozuru_s1/sources/"):
